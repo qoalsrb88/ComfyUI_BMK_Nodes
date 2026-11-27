@@ -27,6 +27,13 @@ window.DPV2Inspector = (() => {
     if (p1) p1.classList.toggle("hidden", tab !== "instruct");
     if (p2) p2.classList.toggle("hidden", tab !== "compare");
     if (p3) p3.classList.toggle("hidden", tab !== "retouch");
+    if (tab === "retouch") {
+      const p = Store.primaryPatch();
+      const cand = Store.currentCandidate(p);
+      if (p && cand && Store.isCandidatePicked(p, cand)) {
+        Store.loadMaskStack(p.id, cand.key, false);
+      }
+    }
     renderInspector();
   }
 
@@ -1145,7 +1152,7 @@ window.DPV2Inspector = (() => {
       }
     }
 
-    // ── TAB 3: 후보정 (비파괴 스마트 필터) ──
+    // ── TAB 3: 후보정 (비파괴 스마트 필터 · #C24 1~7) ──
     const activeCand = Store.currentCandidate(patch);
     const canRetouch = !!(patch && activeCand);
     const rtEmpty = $("retouch-empty"), rtCont = $("retouch-content");
@@ -1153,29 +1160,95 @@ window.DPV2Inspector = (() => {
     if (rtCont) rtCont.classList.toggle("hidden", !canRetouch);
 
     if (canRetouch) {
-      const f = Store.getCandidateFilters(patch, activeCand);
-      setFilterCardUI("brush", f.brushEnabled, f.brushEnabled ? "활성" : "꺼짐");
-      setFilterCardUI("edge", f.edgeEnabled, `${f.feather}px`);
-      setFilterCardUI("transform", f.transformEnabled, "");
-      setFilterCardUI("color", f.colorEnabled, `${f.opacity}%`);
+      const isPicked = Store.isCandidatePicked(patch, activeCand);
+      const canMaskStack = Api.can("v2_mask_stack");
+      if (Store.state.rightTab === "retouch" && isPicked) {
+        const msEntry = Store.getMaskStackState(activeCand.key);
+        const curRev = Store.state.S && Store.state.S.rev !== undefined ? Store.state.S.rev : null;
+        if (!msEntry || (!msEntry.loaded && !msEntry.loading && !msEntry.error) || (msEntry.loaded && msEntry.rev !== curRev && !msEntry.loading)) {
+          Store.loadMaskStack(patch.id, activeCand.key, false);
+        }
+      }
 
-      const setVal = (id, v) => { const el = $(id); if (el) el.value = String(v); };
+      const stackEntry = Store.getMaskStackState(activeCand.key);
+      const stackRec = stackEntry ? stackEntry.stack : null;
+      const stackHist = (stackRec && Array.isArray(stackRec.hist)) ? stackRec.hist : [];
+      const stackBusy = !!Store.state.maskStackBusy || !!(stackEntry && stackEntry.saving);
+
+      // #C24-7: ★ 미채택 후보에서는 카드를 잠그고 「먼저 ★ 채택」 배너를 띄운다
+      const lockBanner = $("retouch-not-picked-banner");
+      if (lockBanner) lockBanner.classList.toggle("hidden", isPicked);
+      const pickFirstBtn = $("btn-retouch-pick-first");
+      if (pickFirstBtn) {
+        pickFirstBtn.disabled = !!(patch.target && Store.isPickBusy(patch.id, patch.target.tid, activeCand.key));
+      }
+
+      // #C24-1 · #C24-3: 플래그 OFF 시 「저장되지 않는 미리 보기」 표시 및 스택 undo/reset 숨김
+      const stackStatusEl = $("rt-stack-status");
+      const stackActionsEl = $("rt-stack-actions");
+      const btnStackUndo = $("btn-rt-stack-undo");
+      const btnStackReset = $("btn-rt-stack-reset");
+      if (stackActionsEl) stackActionsEl.classList.toggle("hidden", !canMaskStack);
+      if (stackStatusEl) {
+        stackStatusEl.classList.remove("saved", "busy", "err");
+        if (!canMaskStack) {
+          stackStatusEl.textContent = "저장되지 않는 미리 보기";
+        } else if (!isPicked) {
+          stackStatusEl.textContent = "먼저 ★ 채택 후 저장 가능";
+        } else if (stackBusy) {
+          stackStatusEl.textContent = "마스크 필터 저장 중…";
+          stackStatusEl.classList.add("busy");
+        } else if (stackEntry && stackEntry.error) {
+          stackStatusEl.textContent = `마스크 조회 오류: ${stackEntry.error}`;
+          stackStatusEl.classList.add("err");
+        } else if (stackRec) {
+          stackStatusEl.textContent = stackHist.length ? `서버 저장됨 · 이력 ${stackHist.length}` : "서버 저장됨";
+          stackStatusEl.classList.add("saved");
+        } else {
+          stackStatusEl.textContent = "기본값 (필터 없음)";
+        }
+      }
+      if (btnStackUndo) btnStackUndo.disabled = !canMaskStack || !isPicked || stackBusy || stackHist.length === 0;
+      if (btnStackReset) btnStackReset.disabled = !canMaskStack || !isPicked || stackBusy || !stackRec;
+
+      const f = Store.getCandidateFilters(patch, activeCand);
+      const fadeSum = (f.fadeTop || 0) + (f.fadeBottom || 0) + (f.fadeLeft || 0) + (f.fadeRight || 0);
+      const edgeMeta = fadeSum > 0 ? `${f.feather}px · 페이드` : `${f.feather}px`;
+      setFilterCardUI("brush", f.brushEnabled, f.brushEnabled ? "활성" : "꺼짐");
+      setFilterCardUI("edge", f.edgeEnabled, edgeMeta);
+      setFilterCardUI("transform", f.transformEnabled, f.transformEnabled ? "" : "꺼짐");
+      setFilterCardUI("color", f.colorEnabled, f.colorEnabled ? `${f.opacity}%` : "꺼짐");
+
+      document.querySelectorAll("#retouch-content .filter-card").forEach((card) => {
+        const locked = !isPicked;
+        card.classList.toggle("locked", locked);
+        card.querySelectorAll("input, button, select").forEach((ctrl) => {
+          const isStackCtrl = ctrl.hasAttribute("data-toggle-filter")
+            || ["rt-feather", "rt-fade-top", "rt-fade-bottom", "rt-fade-left", "rt-fade-right", "rt-opacity"].includes(ctrl.id);
+          ctrl.disabled = locked || (canMaskStack && stackBusy && isStackCtrl);
+        });
+      });
+
+      const setRange = (id, v) => { const el = $(id); if (el) el.value = String(v); };
+      const setNum = (id, v) => { const el = $(id); if (el && document.activeElement !== el) el.value = String(v); };
       const setTxt = (id, t) => { const el = $(id); if (el) el.textContent = t; };
-      setVal("rt-feather", f.feather); setTxt("rt-feather-val", `${f.feather}px`);
-      setVal("rt-fade-top", f.fadeTop); setVal("rt-fade-bottom", f.fadeBottom);
-      setVal("rt-fade-left", f.fadeLeft); setVal("rt-fade-right", f.fadeRight);
-      setVal("rt-dx", f.dx); setVal("rt-dy", f.dy);
-      setVal("rt-scale", f.scale); setVal("rt-rot", f.rot);
-      setVal("rt-opacity", f.opacity); setTxt("rt-opacity-val", `${f.opacity}%`);
-      setVal("rt-bright", f.bright); setTxt("rt-bright-val", f.bright > 0 ? `+${f.bright}` : String(f.bright));
-      setVal("rt-sat", f.sat); setTxt("rt-sat-val", f.sat > 0 ? `+${f.sat}` : String(f.sat));
+      setRange("rt-feather", f.feather); setTxt("rt-feather-val", `${f.feather}px`);
+      setRange("rt-fade-top", f.fadeTop); setTxt("rt-fade-top-val", String(f.fadeTop));
+      setRange("rt-fade-bottom", f.fadeBottom); setTxt("rt-fade-bottom-val", String(f.fadeBottom));
+      setRange("rt-fade-left", f.fadeLeft); setTxt("rt-fade-left-val", String(f.fadeLeft));
+      setRange("rt-fade-right", f.fadeRight); setTxt("rt-fade-right-val", String(f.fadeRight));
+      setNum("rt-dx", f.dx); setNum("rt-dy", f.dy);
+      setNum("rt-scale", f.scale); setNum("rt-rot", f.rot);
+      setRange("rt-opacity", f.opacity); setTxt("rt-opacity-val", `${f.opacity}%`);
+      setRange("rt-bright", f.bright); setTxt("rt-bright-val", f.bright > 0 ? `+${f.bright}` : String(f.bright));
+      setRange("rt-sat", f.sat); setTxt("rt-sat-val", f.sat > 0 ? `+${f.sat}` : String(f.sat));
 
       // Forge 후처리 버튼 게이트
       const canPost = Api.can("v2_postprocess");
       const upBtn = $("btn-tool-upscale"), bgBtn = $("btn-tool-bgremove");
       if (upBtn) upBtn.disabled = !canPost;
       if (bgBtn) bgBtn.disabled = !canPost;
-      setTxt("upscale-desc", canPost ? "Magnific Precision V2 업스케일 실행" : "Phase V2-C 연결 대기 중");
+      setTxt("upscale-desc", canPost ? "업스케일 · 질감 정리 실행" : "Phase V2-C 연결 대기 중");
       setTxt("bgremove-desc", canPost ? "배경 제거(RMBG) 누끼 실행" : "Phase V2-C 연결 대기 중");
     }
   }
@@ -1191,7 +1264,7 @@ window.DPV2Inspector = (() => {
       eye.append(Data.icon(enabled ? "eye" : "eyeOff", 13));
     }
     const meta = $(`fm-${key}`);
-    if (meta && metaText) meta.textContent = metaText;
+    if (meta && metaText !== undefined && metaText !== null) meta.textContent = metaText;
   }
 
   // ── 4. 하단 고정 실행 도크 ──
@@ -2830,14 +2903,25 @@ window.DPV2Inspector = (() => {
     const btnFullCmp = $("btn-open-fullscreen-compare");
     if (btnFullCmp) btnFullCmp.addEventListener("click", () => window.DPV2Overlays && window.DPV2Overlays.openCompareOverlay());
     const btnTlFix = $("btn-tl-fix");
-    if (btnTlFix) btnTlFix.addEventListener("click", () => {
+    if (btnTlFix) btnTlFix.addEventListener("click", async () => {
       setActiveTab("retouch");
       const p = Store.primaryPatch();
-      if (p) {
-        const f = Store.getCandidateFilters(p);
+      const cand = Store.currentCandidate(p);
+      if (!p || !cand) return;
+      const f = Store.getCandidateFilters(p, cand);
+      const nextFeather = Math.min(32, Math.max(8, f.feather));
+      if (Api.can("v2_mask_stack") && Store.isCandidatePicked(p, cand)) {
+        const entry = Store.getMaskStackState(cand.key);
+        const curOff = Array.isArray(entry && entry.stack && entry.stack.off) ? entry.stack.off : [];
+        const nextOff = curOff.filter((x) => x !== "edge");
+        await Store.updateMaskStack(p.id, cand.key, {
+          op: "set",
+          off: nextOff,
+          edge: { feather: nextFeather },
+        });
+      } else {
         f.edgeEnabled = true;
-        f.feather = Math.min(20, Math.max(18, f.feather));
-        f._touched = Object.assign({}, f._touched, { feather: true });
+        f.feather = nextFeather;
         Store.emit("filters");
       }
     });
@@ -2862,14 +2946,69 @@ window.DPV2Inspector = (() => {
     const btnGotoRt = $("btn-goto-retouch");
     if (btnGotoRt) btnGotoRt.addEventListener("click", () => setActiveTab("retouch"));
 
-    // TAB 3 후보정 스마트 필터 바인딩
+    // TAB 3 후보정 스마트 필터 바인딩 (#C24 1~7)
+    const btnRtPickFirst = $("btn-retouch-pick-first");
+    if (btnRtPickFirst) btnRtPickFirst.addEventListener("click", async () => {
+      const p = Store.primaryPatch();
+      const cand = Store.currentCandidate(p);
+      if (!p || !p.target || !cand) return;
+      const res = await Store.pickCandidateGuarded({
+        crop_id: p.id,
+        tid: p.target.tid,
+        key: cand.key,
+        mode: "add",
+        selectTargetKey: p.target.key,
+        successToast: `"${p.name}" 후보를 ★ 채택했습니다 — 이제 마스크 필터를 저장할 수 있습니다.`,
+      });
+      if (res && res.ok) {
+        await Store.loadMaskStack(p.id, cand.key, true);
+      }
+    });
+
+    const btnStackUndo = $("btn-rt-stack-undo");
+    if (btnStackUndo) btnStackUndo.addEventListener("click", async () => {
+      const p = Store.primaryPatch();
+      const cand = Store.currentCandidate(p);
+      if (!p || !cand || !Api.can("v2_mask_stack") || !Store.isCandidatePicked(p, cand)) return;
+      const r = await Store.updateMaskStack(p.id, cand.key, { op: "undo" });
+      if (r && r.ok) Store.toast("마스크 필터 스택을 이전 단계로 되돌렸습니다.", "ok");
+    });
+
+    const btnStackReset = $("btn-rt-stack-reset");
+    if (btnStackReset) btnStackReset.addEventListener("click", async () => {
+      const p = Store.primaryPatch();
+      const cand = Store.currentCandidate(p);
+      if (!p || !cand || !Api.can("v2_mask_stack") || !Store.isCandidatePicked(p, cand)) return;
+      const r = await Store.updateMaskStack(p.id, cand.key, { op: "reset" });
+      if (r && r.ok) Store.toast("마스크 필터 스택을 초기화했습니다.", "ok");
+    });
+
     document.querySelectorAll("[data-toggle-filter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const p = Store.primaryPatch();
-        if (!p) return;
-        const f = Store.getCandidateFilters(p);
+        const cand = Store.currentCandidate(p);
+        if (!p || !cand) return;
+        if (!Store.isCandidatePicked(p, cand)) {
+          Store.toast("먼저 ★ 채택한 후보에서만 필터 눈을 전환할 수 있습니다.");
+          return;
+        }
+        const layerKey = btn.dataset.toggleFilter;
+        // #C24-4: 플래그 ON 일 때 눈 토글은 값을 0/1.0 으로 덮어쓰지 않고 POST mask/stack 의 off 목록으로만 보낸다
+        if (Api.can("v2_mask_stack")) {
+          const serverLayer = layerKey === "color" ? "opacity" : layerKey;
+          if (!["brush", "edge", "transform", "opacity"].includes(serverLayer)) return;
+          const entry = Store.getMaskStackState(cand.key);
+          const curOff = new Set(Array.isArray(entry && entry.stack && entry.stack.off) ? entry.stack.off : []);
+          if (curOff.has(serverLayer)) curOff.delete(serverLayer);
+          else curOff.add(serverLayer);
+          const orderedOff = ["brush", "edge", "transform", "opacity"].filter((k) => curOff.has(k));
+          await Store.updateMaskStack(p.id, cand.key, { op: "set", off: orderedOff });
+          return;
+        }
+        const f = Store.getCandidateFilters(p, cand);
         const map = { brush: "brushEnabled", edge: "edgeEnabled", transform: "transformEnabled", color: "colorEnabled" };
-        const k = map[btn.dataset.toggleFilter];
+        const k = map[layerKey];
+        if (!k) return;
         f[k] = !f[k];
         Store.emit("filters");
         renderInspector();
@@ -2900,16 +3039,17 @@ window.DPV2Inspector = (() => {
       if (hud) { hud.value = String(v); $("hud-brush-size-val").textContent = `${v}px`; }
     });
 
-    const bindFilter = (id, key, suffix = "") => {
+    const bindFilter = (id, key, suffix = "", stackBuilder = null) => {
       const el = $(id);
       if (!el) return;
       el.addEventListener("input", (e) => {
         const p = Store.primaryPatch();
-        if (!p) return;
-        const f = Store.getCandidateFilters(p);
+        const cand = Store.currentCandidate(p);
+        if (!p || !cand) return;
+        const f = Store.getCandidateFilters(p, cand);
         f[key] = Number(e.target.value);
         if (!f._touched) f._touched = {};
-        if (["feather", "dx", "dy", "scale", "rot"].includes(key)) {
+        if (["dx", "dy", "scale", "rot"].includes(key)) {
           f._touched[key] = true;
         }
         const valEl = $(`${id}-val`);
@@ -2917,29 +3057,48 @@ window.DPV2Inspector = (() => {
           const n = f[key];
           valEl.textContent = (key === "bright" || key === "sat") && n > 0 ? `+${n}${suffix}` : `${n}${suffix}`;
         }
-        if (key === "feather") { const m = $("fm-edge"); if (m) m.textContent = `${f[key]}px`; }
-        if (key === "opacity") { const m = $("fm-color"); if (m) m.textContent = `${f[key]}%`; }
+        if (key === "feather" || key.startsWith("fade")) {
+          const m = $("fm-edge");
+          const fadeSum = (f.fadeTop || 0) + (f.fadeBottom || 0) + (f.fadeLeft || 0) + (f.fadeRight || 0);
+          if (m) m.textContent = fadeSum > 0 ? `${f.feather}px · 페이드` : `${f.feather}px`;
+        }
+        if (key === "opacity") {
+          const m = $("fm-color");
+          if (m) m.textContent = f.colorEnabled ? `${f.opacity}%` : "꺼짐";
+        }
         Store.emit("filters");
       });
+      // #C24-3 · #C24-5: 마스크 필터 스택 슬라이더(페더·4면 페이드·불투명도)는 놓았을 때(change) 바꾼 칸만 1회 저장한다
+      if (typeof stackBuilder === "function") {
+        el.addEventListener("change", async (e) => {
+          const p = Store.primaryPatch();
+          const cand = Store.currentCandidate(p);
+          if (!p || !cand || !Api.can("v2_mask_stack") || !Store.isCandidatePicked(p, cand)) return;
+          const payload = stackBuilder(Number(e.target.value));
+          if (!payload) return;
+          await Store.updateMaskStack(p.id, cand.key, Object.assign({ op: "set" }, payload));
+        });
+      }
     };
-    bindFilter("rt-feather", "feather", "px");
-    bindFilter("rt-fade-top", "fadeTop");
-    bindFilter("rt-fade-bottom", "fadeBottom");
-    bindFilter("rt-fade-left", "fadeLeft");
-    bindFilter("rt-fade-right", "fadeRight");
+    bindFilter("rt-feather", "feather", "px", (v) => ({ edge: { feather: Math.max(0, Math.min(32, Math.round(v * 10) / 10)) } }));
+    bindFilter("rt-fade-top", "fadeTop", "", (v) => ({ edge: { fade: { top: Math.max(0, Math.min(256, Math.round(v))) } } }));
+    bindFilter("rt-fade-bottom", "fadeBottom", "", (v) => ({ edge: { fade: { bottom: Math.max(0, Math.min(256, Math.round(v))) } } }));
+    bindFilter("rt-fade-left", "fadeLeft", "", (v) => ({ edge: { fade: { left: Math.max(0, Math.min(256, Math.round(v))) } } }));
+    bindFilter("rt-fade-right", "fadeRight", "", (v) => ({ edge: { fade: { right: Math.max(0, Math.min(256, Math.round(v))) } } }));
     bindFilter("rt-dx", "dx");
     bindFilter("rt-dy", "dy");
     bindFilter("rt-scale", "scale");
     bindFilter("rt-rot", "rot");
-    bindFilter("rt-opacity", "opacity", "%");
+    bindFilter("rt-opacity", "opacity", "%", (v) => ({ opacity: Math.max(0, Math.min(100, Math.round(v))) }));
     bindFilter("rt-bright", "bright");
     bindFilter("rt-sat", "sat");
 
     const btnResetTf = $("btn-rt-reset-tf");
     if (btnResetTf) btnResetTf.addEventListener("click", () => {
       const p = Store.primaryPatch();
-      if (!p) return;
-      const f = Store.getCandidateFilters(p);
+      const cand = Store.currentCandidate(p);
+      if (!p || !cand || !Store.isCandidatePicked(p, cand)) return;
+      const f = Store.getCandidateFilters(p, cand);
       f.dx = 0; f.dy = 0; f.scale = 100; f.rot = 0;
       f._touched = Object.assign({}, f._touched, { dx: true, dy: true, scale: true, rot: true });
       Store.emit("filters");
@@ -2950,6 +3109,10 @@ window.DPV2Inspector = (() => {
       const p = Store.primaryPatch();
       const cand = Store.currentCandidate(p);
       if (!p || !cand) return;
+      if (!Store.isCandidatePicked(p, cand)) {
+        Store.toast("먼저 ★ 채택한 후보에서만 변형을 저장할 수 있습니다.", "err");
+        return;
+      }
       const f = Store.getCandidateFilters(p, cand);
       try {
         let prev = null;
@@ -2961,34 +3124,29 @@ window.DPV2Inspector = (() => {
         }
         prev = prev || {};
         const seen = prev.at || "";
-        // #C07-3 · #C11-3 · #C13-6: 오직 _touched(및 눈 끄기 토글)만으로 바꾼 축을 판정해,
-        //   서버 소수값(예: blur 2.5 · sx 1.234)이나 만지지 않은 축·invert·flip 을 그대로 보존한다.
-        //   블러 상한은 서버 cand_adjust_values(0 <= blur <= 20) 규격과 일치시킨다.
+        // #C24-4 · #C24-5 (D614 · §10.3-4·5):
+        //   ① 전체 페더는 mask/stack edge.feather 로 가므로 mask/adjust 의 blur 는 저장된 prev.blur 를 그대로 돌려보낸다.
+        //   ② 변형 눈 끄기(transformEnabled=false)는 mask/stack off:["transform"] 으로 다루므로,
+        //      변형 저장 시 0 / 1.0 으로 값을 덮어쓰지 않고 사용자가 입력한 축(_touched)만 전송한다.
         const touched = f._touched || {};
-        const blurChanged = !!(touched.feather || f._edgeTouched || !f.edgeEnabled);
-        const dxChanged = !!(touched.dx || !f.transformEnabled);
-        const dyChanged = !!(touched.dy || !f.transformEnabled);
-        const rotChanged = !!(touched.rot || !f.transformEnabled);
-        const scaleChanged = !!(touched.scale || !f.transformEnabled);
-        const scaleVal = f.transformEnabled ? Math.max(0.1, Math.min(4.0, (Number(f.scale) || 100) / 100)) : 1.0;
+        const dxChanged = !!touched.dx;
+        const dyChanged = !!touched.dy;
+        const rotChanged = !!touched.rot;
+        const scaleChanged = !!touched.scale;
+        const scaleVal = Math.max(0.1, Math.min(4.0, (Number(f.scale) || 100) / 100));
 
-        const blurVal = blurChanged
-          ? (f.edgeEnabled ? Math.max(0, Math.min(20, Math.round((Number(f.feather) || 0) * 10) / 10)) : 0)
-          : (typeof prev.blur === "number" ? prev.blur : 0);
-        const dxVal = dxChanged ? (f.transformEnabled ? Number(f.dx || 0) : 0) : (typeof prev.dx === "number" ? prev.dx : 0);
-        const dyVal = dyChanged ? (f.transformEnabled ? Number(f.dy || 0) : 0) : (typeof prev.dy === "number" ? prev.dy : 0);
-        const rotVal = rotChanged ? (f.transformEnabled ? Number(f.rot || 0) : 0) : (typeof prev.rot === "number" ? prev.rot : 0);
+        const blurVal = typeof prev.blur === "number" ? prev.blur : 0;
+        const dxVal = dxChanged ? Number(f.dx || 0) : (typeof prev.dx === "number" ? prev.dx : 0);
+        const dyVal = dyChanged ? Number(f.dy || 0) : (typeof prev.dy === "number" ? prev.dy : 0);
+        const rotVal = rotChanged ? Number(f.rot || 0) : (typeof prev.rot === "number" ? prev.rot : 0);
         const sxVal = scaleChanged ? scaleVal : (typeof prev.sx === "number" ? prev.sx : 1.0);
         const syVal = scaleChanged ? scaleVal : (typeof prev.sy === "number" ? prev.sy : 1.0);
         // #C18-6②: 서버 응답을 기다리는 사이 사용자가 만진 축은 응답으로 덮지 않도록 전송 직전 UI 값을 기록한다
         const sentSnapshot = {
-          feather: f.feather,
           dx: f.dx,
           dy: f.dy,
           rot: f.rot,
           scale: f.scale,
-          edgeEnabled: f.edgeEnabled,
-          transformEnabled: f.transformEnabled,
         };
 
         const res = await Api.adjustMask(Store.state.root, {
@@ -3017,6 +3175,11 @@ window.DPV2Inspector = (() => {
         renderInspector();
         Store.toast("후보정 변형을 서버에 적용했습니다.", "ok");
         await Store.refreshAll(true);
+        if (Store.state.mask && Store.state.mask.key === cand.key && !Store.state.mask.dirty) {
+          await Store.openMaskSession(cand.key, { forceReopen: true });
+        } else if (Api.can("v2_mask_stack")) {
+          await Store.loadMaskStack(p.id, cand.key, true);
+        }
       } catch (err) {
         Store.toast(`변형 적용 실패: ${err.message}`, "err");
       }
@@ -3070,8 +3233,8 @@ window.DPV2Inspector = (() => {
         renderRefVault();
         renderInspector();
         renderRunDock();
-      } else if (reason === "prefs") {
-        renderPatchList();
+      } else if (reason === "prefs" || reason === "mask-stack") {
+        if (reason === "prefs") renderPatchList();
         renderInspector();
       } else if (reason === "filters") {
         // 캔버스 회전 손잡이 등으로 후보정 값이 바뀔 때 포커스를 깨지 않고 숫자 입력만 동기화한다
@@ -3081,7 +3244,7 @@ window.DPV2Inspector = (() => {
           const f = Store.getCandidateFilters(p, cand);
           const rotEl = $("rt-rot");
           if (rotEl && document.activeElement !== rotEl) rotEl.value = String(f.rot);
-          setFilterCardUI("transform", f.transformEnabled, "");
+          setFilterCardUI("transform", f.transformEnabled, f.transformEnabled ? "" : "꺼짐");
         }
       }
     });

@@ -48,6 +48,8 @@ window.DPV2Store = (() => {
     seams: null,     // GET /seams
     seamsByCrop: new Map(),
     mask: null,      // 활성 마스크 편집 세션
+    maskStackByKey: new Map(), // candKey -> { loaded, loading, saving, error, stack, final, adjust, rect, composite_sig, rev }
+    maskStackBusy: false,
     selectedIds: new Set(),
     primaryId: null,
     lastClickedId: null,
@@ -458,10 +460,8 @@ window.DPV2Store = (() => {
     return patch.meta.filtersByCand[key];
   }
 
-  // #C11-3 · #C13-6② · #C15-6 · #C18-6②: 서버 adjust 응답을 해당 후보 key 의 슬라이더 초안에 동기화한다
-  // - forceOrSent === false: 미수정 축만 동기화
-  // - forceOrSent === true: 모든 축을 서버 확정값으로 맞춤
-  // - forceOrSent === 객체(보낼 때 스냅샷): 응답 대기 중 만지지 않아 보낼 때 값·눈 토글과 같은 축만 맞추고 _touched 해제
+  // #C11-3 · #C13-6② · #C15-6 · #C18-6② · #C24-5: 서버 adjust 응답을 해당 후보 key 의 변형 초안에 동기화한다
+  // - #C24-5 (D614): adjust.blur 는 후보 이미지 블러이며 마스크 페더(mask/stack edge.feather)가 아니므로 f.feather 를 덮지 않는다
   function syncCandidateFiltersFromAdjust(cropId, candKey, adjust, forceOrSent = false) {
     if (!cropId || !candKey || !adjust || typeof adjust !== "object") return null;
     const pm = ensurePatchMeta(cropId);
@@ -472,20 +472,15 @@ window.DPV2Store = (() => {
     const forceAll = forceOrSent === true;
     const t = f._touched || {};
 
-    const canSyncFeather = forceAll
-      || (isSentObj ? (f.feather === forceOrSent.feather && f.edgeEnabled === forceOrSent.edgeEnabled) : !t.feather);
     const canSyncDx = forceAll
-      || (isSentObj ? (f.dx === forceOrSent.dx && f.transformEnabled === forceOrSent.transformEnabled) : !t.dx);
+      || (isSentObj ? f.dx === forceOrSent.dx : !t.dx);
     const canSyncDy = forceAll
-      || (isSentObj ? (f.dy === forceOrSent.dy && f.transformEnabled === forceOrSent.transformEnabled) : !t.dy);
+      || (isSentObj ? f.dy === forceOrSent.dy : !t.dy);
     const canSyncRot = forceAll
-      || (isSentObj ? (f.rot === forceOrSent.rot && f.transformEnabled === forceOrSent.transformEnabled) : !t.rot);
+      || (isSentObj ? f.rot === forceOrSent.rot : !t.rot);
     const canSyncScale = forceAll
-      || (isSentObj ? (f.scale === forceOrSent.scale && f.transformEnabled === forceOrSent.transformEnabled) : !t.scale);
+      || (isSentObj ? f.scale === forceOrSent.scale : !t.scale);
 
-    if (canSyncFeather && typeof adjust.blur === "number") {
-      f.feather = Math.round(adjust.blur * 10) / 10;
-    }
     if (canSyncDx && typeof adjust.dx === "number") f.dx = adjust.dx;
     if (canSyncDy && typeof adjust.dy === "number") f.dy = adjust.dy;
     if (canSyncRot && typeof adjust.rot === "number") f.rot = adjust.rot;
@@ -500,10 +495,6 @@ window.DPV2Store = (() => {
       f._edgeTouched = false;
     } else if (isSentObj) {
       const nextTouched = Object.assign({}, t);
-      if (canSyncFeather) {
-        delete nextTouched.feather;
-        f._edgeTouched = false;
-      }
       if (canSyncDx) delete nextTouched.dx;
       if (canSyncDy) delete nextTouched.dy;
       if (canSyncRot) delete nextTouched.rot;
@@ -512,6 +503,41 @@ window.DPV2Store = (() => {
       f._touched = nextTouched;
     }
     return f;
+  }
+
+  // #C24-2 · #C24-4 (STUDIO_UX_V2C_SPEC §10.3-2): 서버 mask_stack 기록(또는 null)을 후보 필터 UI 값에 정확히 동기화한다
+  function syncCandidateFiltersFromStack(cropId, candKey, stack) {
+    if (!cropId || !candKey) return null;
+    const pm = ensurePatchMeta(cropId);
+    if (!pm.filtersByCand) pm.filtersByCand = Object.create(null);
+    if (!pm.filtersByCand[candKey]) pm.filtersByCand[candKey] = defaultFilters();
+    const f = pm.filtersByCand[candKey];
+    const offSet = new Set((stack && Array.isArray(stack.off)) ? stack.off : []);
+    const edge = (stack && stack.edge && typeof stack.edge === "object") ? stack.edge : {};
+    const fade = (edge.fade && typeof edge.fade === "object") ? edge.fade : {};
+    f.brushEnabled = !offSet.has("brush");
+    f.edgeEnabled = !offSet.has("edge");
+    f.transformEnabled = !offSet.has("transform");
+    f.colorEnabled = !offSet.has("opacity");
+    f.feather = typeof edge.feather === "number" ? edge.feather : 0;
+    f.fadeTop = typeof fade.top === "number" ? Math.round(fade.top) : 0;
+    f.fadeBottom = typeof fade.bottom === "number" ? Math.round(fade.bottom) : 0;
+    f.fadeLeft = typeof fade.left === "number" ? Math.round(fade.left) : 0;
+    f.fadeRight = typeof fade.right === "number" ? Math.round(fade.right) : 0;
+    f.opacity = typeof (stack && stack.opacity) === "number" ? Math.round(stack.opacity) : 100;
+    return f;
+  }
+
+  function isCandidatePicked(patch, cand) {
+    if (!patch || !cand || !cand.key) return false;
+    if (Array.isArray(patch.pickedKeys) && patch.pickedKeys.includes(cand.key)) return true;
+    return Array.isArray(patch.targets)
+      && patch.targets.some((t) => Array.isArray(t.pick_keys) && t.pick_keys.includes(cand.key));
+  }
+
+  function getMaskStackState(candKey) {
+    if (!candKey) return null;
+    return state.maskStackByKey.get(candKey) || null;
   }
 
   function markFieldDirty(meta, field) {
@@ -2654,14 +2680,222 @@ window.DPV2Store = (() => {
     });
   }
 
-  // ── 마스크 편집 세션 열기/저장 ──
-  async function openMaskSession(candKey) {
+  // ── 마스크 필터 스택 (#C24 1~7 · STUDIO_UX_V2C_SPEC §10.3) · 마스크 편집 세션 열기/저장 ──
+  const maskStackLoadInFlight = new Map();
+
+  function ensureMaskStackEntry(candKey) {
+    let e = state.maskStackByKey.get(candKey);
+    if (!e) {
+      e = {
+        loaded: false,
+        loading: false,
+        saving: false,
+        error: null,
+        stack: null,
+        final: null,
+        adjust: null,
+        rect: null,
+        composite_sig: "",
+        rev: null,
+      };
+      state.maskStackByKey.set(candKey, e);
+    }
+    return e;
+  }
+
+  function rgbaToMaskF32(img, w, h) {
+    const out = new Float32Array(w * h);
+    if (!img || !img.data || img.w !== w || img.h !== h) return null;
+    for (let i = 0; i < out.length; i++) out[i] = img.data[i * 4] / 255;
+    return out;
+  }
+
+  // #C24-6: final.sig 가 바뀔 때만 final.url(L PNG)을 다시 받아 3층 미리보기의 마스크로 사용한다
+  async function loadMaskFinalToSession(ms, finalInfo) {
+    if (!ms || !Api.can("v2_mask_stack")) return false;
+    if (!finalInfo || !finalInfo.url || !finalInfo.sig) {
+      ms.final = null;
+      ms.finalSig = "";
+      ms.finalPx = null;
+      emit("mask");
+      return false;
+    }
+    if (ms.finalSig === finalInfo.sig && ms.finalPx && ms.finalPx.length === ms.w * ms.h) {
+      ms.final = finalInfo;
+      return true;
+    }
+    const targetSig = finalInfo.sig;
+    try {
+      const finImg = await Api.fetchImageRgba(finalInfo.url);
+      if (state.mask !== ms) return false;
+      const arr = rgbaToMaskF32(finImg, ms.w, ms.h);
+      if (arr) {
+        ms.final = finalInfo;
+        ms.finalSig = targetSig;
+        ms.finalPx = arr;
+        emit("mask");
+        return true;
+      }
+    } catch (err) {
+      // 409 stale(v 낡음) 등은 다음 loadMaskStack 으로 자연 복구되며, 실패 시 기존 편집 마스크로 안전 폴백한다
+      if (err && err.stale && ms.info && ms.info.crop_id) {
+        loadMaskStack(ms.info.crop_id, ms.key, true);
+      }
+    }
+    return false;
+  }
+
+  function applyMaskInfoToStackCache(cropId, candKey, info) {
+    if (!candKey || !info || typeof info !== "object") return null;
+    const entry = ensureMaskStackEntry(candKey);
+    const resolvedCropId = cropId || info.crop_id || "";
+    entry.loaded = true;
+    entry.error = null;
+    entry.adjust = info.adjust || null;
+    entry.rect = Array.isArray(info.rect) ? info.rect.slice() : entry.rect;
+    entry.composite_sig = info.composite_sig || "";
+    entry.rev = state.S && state.S.rev !== undefined ? state.S.rev : entry.rev;
+    if ("stack" in info) entry.stack = info.stack ?? null;
+    if ("final" in info) entry.final = info.final ?? null;
+    if (resolvedCropId) {
+      if (Api.can("v2_mask_stack") && ("stack" in info)) {
+        syncCandidateFiltersFromStack(resolvedCropId, candKey, entry.stack);
+      }
+      if (info.adjust && typeof info.adjust === "object") {
+        syncCandidateFiltersFromAdjust(resolvedCropId, candKey, info.adjust, false);
+      }
+    }
+    return entry;
+  }
+
+  // #C24-2: 후보정 탭에서 ★ 후보 선택·변경 시 GET mask?root=&key= 1회 조회(주기 호출 금지)
+  async function loadMaskStack(cropId, candKey, force = false) {
+    if (!state.root || !candKey) return null;
+    const entry = ensureMaskStackEntry(candKey);
+    const curRev = state.S && state.S.rev !== undefined ? state.S.rev : null;
+    if (!force && entry.loaded && !entry.error && entry.rev === curRev) {
+      return entry;
+    }
+    if (maskStackLoadInFlight.has(candKey)) {
+      return maskStackLoadInFlight.get(candKey);
+    }
+    entry.loading = true;
+    const p = (async () => {
+      try {
+        const info = await Api.getMask(state.root, candKey);
+        applyMaskInfoToStackCache(cropId, candKey, info);
+        if (state.mask && state.mask.key === candKey) {
+          state.mask.stack = entry.stack;
+          state.mask.adjust = info.adjust || state.mask.adjust;
+          if (Api.can("v2_mask_stack") && info.final) {
+            loadMaskFinalToSession(state.mask, info.final);
+          }
+        }
+        emit("mask-stack");
+        return entry;
+      } catch (err) {
+        entry.error = (err && err.message) || "마스크 설정을 읽지 못했습니다.";
+        emit("mask-stack");
+        return entry;
+      } finally {
+        entry.loading = false;
+        maskStackLoadInFlight.delete(candKey);
+      }
+    })();
+    maskStackLoadInFlight.set(candKey, p);
+    return p;
+  }
+
+  // #C24-3 · #C24-4 · #C24-5: POST mask/stack (부분 갱신 · undo · reset · 409 changed 재동기화 · 실패 시 서버 값 원복)
+  async function updateMaskStack(cropId, candKey, body) {
+    if (!Api.can("v2_mask_stack")) {
+      return { ok: false, unsupported: true, error: "마스크 필터 스택 기능이 아직 켜져 있지 않습니다." };
+    }
+    if (!state.root || !candKey || !body || !body.op) {
+      return { ok: false, reason: "invalid" };
+    }
+    if (state.maskStackBusy) {
+      return { ok: false, busy: true };
+    }
+    let entry = ensureMaskStackEntry(candKey);
+    if (!entry.loaded && !entry.error) {
+      await loadMaskStack(cropId, candKey, false);
+      entry = ensureMaskStackEntry(candKey);
+    }
+    const prevStack = entry.stack;
+    const prevOff = Array.isArray(prevStack && prevStack.off) ? prevStack.off : [];
+    const seen = (prevStack && typeof prevStack.at === "string") ? prevStack.at : "";
+
+    state.maskStackBusy = true;
+    entry.saving = true;
+    emit("mask-stack");
+    try {
+      const res = await Api.postMaskStack(state.root, Object.assign({ key: candKey, seen }, body));
+      if (res && res.unsupported) {
+        syncCandidateFiltersFromStack(cropId, candKey, prevStack);
+        toast(res.error || "마스크 필터 스택 기능이 아직 켜져 있지 않습니다.", "err");
+        return { ok: false, unsupported: true };
+      }
+      entry.stack = ("stack" in res) ? (res.stack ?? null) : entry.stack;
+      entry.final = ("final" in res) ? (res.final ?? null) : entry.final;
+      entry.rev = res.rev !== undefined ? res.rev : entry.rev;
+      entry.composite_sig = res.composite_sig || entry.composite_sig;
+      entry.loaded = true;
+      entry.error = null;
+      syncCandidateFiltersFromStack(cropId, candKey, entry.stack);
+
+      const nextOff = Array.isArray(entry.stack && entry.stack.off) ? entry.stack.off : [];
+      const tfToggled = prevOff.includes("transform") !== nextOff.includes("transform");
+      if (state.mask && state.mask.key === candKey) {
+        state.mask.stack = entry.stack;
+        if (tfToggled && !state.mask.dirty) {
+          // 변형 눈이 바뀌면 편집 창(rect)·3층 그림(layers)이 달라지므로 세션을 재열기한다
+          openMaskSession(candKey, { forceReopen: true });
+        } else if (entry.final) {
+          loadMaskFinalToSession(state.mask, entry.final);
+        }
+      }
+      emit("mask-stack");
+      await refreshAll(true);
+      if (state.S && state.S.rev !== undefined) entry.rev = state.S.rev;
+      return { ok: true, res };
+    } catch (err) {
+      const data = err && err.data && typeof err.data === "object" ? err.data : null;
+      const reason = data && data.reason ? String(data.reason) : "";
+      const msg = (data && data.error) || (err && err.message) || "마스크 필터 저장 실패";
+      if (err && err.status === 409 && reason === "changed" && data && ("stack" in data)) {
+        entry.stack = data.stack ?? null;
+        entry.loaded = true;
+        entry.error = null;
+        syncCandidateFiltersFromStack(cropId, candKey, entry.stack);
+        if (state.mask && state.mask.key === candKey) state.mask.stack = entry.stack;
+        toast(msg, "err");
+        // 합성본·final 마스크도 최신 상태로 맞추기 위해 백그라운드 갱신한다
+        refreshAll(true).catch(() => {});
+      } else {
+        syncCandidateFiltersFromStack(cropId, candKey, prevStack);
+        toast(msg, "err");
+        if (err && err.status === 409 && reason === "not_picked") {
+          refreshAll(true).catch(() => {});
+        }
+      }
+      emit("mask-stack");
+      return { ok: false, status: err && err.status, reason, error: msg, data };
+    } finally {
+      state.maskStackBusy = false;
+      entry.saving = false;
+      emit("mask-stack");
+    }
+  }
+
+  async function openMaskSession(candKey, opts = {}) {
     if (!state.root || !candKey) {
       if (!state.mask || !state.mask.dirty) closeMaskSession();
       return null;
     }
+    const forceReopen = !!(opts && opts.forceReopen);
     // #C13-7 · #C15-5: 다른 후보로 마스크를 열 때 앞 미저장 획이 있으면 저장 성공 또는 명시적 「버리기」 전까지 덮어쓰지 않는다
-    if (state.mask && state.mask.dirty && state.mask.key !== candKey) {
+    if (!forceReopen && state.mask && state.mask.dirty && state.mask.key !== candKey) {
       if (maskSwitchAsking) {
         toast("이전 마스크 저장 확인이 끝난 뒤 다시 시도해 주세요.");
         return null;
@@ -2718,6 +2952,10 @@ window.DPV2Store = (() => {
         start: cur.slice(),
         file: info.edit ? info.edit.file : "",
         adjust: info.adjust || null,
+        stack: ("stack" in info) ? (info.stack ?? null) : null,
+        final: info.final || null,
+        finalSig: "",
+        finalPx: null,
         layers,
         dirty: false,
         ops: [],
@@ -2725,11 +2963,13 @@ window.DPV2Store = (() => {
         brushHard: 0.65,
         brushFlow: 1,
       };
-      // #C11-3 · #C13-6② · #C15-6: 서버 adjust 값이 있으면 해당 후보 key 의 미수정 슬라이더만 서버 보정값으로 동기화한다
-      if (info && info.adjust && info.crop_id) {
-        syncCandidateFiltersFromAdjust(info.crop_id, candKey, info.adjust, false);
+      // #C11-3 · #C13-6② · #C15-6 · #C24-2: 서버 adjust 및 mask_stack 값을 해당 후보 key 에 동기화한다
+      applyMaskInfoToStackCache(info.crop_id, candKey, info);
+      if (Api.can("v2_mask_stack") && info.final) {
+        await loadMaskFinalToSession(state.mask, info.final);
       }
       emit("mask");
+      emit("mask-stack");
       return state.mask;
     } catch (err) {
       toast(`마스크를 열 수 없습니다: ${err.message}`, "err");
@@ -2760,6 +3000,12 @@ window.DPV2Store = (() => {
         rect: ms.win.join(","),
       }, px, ms.w, ms.h);
       if (res && res.conflict) {
+        // #C24-7 (STUDIO_UX_V2C_SPEC §10.3-7): 변형·변형 눈으로 편집 창이 달라진 뒤의 409 rect_changed 는 새 창으로 세션을 다시 연다
+        if (res.reason === "rect_changed") {
+          toast("변형으로 편집 창이 바뀌어 최신 편집 창으로 마스크를 다시 엽니다.", "err");
+          await openMaskSession(ms.key, { forceReopen: true });
+          return res;
+        }
         toast(res.error || "다른 창에서 마스크가 변경되었습니다 — 최신 상태로 다시 열어주세요.", "err");
         return res;
       }
@@ -2772,6 +3018,9 @@ window.DPV2Store = (() => {
       }
       toast("마스크를 저장했습니다.", "ok");
       await refreshAll(true);
+      if (Api.can("v2_mask_stack")) {
+        await loadMaskStack(ms.info && ms.info.crop_id, ms.key, true);
+      }
       return res;
     } catch (err) {
       toast(`마스크 저장 실패: ${err.message}`, "err");
@@ -2813,7 +3062,7 @@ window.DPV2Store = (() => {
     state, subscribe, emit, toast,
     loadPrefs, savePrefs, applyPrefsToDom, activeTheme, activeAccentHex, initForgeThemeListener,
     getHomePrefs, saveHomePrefs, saveHistoryPanelPrefs, togglePinnedProject,
-    ensurePatchMeta, getCandidateFilters, syncCandidateFiltersFromAdjust, markFieldDirty, loadSpec, savePatchSpec, applyQuickSpecChange, awaitPendingQuickSpecs, applySpecResponse, invalidateAllSpecs, projectPrepareRaw, projectPrepare, buildPreparePayload,
+    ensurePatchMeta, getCandidateFilters, syncCandidateFiltersFromAdjust, syncCandidateFiltersFromStack, isCandidatePicked, getMaskStackState, loadMaskStack, updateMaskStack, markFieldDirty, loadSpec, savePatchSpec, applyQuickSpecChange, awaitPendingQuickSpecs, applySpecResponse, invalidateAllSpecs, projectPrepareRaw, projectPrepare, buildPreparePayload,
     isPatchCheckedForRun, setPatchCheckedForRun, setAllCheckedForRun,
     getPatches, getPatch, primaryPatch, selectedPatches, clearSelection,
     currentCandidate, selectCandidate, selectTargetForCrop, moveCropZ, isPickBusy, pickCandidateGuarded,

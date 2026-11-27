@@ -2045,6 +2045,46 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   border-left: 3px solid var(--accent);
   border-radius: var(--r-md);
 }
+.retouch-lock-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--warn-soft);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  border-radius: var(--r-md);
+  font-size: 11.5px;
+  color: var(--text-strong);
+  word-break: keep-all;
+}
+.retouch-stack-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--panel2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  font-size: 11px;
+  color: var(--dim);
+}
+.retouch-stack-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.retouch-stack-status.saved { color: var(--ok); font-weight: 600; }
+.retouch-stack-status.busy { color: var(--accent); font-weight: 600; }
+.retouch-stack-status.err { color: var(--err); font-weight: 600; }
+.retouch-stack-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
 .filter-card {
   background: var(--panel2);
   border: 1px solid var(--line);
@@ -2052,6 +2092,32 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   overflow: hidden;
 }
 .filter-card.muted { opacity: 0.56; }
+.filter-card.locked { opacity: 0.48; }
+.filter-card.locked .filter-body { pointer-events: none; }
+.retouch-preview-sub {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.retouch-sub-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dim);
+}
+.retouch-sub-label small {
+  font-weight: 400;
+  color: var(--muted);
+}
+.fade-val {
+  min-width: 24px;
+  text-align: right;
+  font-size: 10.5px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
 .filter-head {
   display: flex;
   align-items: center;
