@@ -1033,7 +1033,8 @@ def prompt_unit():
           f"F-009 self_restore 의 guide_color 만으로는 가이드를 올리지 않음 {P.render(mix_sp)['images']}")
 
     # F-010: sketch_guide 타깃에서 guide_color 를 생략하거나 비워도 validate_spec·render 가 green 기본색으로 일치
-    for gc_val in ({}, {"guide_color": ""}, {"guide_color": None}, {"guide_color": "   "}, {"guide_type": None}, {"guide_type": ""}):
+    for gc_val in ({}, {"guide_color": ""}, {"guide_color": None}, {"guide_color": "   "}, {"guide_color": False}, {"guide_color": 0},
+                   {"guide_color": []}, {"guide_type": None}, {"guide_type": ""}):
         sg_spec = P.spec_from_manifest(_norm_crop("sketch_guide", ["r.png"]), None, "", {}, {
             "guide": "g.png", "targets": [{"id": "A", "detail": "gold clip", **gc_val}]})
         check(P.validate_spec(sg_spec) == [] and sg_spec["targets"][0]["guide_color"] == "green"
@@ -1051,6 +1052,19 @@ def prompt_unit():
             imgs = P.render(nsp)["images"]
             check(nsp["targets"][0].get("guide_color") == want_color and ("g.png" in imgs) == want_guide,
                   f"정리 {mode} guide_color {raw!r} → {nsp['targets'][0].get('guide_color')!r} · 가이드 {'g.png' in imgs}")
+    # 본문 경로(render_body)의 줄바꿈 검사는 정리된 값을 본다: 틀에 들어가지 않는 줄바꿈은 막지 않고, 값 가운데의 줄바꿈은 막는다
+    nl_sr = P.spec_from_manifest(_norm_crop("self_restore", []), None, "", {}, {"targets": [{"id": "A", "guide_color": "red\nblue"}]})
+    nl_pad = P.spec_from_manifest(_norm_crop("ref_correct", ["r.png"]), None, "", {}, {
+        "guide": "g.png", "targets": [{"id": "A", "detail": "gold clip", "guide_color": "blue\n"}]})
+    nl_mid = P.spec_from_manifest(_norm_crop("ref_correct", ["r.png"]), None, "", {}, {
+        "guide": "g.png", "targets": [{"id": "A", "detail": "gold clip", "guide_color": "red\nblue"}]})
+    body_sr = P.render_body(nl_sr, "Repair the sleeve in @image1.")
+    body_pad = P.render_body(nl_pad, "Fix the sleeve in @image1 to match @image3.")
+    check(body_sr["images"] == ["c.png"] and "red" not in body_sr["prompt"]
+          and body_pad["images"] == ["c.png", "g.png", "r.png"] and nl_pad["targets"][0]["guide_color"] == "blue",
+          f"정리 뒤 본문 경로: 틀에 없는 줄바꿈은 통과 {body_sr['images']} {body_pad['images']}")
+    expect_raises(lambda: P.render_body(nl_mid, "Fix the sleeve in @image1 to match @image3."),
+                  "정리 뒤 본문 경로: guide_color 가운데의 줄바꿈은 거절", ValueError, contains="줄바꿈")
     t_norm = {"mode": "self_restore", "guide_color": "red", "guide_type": None}
     P.normalize_guide_keys(t_norm)   # Prepare 가 레퍼런스를 읽지 못해 모드를 바꾼 뒤 다시 부르는 꼴
     check(t_norm == {"mode": "self_restore"}, f"정리 self_restore 는 guide_color·빈 guide_type 을 뺌 {t_norm}")

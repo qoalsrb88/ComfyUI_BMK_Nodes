@@ -3148,6 +3148,8 @@ def render_check(crop: dict, spec: dict, *, refs_dir: str, glossary: dict, owned
         flags.append("warn: 모르는 키")
     if any("기본 설명" in w for w in warns):
         flags.append("warn: 기본 설명")
+    if any("guide_type 이 비어" in w for w in warns):  # spec_from_manifest 가 빈 guide_type 을 빼고 outline 으로 본 타깃
+        flags.append("warn: guide_type 비어 있음")
     v1 = vs["V1_standard"]["prompt"]
     detailed = any(t.get("detail") and t.get("mode") != "self_restore" for t in vs["V1_standard"]["targets"])
     if detailed and "V4_checklist" in vs and vs["V4_checklist"]["prompt"] == v1:

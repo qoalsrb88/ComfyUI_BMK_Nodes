@@ -99,8 +99,10 @@ UX v2-A (2026-11, TEMPLATE_VERSION 그대로) — 스펙 "_v2"(목적·한국어
   Target…Integration 만 "Request:" + 본문, template 칸 "dp-body/1"). 렌더러·변형·평탄화는 바꾸지 않음(_v2 없는 스펙은 바이트 그대로).
 충실도 감사 F-009·F-010 (2026-11, TEMPLATE_VERSION 그대로) — self_restore 는 레퍼런스·가이드를 올리지 않고, 빈 guide_color 는 없는
   것으로, sketch_guide 의 기본색은 green. **렌더러는 고치지 않고** spec_from_manifest 의 정리(normalize_guide_keys)로 낸다.
-  결과가 달라지는 스펙 = self_restore 에 refs·guide_color 가 적혀 있던 것, guide_color 가 빈 글·공백(또는 앞뒤 공백)이던 것 —
-  그 크롭의 cell_key 는 바뀐다(다음 실행에서 새 생성으로 잡힌다). 그 밖의 스펙은 바이트 그대로.
+  결과가 달라지는 스펙 = self_restore 에 refs·guide_color 가 적혀 있던 것, guide_color 가 빈 값(빈 글·공백뿐·null·false·0·빈 목록)
+  이거나 앞뒤에 공백·줄바꿈이 붙어 있던 것 — 그 크롭의 cell_key 는 바뀐다(다음 실행에서 새 생성으로 잡힌다). 그 밖의 스펙은
+  바이트 그대로. 본문 경로(render_body)의 줄바꿈 검사는 정리된 값을 본다 — 틀에 들어가지 않는 줄바꿈(self_restore 의 guide_color,
+  앞뒤에만 붙은 줄바꿈)은 막지 않고, 값 가운데의 줄바꿈은 지금처럼 막는다.
 """
 
 from __future__ import annotations
