@@ -1165,7 +1165,7 @@ window.DPV2Inspector = (() => {
       if (Store.state.rightTab === "retouch" && isPicked) {
         const msEntry = Store.getMaskStackState(activeCand.key);
         const curRev = Store.state.S && Store.state.S.rev !== undefined ? Store.state.S.rev : null;
-        if (!msEntry || (!msEntry.loaded && !msEntry.loading && !msEntry.error) || (msEntry.loaded && msEntry.rev !== curRev && !msEntry.loading)) {
+        if (!msEntry || (!msEntry.loaded && !msEntry.loading && !msEntry.error) || (msEntry.loaded && !msEntry.error && msEntry.rev !== curRev && !msEntry.loading)) {
           Store.loadMaskStack(patch.id, activeCand.key, false);
         }
       }
@@ -1174,6 +1174,7 @@ window.DPV2Inspector = (() => {
       const stackRec = stackEntry ? stackEntry.stack : null;
       const stackHist = (stackRec && Array.isArray(stackRec.hist)) ? stackRec.hist : [];
       const stackBusy = !!Store.state.maskStackBusy || !!(stackEntry && stackEntry.saving);
+      const stackLoading = canMaskStack && isPicked && !!(stackEntry && stackEntry.loading);
 
       // #C24-7: ★ 미채택 후보에서는 카드를 잠그고 「먼저 ★ 채택」 배너를 띄운다
       const lockBanner = $("retouch-not-picked-banner");
@@ -1198,6 +1199,9 @@ window.DPV2Inspector = (() => {
         } else if (stackBusy) {
           stackStatusEl.textContent = "마스크 필터 저장 중…";
           stackStatusEl.classList.add("busy");
+        } else if (stackLoading) {
+          stackStatusEl.textContent = "마스크 설정 불러오는 중…";
+          stackStatusEl.classList.add("busy");
         } else if (stackEntry && stackEntry.error) {
           stackStatusEl.textContent = `마스크 조회 오류: ${stackEntry.error}`;
           stackStatusEl.classList.add("err");
@@ -1208,8 +1212,8 @@ window.DPV2Inspector = (() => {
           stackStatusEl.textContent = "기본값 (필터 없음)";
         }
       }
-      if (btnStackUndo) btnStackUndo.disabled = !canMaskStack || !isPicked || stackBusy || stackHist.length === 0;
-      if (btnStackReset) btnStackReset.disabled = !canMaskStack || !isPicked || stackBusy || !stackRec;
+      if (btnStackUndo) btnStackUndo.disabled = !canMaskStack || !isPicked || stackBusy || stackLoading || stackHist.length === 0;
+      if (btnStackReset) btnStackReset.disabled = !canMaskStack || !isPicked || stackBusy || stackLoading || !stackRec;
 
       const f = Store.getCandidateFilters(patch, activeCand);
       const fadeSum = (f.fadeTop || 0) + (f.fadeBottom || 0) + (f.fadeLeft || 0) + (f.fadeRight || 0);
@@ -1225,7 +1229,7 @@ window.DPV2Inspector = (() => {
         card.querySelectorAll("input, button, select").forEach((ctrl) => {
           const isStackCtrl = ctrl.hasAttribute("data-toggle-filter")
             || ["rt-feather", "rt-fade-top", "rt-fade-bottom", "rt-fade-left", "rt-fade-right", "rt-opacity"].includes(ctrl.id);
-          ctrl.disabled = locked || (canMaskStack && stackBusy && isStackCtrl);
+          ctrl.disabled = locked || (canMaskStack && (stackBusy || stackLoading) && isStackCtrl);
         });
       });
 
@@ -2908,20 +2912,23 @@ window.DPV2Inspector = (() => {
       const p = Store.primaryPatch();
       const cand = Store.currentCandidate(p);
       if (!p || !cand) return;
-      const f = Store.getCandidateFilters(p, cand);
-      const nextFeather = Math.min(32, Math.max(8, f.feather));
       if (Api.can("v2_mask_stack") && Store.isCandidatePicked(p, cand)) {
-        const entry = Store.getMaskStackState(cand.key);
-        const curOff = Array.isArray(entry && entry.stack && entry.stack.off) ? entry.stack.off : [];
-        const nextOff = curOff.filter((x) => x !== "edge");
-        await Store.updateMaskStack(p.id, cand.key, {
-          op: "set",
-          off: nextOff,
-          edge: { feather: nextFeather },
+        // #C56 P0-②: 서버 스택을 먼저 읽은 뒤 off 에서 edge 만 빼고 페더는 8 미만일 때만 올린다
+        await Store.updateMaskStack(p.id, cand.key, (stack) => {
+          const curOff = Array.isArray(stack && stack.off) ? stack.off : [];
+          const nextOff = curOff.filter((x) => x !== "edge");
+          const curFeather = (stack && stack.edge && typeof stack.edge.feather === "number") ? stack.edge.feather : 0;
+          const nextFeather = Math.min(32, Math.max(8, curFeather));
+          return {
+            op: "set",
+            off: nextOff,
+            edge: { feather: nextFeather },
+          };
         });
       } else {
+        const f = Store.getCandidateFilters(p, cand);
         f.edgeEnabled = true;
-        f.feather = nextFeather;
+        f.feather = Math.min(32, Math.max(8, f.feather));
         Store.emit("filters");
       }
     });
@@ -2993,16 +3000,17 @@ window.DPV2Inspector = (() => {
           return;
         }
         const layerKey = btn.dataset.toggleFilter;
-        // #C24-4: 플래그 ON 일 때 눈 토글은 값을 0/1.0 으로 덮어쓰지 않고 POST mask/stack 의 off 목록으로만 보낸다
+        // #C24-4 · #C56 P0-②: 플래그 ON 일 때 눈 토글은 서버 스택을 먼저 읽은 뒤 off 목록만 갱신한다
         if (Api.can("v2_mask_stack")) {
           const serverLayer = layerKey === "color" ? "opacity" : layerKey;
           if (!["brush", "edge", "transform", "opacity"].includes(serverLayer)) return;
-          const entry = Store.getMaskStackState(cand.key);
-          const curOff = new Set(Array.isArray(entry && entry.stack && entry.stack.off) ? entry.stack.off : []);
-          if (curOff.has(serverLayer)) curOff.delete(serverLayer);
-          else curOff.add(serverLayer);
-          const orderedOff = ["brush", "edge", "transform", "opacity"].filter((k) => curOff.has(k));
-          await Store.updateMaskStack(p.id, cand.key, { op: "set", off: orderedOff });
+          await Store.updateMaskStack(p.id, cand.key, (stack) => {
+            const curOff = new Set(Array.isArray(stack && stack.off) ? stack.off : []);
+            if (curOff.has(serverLayer)) curOff.delete(serverLayer);
+            else curOff.add(serverLayer);
+            const orderedOff = ["brush", "edge", "transform", "opacity"].filter((k) => curOff.has(k));
+            return { op: "set", off: orderedOff };
+          });
           return;
         }
         const f = Store.getCandidateFilters(p, cand);
@@ -3176,7 +3184,7 @@ window.DPV2Inspector = (() => {
         Store.toast("후보정 변형을 서버에 적용했습니다.", "ok");
         await Store.refreshAll(true);
         if (Store.state.mask && Store.state.mask.key === cand.key && !Store.state.mask.dirty) {
-          await Store.openMaskSession(cand.key, { forceReopen: true });
+          await Store.openMaskSession(cand.key, { forceReopen: true, onlyIfClean: true });
         } else if (Api.can("v2_mask_stack")) {
           await Store.loadMaskStack(p.id, cand.key, true);
         }

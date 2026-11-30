@@ -2780,6 +2780,9 @@ window.DPV2Store = (() => {
       return maskStackLoadInFlight.get(candKey);
     }
     entry.loading = true;
+    queueMicrotask(() => {
+      if (entry.loading) emit("mask-stack");
+    });
     const p = (async () => {
       try {
         const info = await Api.getMask(state.root, candKey);
@@ -2791,45 +2794,60 @@ window.DPV2Store = (() => {
             loadMaskFinalToSession(state.mask, info.final);
           }
         }
-        emit("mask-stack");
         return entry;
       } catch (err) {
         entry.error = (err && err.message) || "마스크 설정을 읽지 못했습니다.";
-        emit("mask-stack");
         return entry;
       } finally {
         entry.loading = false;
         maskStackLoadInFlight.delete(candKey);
+        emit("mask-stack");
       }
     })();
     maskStackLoadInFlight.set(candKey, p);
     return p;
   }
 
-  // #C24-3 · #C24-4 · #C24-5: POST mask/stack (부분 갱신 · undo · reset · 409 changed 재동기화 · 실패 시 서버 값 원복)
-  async function updateMaskStack(cropId, candKey, body) {
+  // #C24-3 · #C24-4 · #C24-5 · #C56 P0-②: POST mask/stack (미조회 시 선조회 후 본문 계산 · 실패 시 미전송 · 409 changed 재동기화)
+  async function updateMaskStack(cropId, candKey, bodyOrBuilder) {
     if (!Api.can("v2_mask_stack")) {
       return { ok: false, unsupported: true, error: "마스크 필터 스택 기능이 아직 켜져 있지 않습니다." };
     }
-    if (!state.root || !candKey || !body || !body.op) {
+    if (!state.root || !candKey || !bodyOrBuilder) {
+      return { ok: false, reason: "invalid" };
+    }
+    if (typeof bodyOrBuilder !== "function" && !bodyOrBuilder.op) {
       return { ok: false, reason: "invalid" };
     }
     if (state.maskStackBusy) {
       return { ok: false, busy: true };
     }
     let entry = ensureMaskStackEntry(candKey);
-    if (!entry.loaded && !entry.error) {
-      await loadMaskStack(cropId, candKey, false);
-      entry = ensureMaskStackEntry(candKey);
-    }
-    const prevStack = entry.stack;
-    const prevOff = Array.isArray(prevStack && prevStack.off) ? prevStack.off : [];
-    const seen = (prevStack && typeof prevStack.at === "string") ? prevStack.at : "";
-
     state.maskStackBusy = true;
-    entry.saving = true;
     emit("mask-stack");
+    let prevStack = entry.stack;
     try {
+      const curRev = state.S && state.S.rev !== undefined ? state.S.rev : null;
+      const needsLoad = !entry.loaded || !!entry.error || (curRev !== null && entry.rev !== curRev);
+      if (needsLoad) {
+        await loadMaskStack(cropId, candKey, !!entry.error);
+        entry = ensureMaskStackEntry(candKey);
+        if (!entry.loaded || entry.error) {
+          const loadErr = entry.error || "마스크 설정을 먼저 읽지 못해 저장을 중단했습니다.";
+          toast(loadErr, "err");
+          return { ok: false, reason: "load_failed", error: loadErr };
+        }
+      }
+      prevStack = entry.stack;
+      const body = (typeof bodyOrBuilder === "function") ? bodyOrBuilder(prevStack, entry) : bodyOrBuilder;
+      if (!body || !body.op) {
+        return { ok: false, reason: "invalid" };
+      }
+      const prevOff = Array.isArray(prevStack && prevStack.off) ? prevStack.off : [];
+      const seen = (prevStack && typeof prevStack.at === "string") ? prevStack.at : "";
+
+      entry.saving = true;
+      emit("mask-stack");
       const res = await Api.postMaskStack(state.root, Object.assign({ key: candKey, seen }, body));
       if (res && res.unsupported) {
         syncCandidateFiltersFromStack(cropId, candKey, prevStack);
@@ -2849,8 +2867,8 @@ window.DPV2Store = (() => {
       if (state.mask && state.mask.key === candKey) {
         state.mask.stack = entry.stack;
         if (tfToggled && !state.mask.dirty) {
-          // 변형 눈이 바뀌면 편집 창(rect)·3층 그림(layers)이 달라지므로 세션을 재열기한다
-          openMaskSession(candKey, { forceReopen: true });
+          // 변형 눈이 바뀌면 편집 창(rect)·3층 그림(layers)이 달라지므로 미저장 획이 없을 때만 세션을 재열기한다(#C56 P0-①b)
+          openMaskSession(candKey, { forceReopen: true, onlyIfClean: true });
         } else if (entry.final) {
           loadMaskFinalToSession(state.mask, entry.final);
         }
@@ -2888,12 +2906,16 @@ window.DPV2Store = (() => {
     }
   }
 
+  let maskRectConfirming = false;
+
   async function openMaskSession(candKey, opts = {}) {
     if (!state.root || !candKey) {
       if (!state.mask || !state.mask.dirty) closeMaskSession();
       return null;
     }
     const forceReopen = !!(opts && opts.forceReopen);
+    const onlyIfClean = !!(opts && opts.onlyIfClean);
+    const startMask = state.mask;
     // #C13-7 · #C15-5: 다른 후보로 마스크를 열 때 앞 미저장 획이 있으면 저장 성공 또는 명시적 「버리기」 전까지 덮어쓰지 않는다
     if (!forceReopen && state.mask && state.mask.dirty && state.mask.key !== candKey) {
       if (maskSwitchAsking) {
@@ -2941,6 +2963,10 @@ window.DPV2Store = (() => {
           Api.fetchImageRgba(info.layers.over_url),
         ]);
         layers = { box: info.layers.box, under: under.data, patch: patch.data, over: over.data };
+      }
+      // #C56 P0-①(b): 자동 재열기 중(그림 수신 사이) 사용자가 새 획을 그렸거나 세션이 바뀌었으면 덮어쓰지 않는다
+      if (onlyIfClean && (state.mask !== startMask || (state.mask && state.mask.dirty))) {
+        return null;
       }
       state.mask = {
         key: candKey,
@@ -3000,10 +3026,29 @@ window.DPV2Store = (() => {
         rect: ms.win.join(","),
       }, px, ms.w, ms.h);
       if (res && res.conflict) {
-        // #C24-7 (STUDIO_UX_V2C_SPEC §10.3-7): 변형·변형 눈으로 편집 창이 달라진 뒤의 409 rect_changed 는 새 창으로 세션을 다시 연다
+        // #C24-7 · #C56 P0-①(a): 변형으로 편집 창이 달라진 409 rect_changed — 미저장 획이 있으면 자동 재열기하지 않고 사용자 확인 뒤에만 버린다
         if (res.reason === "rect_changed") {
+          if (ms.dirty) {
+            toast("변형으로 편집 창이 바뀌어 지금 그린 획은 이 창에 저장할 수 없습니다.", "err");
+            if (!maskRectConfirming) {
+              maskRectConfirming = true;
+              let reopenOk = false;
+              try {
+                reopenOk = await Data.askDialogConfirm(
+                  "변형으로 편집 창이 바뀌어 지금 그린 획은 이 창에 저장할 수 없습니다.\n그린 획을 버리고 최신 편집 창으로 마스크를 다시 열까요?",
+                  { ok: "획을 버리고 다시 열기", cancel: "현재 획 유지", danger: true }
+                );
+              } finally {
+                maskRectConfirming = false;
+              }
+              if (reopenOk && state.mask === ms) {
+                await openMaskSession(ms.key, { forceReopen: true });
+              }
+            }
+            return res;
+          }
           toast("변형으로 편집 창이 바뀌어 최신 편집 창으로 마스크를 다시 엽니다.", "err");
-          await openMaskSession(ms.key, { forceReopen: true });
+          await openMaskSession(ms.key, { forceReopen: true, onlyIfClean: true });
           return res;
         }
         toast(res.error || "다른 창에서 마스크가 변경되었습니다 — 최신 상태로 다시 열어주세요.", "err");
