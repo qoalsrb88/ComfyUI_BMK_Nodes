@@ -71,12 +71,16 @@ spec_from_manifest 규칙 (최소 스펙)
 -----------------------------------
 - target: 매니페스트 타깃 dict 하나, 또는 None(크롭의 모든 타깃 → 다중 타깃 스펙).
 - 이름: overrides 타깃 name → target.name_en → store.translate(label, glossary) → label 그대로(+경고).
-- refs: overrides 타깃 refs → target.refs → crop.refs_auto 에서 1개 선택(+경고, self_restore 면 안 함):
+- refs: self_restore 면 늘 비운다(스펙·매니페스트에 refs 가 남아 있어도 올리지 않는다). 그 밖에는
+  overrides 타깃 refs → target.refs → crop.refs_auto 에서 1개 선택(+경고):
   crop.refs_main(Studio S2 가 고정한 대표)이 refs_auto 안이면 그것, 아니면 자동 선택(auto_pick_ref) —
   크롭 이름으로 시작 → `_t` 컷아웃 → 크롭 이름과 공통 접두 길이 → refs_auto 순서.
   refs_dir 가 있으면 상대 경로를 refs_dir 기준으로 합치고, 없는 파일은 경고.
 - mode: overrides → target.mode → "ref_correct". 렌더가 깨지는 조합은 고치고 경고:
   sketch_guide 인데 spec guide 없음 → ref_correct, ref_correct·sketch_guide 인데 refs 없음 → self_restore.
+- guide_color·guide_type 은 모드가 정해진 뒤 정리한다(normalize_guide_keys): guide_color 는 앞뒤 공백을 떼고 빈 값이면
+  없는 것으로, self_restore 면 뺀다(가이드 그림을 올리지 않는다), sketch_guide 에 없으면 green. guide_type 이 빈 값이면
+  뺀다(outline). 렌더러는 시제품 그대로라 값을 다듬지 않으므로 — render 에 넘기는 스펙은 이 함수를 거친 것이어야 한다.
 - ref_correct·sketch_guide 의 detail 이 비면 DEFAULT_DETAIL 을 넣고 경고(빈 detail 은 "in @image2: ." 로 렌더됨).
 - 크롭 공통 키(canvas, guide, before_paste, ref_style, style_note, preserve, notes)는 overrides 가 이긴다.
   canvas 기본값 = crop.source(프로젝트 루트 기준 상대 경로, 평탄화 전 원본) — 평탄화본으로 바꾸는 것은 호출자 몫.
@@ -93,6 +97,10 @@ Studio S2 (2026-10, TEMPLATE_VERSION 그대로) — _auto_pick_ref → 공개 �
   refs 선택에 crop.refs_main. 렌더러·변형·평탄화는 바꾸지 않음(고정 때 refs_main = 지금 자동 선택이라 cell_key 그대로).
 UX v2-A (2026-11, TEMPLATE_VERSION 그대로) — 스펙 "_v2"(목적·한국어 지시·AI 자동·쓸 글)와 본문 경로(render_body — 틀은 render 의 것,
   Target…Integration 만 "Request:" + 본문, template 칸 "dp-body/1"). 렌더러·변형·평탄화는 바꾸지 않음(_v2 없는 스펙은 바이트 그대로).
+충실도 감사 F-009·F-010 (2026-11, TEMPLATE_VERSION 그대로) — self_restore 는 레퍼런스·가이드를 올리지 않고, 빈 guide_color 는 없는
+  것으로, sketch_guide 의 기본색은 green. **렌더러는 고치지 않고** spec_from_manifest 의 정리(normalize_guide_keys)로 낸다.
+  결과가 달라지는 스펙 = self_restore 에 refs·guide_color 가 적혀 있던 것, guide_color 가 빈 글·공백(또는 앞뒤 공백)이던 것 —
+  그 크롭의 cell_key 는 바뀐다(다음 실행에서 새 생성으로 잡힌다). 그 밖의 스펙은 바이트 그대로.
 """
 
 from __future__ import annotations
@@ -164,20 +172,6 @@ def _join(items):
     return ", ".join(items[:-1]) + f", and {items[-1]}"
 
 
-def _target_refs(t: dict) -> list:
-    return [] if t.get("mode") == "self_restore" else list(t.get("refs") or [])
-
-
-def _guide_color(t: dict) -> str:
-    return str(t.get("guide_color") or "").strip() or "green"
-
-
-def _uses_guide(t: dict) -> bool:
-    return t.get("mode") == "sketch_guide" or (
-        t.get("mode") != "self_restore" and bool(str(t.get("guide_color") or "").strip())
-    )
-
-
 def _plan_images(spec):
     """Upload order: canvas, guide, before-paste, then refs in target order (deduplicated)."""
     order, roles = [], {}
@@ -189,12 +183,12 @@ def _plan_images(spec):
         roles[path].append(role)
 
     add(spec["canvas"], ("canvas", None))
-    if spec.get("guide") and any(_uses_guide(t) for t in spec["targets"]):
+    if spec.get("guide") and any(t["mode"] == "sketch_guide" or t.get("guide_color") for t in spec["targets"]):
         add(spec["guide"], ("guide", None))
     if spec.get("before_paste") and any(t["mode"] == "paste_harmonize" for t in spec["targets"]):
         add(spec["before_paste"], ("before", None))
     for t in spec["targets"]:
-        for r in _target_refs(t):
+        for r in t.get("refs", []):
             add(r, ("ref", t["id"]))
     return order, roles
 
@@ -250,10 +244,9 @@ def render(spec: dict) -> dict:
     lines.append(canvas)
 
     # Guide
-    guided = [t for t in targets
-              if t["mode"] == "sketch_guide" or (t["mode"] == "paste_harmonize" and bool(str(t.get("guide_color") or "").strip()))]
+    guided = [t for t in targets if t["mode"] == "sketch_guide" or (t["mode"] == "paste_harmonize" and t.get("guide_color") and g)]
     if guided and g:
-        marks = _join(f"{_guide_color(t)} {GUIDE_NOUN[t.get('guide_type') or 'outline']}" + (f" = Target {t['id']}" if multi else "")
+        marks = _join(f"{t['guide_color']} {GUIDE_NOUN[t.get('guide_type', 'outline')]}" + (f" = Target {t['id']}" if multi else "")
                       for t in guided)
         lines.append(f"Guide: {g} is {c} with annotation marks ({marks}). The marks only show where things go and how"
                      f" much area they cover; they are not artwork. The output must contain no trace of them.")
@@ -288,7 +281,7 @@ def render(spec: dict) -> dict:
 
 def _target_line(t, c, g, b, tok, multi):
     name = t["name"]
-    refs = [tok(r) for r in _target_refs(t)]
+    refs = [tok(r) for r in t.get("refs", [])]
     r = _join(refs) if refs else ""
     obj = t.get("ref_object") or f"the {name}"
     head = f"- Target {t['id']} — {name}" if multi else f"- {name[0].upper() + name[1:]}"
@@ -314,7 +307,7 @@ def _target_line(t, c, g, b, tok, multi):
 
     if mode == "sketch_guide":
         action = action or "add"
-        col, gt = _guide_color(t), t.get("guide_type") or "outline"
+        col, gt = t.get("guide_color", "green"), t.get("guide_type", "outline")
         noun = f"{col} {GUIDE_NOUN[gt]}"
         verb = {"add": f"Add the {name} where {g} marks it with the {noun}.",
                 "relocate": f"Move the {name}: remove it from its current place, restoring what lies behind it, and draw it"
@@ -330,8 +323,7 @@ def _target_line(t, c, g, b, tok, multi):
         return f"{head} (reference: {r}; guide: {noun} in {g}): {body}{text}"
 
     if mode == "paste_harmonize":
-        gcol = str(t.get("guide_color") or "").strip()
-        where = f" (outlined in {gcol} in {g})" if g and gcol else ""
+        where = f" (outlined in {t['guide_color']} in {g})" if g and t.get("guide_color") else ""
         body = (f"A cutout of the {name} has been roughly pasted into {c}{where}. Its design, position, scale, and"
                 f" orientation are already correct—keep them. Re-render it so it belongs in the painting: clean up cutout"
                 f" edges, halos, and leftover outlines; match {c}'s line weight, shading, texture, and sharpness;")
@@ -365,7 +357,7 @@ def variant_specs(spec: dict) -> dict:
         for t in spec["targets"]:
             s = copy.deepcopy(spec)
             s["targets"] = [copy.deepcopy(t)]
-            if t["mode"] not in ("sketch_guide", "paste_harmonize") and (t.get("mode") == "self_restore" or not str(t.get("guide_color") or "").strip()):
+            if t["mode"] not in ("sketch_guide", "paste_harmonize") and not t.get("guide_color"):
                 s["guide"] = None
             out[f"V2_isolate_{t['id']}"] = s
     s = copy.deepcopy(spec)
@@ -522,6 +514,26 @@ def auto_pick_ref(crop_name: str, refs_auto: list) -> str:
     return max(enumerate(refs_auto), key=key)[1]
 
 
+def normalize_guide_keys(tt: dict) -> None:
+    """모드가 정해진 타깃의 guide_color·guide_type 을 렌더러가 읽는 꼴로 정리한다(그 자리에서 고친다).
+
+    렌더러(_plan_images·render·_target_line)는 시제품 그대로라 값을 다듬지 않는다 — guide_color 가 「있으면」 가이드 그림을
+    올리고 그 글자를 그대로 문장에 넣는다. 그래서 스펙을 만드는 여기서 맞춘다:
+    - guide_color: 앞뒤 공백을 떼고, 빈 글·공백뿐이면 없는 것으로 본다(키를 뺀다).
+    - self_restore 는 가이드를 쓰지 않는다 — guide_color 가 남아 있어도 뺀다(이 타깃 때문에 가이드 그림이 올라가지 않게).
+    - sketch_guide 에 색이 없으면 기본색 green.
+    - guide_type: 빈 값(None·"")이면 뺀다 → 렌더러 기본값 outline."""
+    color = str(tt.get("guide_color") or "").strip()
+    if tt["mode"] == "self_restore" or not color:
+        tt.pop("guide_color", None)
+    else:
+        tt["guide_color"] = color
+    if tt["mode"] == "sketch_guide" and "guide_color" not in tt:
+        tt["guide_color"] = "green"
+    if "guide_type" in tt and not tt["guide_type"]:
+        del tt["guide_type"]
+
+
 def spec_from_manifest(crop: dict, target, refs_dir: str, glossary, overrides) -> dict:
     """매니페스트 crop 항목 + 타깃(dict, None=전부)에서 렌더 가능한 최소 스펙을 만든다(규칙은 모듈 docstring).
 
@@ -572,7 +584,7 @@ def spec_from_manifest(crop: dict, target, refs_dir: str, glossary, overrides) -
             raise ValueError(f"{tid}: mode {mode!r} 은 {MODES} 중 하나여야 합니다")
 
         if mode == "self_restore":
-            refs = []
+            refs = []   # 레퍼런스 없이 복원하는 모드 — 스펙에 refs 가 남아 있어도 올리지 않는다(범례에도 없다)
         elif "refs" in o:
             refs = [str(r) for r in o["refs"] or []]
         elif t.get("refs"):
@@ -604,6 +616,9 @@ def spec_from_manifest(crop: dict, target, refs_dir: str, glossary, overrides) -
         if tt["mode"] in ("ref_correct", "sketch_guide") and not str(tt.get("detail") or "").strip():
             tt["detail"] = DEFAULT_DETAIL
             warnings.append(f"{tid}: detail 이 없어 기본 설명을 넣었습니다 — specs/{crop_id}.json 에 레퍼런스 디자인을 적으세요")
+        if "guide_type" in tt and not tt["guide_type"]:
+            warnings.append(f"{tid}: guide_type 이 비어 있어 기본값 outline 으로 봅니다")
+        normalize_guide_keys(tt)
         spec["targets"].append(tt)
 
     ids = [t["id"] for t in spec["targets"]]
@@ -816,7 +831,7 @@ def v2_layout(spec: dict) -> list:
     order, roles = _plan_images(spec)
     slots = {path: [[kind, owner] for kind, owner in roles[path] if kind != "ref"] for path in order}
     for t in spec["targets"]:
-        for i, r in enumerate(_target_refs(t)):
+        for i, r in enumerate(t.get("refs", [])):
             slots[r].append(["ref", t["id"], i])
     return [slots[path] for path in order]
 

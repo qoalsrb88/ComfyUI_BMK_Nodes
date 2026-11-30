@@ -2137,6 +2137,7 @@ class BMKDesignPatchPrepare:
                 if t["mode"] in ("ref_correct", "sketch_guide") and not flat:
                     spec["warnings"].append(f"{t['id']}: 레퍼런스 파일을 읽지 못해 self_restore 로 바꿈")
                     t["mode"] = "self_restore"
+                    dprompt.normalize_guide_keys(t)  # 모드가 바뀌었으니 다시 — self_restore 는 가이드를 올리지 않는다
             probs = dprompt.validate_spec(spec)
             x0, y0, x1, y1 = crop["rect"]
             if models.is_forge_only(crop_model):

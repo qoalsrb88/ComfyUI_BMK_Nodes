@@ -1007,24 +1007,53 @@ def prompt_unit():
     check(P.validate_spec({"canvas": "c", "targets": []}) == ["targets 가 비어 있습니다"], "validate 빈 targets")
     check(P.validate_spec("x") == ["스펙이 dict 가 아닙니다"], "validate 비 dict")
 
+    # F-009·F-010 은 스펙을 만드는 단계(spec_from_manifest 의 정리 — normalize_guide_keys)에서 낸다. 렌더러는 시제품 그대로라
+    # 값을 다듬지 않는다(아래 P2 의 AST 대조) — 그래서 여기서도 render 에 날 스펙을 넣지 않고 spec_from_manifest 를 거친다.
+    def _norm_crop(mode, refs):
+        return {"id": "nrm", "name": "nrm", "source": "c.png",
+                "targets": [{"id": "A", "label": "sleeve", "name_en": "sleeve", "mode": mode, "refs": list(refs)}]}
+
     # F-009: self_restore 타깃에 refs·guide_color 가 남아 있어도 전송 이미지·범례·v2_layout 에 포함하지 않는다
-    sr_with_ref = {"crop_id": "sr_ref", "canvas": "c.png", "guide": "unused_guide.png", "targets": [
-        {"id": "A", "name": "sleeve", "mode": "self_restore", "refs": ["unused_ref.png"], "guide_color": "red"}]}
+    sr_with_ref = P.spec_from_manifest(_norm_crop("self_restore", ["unused_ref.png"]), None, "", {}, {
+        "guide": "unused_guide.png", "targets": [{"id": "A", "refs": ["also_unused.png"], "guide_color": "red"}]})
     sr_out = P.render(sr_with_ref)
-    check("(no reference)" in sr_out["prompt"] and sr_out["images"] == ["c.png"]
+    check(sr_with_ref["targets"][0]["refs"] == [] and "guide_color" not in sr_with_ref["targets"][0]
+          and "(no reference)" in sr_out["prompt"] and sr_out["images"] == ["c.png"]
           and "design reference" not in sr_out["prompt"] and "Guide:" not in sr_out["prompt"]
           and P.v2_layout(sr_with_ref) == [[["canvas", None]]]
-          and P.v2_images(sr_with_ref) == [("c.png", "canvas")],
+          and P.v2_images(sr_with_ref) == [("c.png", "canvas")]
+          and all(v["images"] == ["c.png"] for v in P.variants(sr_with_ref).values()),
           f"F-009 self_restore 는 refs·미사용 guide 를 렌더·전송 목록에서 제외 {sr_out['images']}")
+    # 같은 크롭의 다른 타깃이 가이드를 쓰면 가이드는 올라가되, self_restore 타깃 때문은 아니다(범례 번호가 밀리지 않는다)
+    mix = _norm_crop("ref_correct", ["r.png"])
+    mix["targets"].append({"id": "B", "label": "strap", "name_en": "strap", "mode": "self_restore", "refs": ["unused_ref.png"]})
+    mix_sp = P.spec_from_manifest(mix, None, "", {}, {"guide": "g.png", "targets": [
+        {"id": "A", "detail": "gold clip"}, {"id": "B", "guide_color": "red"}]})
+    check(P.render(mix_sp)["images"] == ["c.png", "r.png"],
+          f"F-009 self_restore 의 guide_color 만으로는 가이드를 올리지 않음 {P.render(mix_sp)['images']}")
 
     # F-010: sketch_guide 타깃에서 guide_color 를 생략하거나 비워도 validate_spec·render 가 green 기본색으로 일치
-    for gc_val in ({}, {"guide_color": ""}, {"guide_color": None}):
-        sg_spec = {"crop_id": "sg_def", "canvas": "c.png", "guide": "g.png", "targets": [
-            {"id": "A", "name": "clip", "mode": "sketch_guide", "refs": ["r.png"], "detail": "gold clip", **gc_val}]}
-        check(P.validate_spec(sg_spec) == [], f"F-010 sketch_guide guide_color 생략 validate 통과 {gc_val}")
+    for gc_val in ({}, {"guide_color": ""}, {"guide_color": None}, {"guide_color": "   "}, {"guide_type": None}, {"guide_type": ""}):
+        sg_spec = P.spec_from_manifest(_norm_crop("sketch_guide", ["r.png"]), None, "", {}, {
+            "guide": "g.png", "targets": [{"id": "A", "detail": "gold clip", **gc_val}]})
+        check(P.validate_spec(sg_spec) == [] and sg_spec["targets"][0]["guide_color"] == "green"
+              and "guide_type" not in sg_spec["targets"][0]
+              and ("guide_type" in gc_val) == any("guide_type 이 비어" in w for w in sg_spec["warnings"]),
+              f"F-010 sketch_guide guide_color 생략 validate 통과 {gc_val} {sg_spec['targets'][0]}")
         sg_out = P.render(sg_spec)
         check("annotation marks (green outline)" in sg_out["prompt"] and "guide: green outline in @image2" in sg_out["prompt"],
               f"F-010 sketch_guide 기본색 green 렌더 일치 {gc_val}")
+    # 정리 규칙: 앞뒤 공백은 뗀다 · 빈 글·공백뿐이면 없는 것(그 타깃 때문에 가이드가 올라가지 않는다) · 정한 값은 그대로
+    for mode in ("ref_correct", "paste_harmonize"):
+        for raw, want_color, want_guide in (("  ", None, False), ("", None, False), (" blue ", "blue", True), ("blue", "blue", True)):
+            nsp = P.spec_from_manifest(_norm_crop(mode, ["r.png"]), None, "", {}, {
+                "guide": "g.png", "before_paste": "b.png", "targets": [{"id": "A", "detail": "gold clip", "guide_color": raw}]})
+            imgs = P.render(nsp)["images"]
+            check(nsp["targets"][0].get("guide_color") == want_color and ("g.png" in imgs) == want_guide,
+                  f"정리 {mode} guide_color {raw!r} → {nsp['targets'][0].get('guide_color')!r} · 가이드 {'g.png' in imgs}")
+    t_norm = {"mode": "self_restore", "guide_color": "red", "guide_type": None}
+    P.normalize_guide_keys(t_norm)   # Prepare 가 레퍼런스를 읽지 못해 모드를 바꾼 뒤 다시 부르는 꼴
+    check(t_norm == {"mode": "self_restore"}, f"정리 self_restore 는 guide_color·빈 guide_type 을 뺌 {t_norm}")
 
     if "toast" in SPECS:
         s = copy.deepcopy(SPECS["toast"])
