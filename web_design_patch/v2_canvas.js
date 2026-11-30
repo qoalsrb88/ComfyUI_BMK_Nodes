@@ -192,19 +192,31 @@ window.DPV2Canvas = (() => {
     ovImg.style.width = `${Math.max(1, x2 - x1)}px`;
     ovImg.style.height = `${Math.max(1, y2 - y1)}px`;
 
-    // 비파괴 스마트 필터 실시간 프리뷰 적용 (#C13-6②: 후보 key 별 필터 초안 사용)
+    // 비파괴 스마트 필터 실시간 프리뷰 적용 (#C13-6② · #C24-6: v2_mask_stack ON 의 ★ 채택 후보는 서버 합성본 #canvas-composite 가
+    // 이미 스택(페더·페이드·불투명도·변형 눈)을 반영하므로, 미저장 변형 초안이나 화면 전용 색감(밝기/채도)이 없으면 중복 덮어쓰기를 숨긴다)
     const f = Store.getCandidateFilters(patch, cand);
+    const hasLocalColor = !!(f.bright || f.sat);
+    const touched = f._touched || {};
+    const hasUnsavedTf = !!(touched.dx || touched.dy || touched.rot || touched.scale);
+    const stackOn = Api.can("v2_mask_stack");
+    if (!info.previewing && stackOn && !hasLocalColor && !hasUnsavedTf) {
+      ovImg.classList.add("hidden");
+      if (badge) badge.classList.add("hidden");
+      return;
+    }
+
     const filters = [];
-    if (f.colorEnabled) {
-      if (f.bright !== 0) filters.push(`brightness(${1 + f.bright / 100})`);
-      if (f.sat !== 0) filters.push(`saturate(${1 + f.sat / 100})`);
-      ovImg.style.opacity = String((f.opacity ?? 100) / 100);
+    if (f.bright !== 0) filters.push(`brightness(${1 + f.bright / 100})`);
+    if (f.sat !== 0) filters.push(`saturate(${1 + f.sat / 100})`);
+    if (!stackOn || info.previewing) {
+      ovImg.style.opacity = f.colorEnabled ? String((f.opacity ?? 100) / 100) : "1";
     } else {
       ovImg.style.opacity = "1";
     }
     ovImg.style.filter = filters.length ? filters.join(" ") : "";
 
-    if (f.transformEnabled && (f.dx || f.dy || f.rot || (f.scale && f.scale !== 100))) {
+    if (f.transformEnabled && (hasUnsavedTf || !stackOn || info.previewing)
+        && (f.dx || f.dy || f.rot || (f.scale && f.scale !== 100))) {
       ovImg.style.transform = `translate(${f.dx || 0}px, ${f.dy || 0}px) rotate(${f.rot || 0}deg) scale(${(f.scale || 100) / 100})`;
     } else {
       ovImg.style.transform = "";
@@ -918,15 +930,20 @@ window.DPV2Canvas = (() => {
     const out = ctx.createImageData(bw, bh);
     const { under, patch, over } = ms.layers;
     const [wx1, wy1] = ms.win;
+    // #C24-6 (STUDIO_UX_V2C_SPEC §10.3-6): 저장된 결과(!dirty)이고 서버 final 마스크가 로드됐으면 final 을 마스크 자리에 넣어 ★ 합성과 일치시킨다
+    const maskBuf = (!ms.dirty && Api.can("v2_mask_stack") && ms.finalPx && ms.finalPx.length === ms.w * ms.h)
+      ? ms.finalPx
+      : ms.m;
     for (let y = 0; y < bh; y++) {
       for (let x = 0; x < bw; x++) {
         const i4 = (y * bw + x) * 4;
         const mx = (bx1 + x) - wx1, my = (by1 + y) - wy1;
         let a = 0;
-        if (mx >= 0 && mx < ms.w && my >= 0 && my < ms.h) a = ms.m[my * ms.w + mx];
+        if (mx >= 0 && mx < ms.w && my >= 0 && my < ms.h) a = maskBuf[my * ms.w + mx];
+        const pa = (patch[i4 + 3] / 255) * a;
         const oa = over[i4 + 3] / 255;
         for (let c = 0; c < 3; c++) {
-          const blend = under[i4 + c] * (1 - a) + patch[i4 + c] * a;
+          const blend = under[i4 + c] + (patch[i4 + c] - under[i4 + c]) * pa;
           out.data[i4 + c] = Math.round(blend * (1 - oa) + over[i4 + c] * oa);
         }
         out.data[i4 + 3] = 255;
@@ -1043,11 +1060,20 @@ window.DPV2Canvas = (() => {
       if (window.DPV2Overlays) window.DPV2Overlays.openSheetOverlay();
       return;
     }
+    const showHud = toolName === "brush" || toolName === "eraser";
+    if (showHud) {
+      const p = Store.primaryPatch();
+      const cand = Store.currentCandidate(p);
+      if (cand && typeof Store.isCandidatePicked === "function" && !Store.isCandidatePicked(p, cand)) {
+        if (Store.state.mask && !Store.state.mask.dirty) Store.closeMaskSession();
+        Store.toast("먼저 ★ 채택한 후보에서만 브러시 마스크를 편집할 수 있습니다.");
+        return;
+      }
+    }
     Store.state.tool = toolName;
     document.querySelectorAll(".tool-btn").forEach((b) => b.classList.toggle("on", b.dataset.tool === toolName));
     const vp = $("canvas-viewport");
     if (vp) vp.className = `canvas-viewport mode-${toolName}`;
-    const showHud = toolName === "brush" || toolName === "eraser";
     const hud = $("brush-hud");
     if (hud) hud.classList.toggle("hidden", !showHud);
     const lbl = $("brush-mode-label");
@@ -1055,7 +1081,7 @@ window.DPV2Canvas = (() => {
     if (showHud) {
       const p = Store.primaryPatch();
       const cand = Store.currentCandidate(p);
-      // #C07-5 · #C13-7: 마스크 편집 세션은 현재 선택된 후보와 일치할 때만 유지하되 미저장 획은 강제로 버리지 않는다
+      // #C07-5 · #C13-7 · #C24-7: 마스크 편집 세션은 ★ 채택된 현재 후보와 일치할 때만 연다
       if (!cand) {
         if (Store.state.mask && !Store.state.mask.dirty) Store.closeMaskSession();
         Store.toast("먼저 생성된 후보가 있는 영역을 선택해 주세요.");
@@ -1097,7 +1123,12 @@ window.DPV2Canvas = (() => {
       }
 
       if (Store.state.tool === "brush" || Store.state.tool === "eraser") {
-        const curCand = Store.currentCandidate();
+        const curPatch = Store.primaryPatch();
+        const curCand = Store.currentCandidate(curPatch);
+        if (curCand && typeof Store.isCandidatePicked === "function" && !Store.isCandidatePicked(curPatch, curCand)) {
+          Store.toast("먼저 ★ 채택한 후보에서만 브러시 마스크를 편집할 수 있습니다.");
+          return;
+        }
         if (!curCand || !Store.state.mask || Store.state.mask.key !== curCand.key) {
           if (curCand) {
             Store.openMaskSession(curCand.key);
@@ -1137,7 +1168,7 @@ window.DPV2Canvas = (() => {
         // #C15-3: 회전 손잡이는 영역 공통 filters 가 아니라 활성 후보별 초안(getCandidateFilters)에 쓴다
         const cand = Store.currentCandidate(hit.patch);
         const filters = Store.getCandidateFilters(hit.patch, cand);
-        filters.transformEnabled = true;
+        if (!Api.can("v2_mask_stack")) filters.transformEnabled = true;
         view.drag = {
           type: "rotate",
           patch: hit.patch,
@@ -1560,6 +1591,9 @@ window.DPV2Canvas = (() => {
         updateSnapButton();
         if (snapPop && !snapPop.classList.contains("hidden")) renderSnapPopover();
       } else if (reason === "mask") {
+        renderMaskPreview();
+      } else if (reason === "mask-stack") {
+        renderCandidateOverlay();
         renderMaskPreview();
       }
     });

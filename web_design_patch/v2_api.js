@@ -147,14 +147,37 @@ window.DPV2Api = (() => {
   const saveToForge = (root) => postJson("forge/save", { root });
   const exportDownloadUrl = (root) => apiUrl("export/file?" + qs({ root }));
 
-  // ── 5. 마스크 · 후보정 변형 (L 8-bit PNG 인코더 내장) ──
+  // ── 5. 마스크 · 후보정 변형 · 비파괴 마스크 필터 스택 (L 8-bit PNG 인코더 내장) ──
   const getMask = (root, key) => getJson("mask?" + qs({ root, key }));
   const adjustMask = (root, body) => postJson("mask/adjust", Object.assign({ root }, body));
+
+  // #C24-1 · #C24-3: V2-C 비파괴 마스크 필터 스택 (caps.v2_mask_stack 게이트 · 경로 글자 그대로 "mask/stack")
+  async function postMaskStack(root, body) {
+    if (!can("v2_mask_stack")) {
+      return { ok: false, unsupported: true, error: "마스크 필터 스택 기능이 아직 켜져 있지 않습니다." };
+    }
+    const op = body && body.op;
+    const payload = {
+      root: String(root || ""),
+      key: String((body && body.key) || ""),
+      seen: typeof (body && body.seen) === "string" ? body.seen : "",
+      op,
+    };
+    if (op === "set") {
+      if (Array.isArray(body.off)) payload.off = body.off.slice();
+      if (body.edge && typeof body.edge === "object") payload.edge = body.edge;
+      if (body.opacity !== undefined) payload.opacity = Math.round(Number(body.opacity));
+    }
+    return postJson("mask/stack", payload);
+  }
 
   async function fetchImageRgba(rel) {
     const url = apiUrl(rel);
     if (!url) throw new Error("이미지 주소가 잘못되었습니다");
-    const res = await fetch(url);
+    const res = await fetch(url, { cache: "no-store" });
+    if (res.status === 409) {
+      throw Object.assign(new Error("마스크 이미지가 변경되었습니다"), { status: 409, stale: true });
+    }
     if (!res.ok) throw new Error(`이미지 불러오기 실패 (HTTP ${res.status})`);
     const blob = await res.blob();
     const bmp = await createImageBitmap(blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
@@ -367,7 +390,7 @@ window.DPV2Api = (() => {
     getPipeline, savePipelineSettings, getPlan, getProgress,
     pickCandidate, rejectCandidate, drainRun,
     getSeams, saveToForge, exportDownloadUrl,
-    getMask, adjustMask, fetchImageRgba, encodePngL, saveMaskPng,
+    getMask, adjustMask, postMaskStack, fetchImageRgba, encodePngL, saveMaskPng,
     getSpec, saveSpec, assistPrompt, getCropGen, postCropGen, submitAdapter, submitStage, applyChecked, waitJob, getJobQueue,
   };
 })();
