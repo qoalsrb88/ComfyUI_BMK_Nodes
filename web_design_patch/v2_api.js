@@ -176,7 +176,14 @@ window.DPV2Api = (() => {
     if (!url) throw new Error("이미지 주소가 잘못되었습니다");
     const res = await fetch(url, { cache: "no-store" });
     if (res.status === 409) {
-      throw Object.assign(new Error("마스크 이미지가 변경되었습니다"), { status: 409, stale: true });
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      // #C61 (BL-22): 응답 본문의 reason 이 "stale" 일 때만 stale 로 판정(본문을 읽지 못하면 기존과 같이 stale 폴백)
+      const isStale = data === null || (!!data && typeof data === "object" && data.reason === "stale");
+      const msg = (data && typeof data.error === "string" && data.error)
+        ? data.error
+        : (isStale ? "마스크 이미지가 변경되었습니다" : "마스크 이미지 요청이 충돌했습니다 (HTTP 409)");
+      throw Object.assign(new Error(msg), { status: 409, stale: isStale, reason: data && data.reason, data });
     }
     if (!res.ok) throw new Error(`이미지 불러오기 실패 (HTTP ${res.status})`);
     const blob = await res.blob();

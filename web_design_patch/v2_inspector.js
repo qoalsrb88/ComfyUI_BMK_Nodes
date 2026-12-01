@@ -1214,6 +1214,13 @@ window.DPV2Inspector = (() => {
       }
       if (btnStackUndo) btnStackUndo.disabled = !canMaskStack || !isPicked || stackBusy || stackLoading || stackHist.length === 0;
       if (btnStackReset) btnStackReset.disabled = !canMaskStack || !isPicked || stackBusy || stackLoading || !stackRec;
+      const btnFinalReload = $("btn-rt-final-reload");
+      if (btnFinalReload) {
+        const showFinalReload = !!(canMaskStack && isPicked && Store.state.mask
+          && Store.state.mask.key === activeCand.key && Store.state.mask.finalStaleExhausted);
+        btnFinalReload.classList.toggle("hidden", !showFinalReload);
+        btnFinalReload.disabled = stackBusy || stackLoading;
+      }
 
       const f = Store.getCandidateFilters(patch, activeCand);
       const fadeSum = (f.fadeTop || 0) + (f.fadeBottom || 0) + (f.fadeLeft || 0) + (f.fadeRight || 0);
@@ -2970,6 +2977,12 @@ window.DPV2Inspector = (() => {
       if (res && res.ok) {
         await Store.loadMaskStack(p.id, cand.key, true);
       }
+    });
+
+    const btnFinalReload = $("btn-rt-final-reload");
+    if (btnFinalReload) btnFinalReload.addEventListener("click", async () => {
+      if (!Api.can("v2_mask_stack")) return;
+      await Store.reloadMaskFinal();
     });
 
     const btnStackUndo = $("btn-rt-stack-undo");
