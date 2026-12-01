@@ -333,6 +333,26 @@ window.DPV2Api = (() => {
     return postJson("crop_gen", { root, seen, changes });
   }
 
+  // ── 6.6 V2-C Forge 후보정 읽기·눈/되돌리기 (STUDIO_UX_V2C_SPEC §10.9 · #C24 8~17 · caps.v2_postprocess 게이트) ──
+  // 유료 실행은 오직 submitStage("postprocess", ...) → DPSubmit.submitPaid("postprocess", ...) 경로만 사용한다.
+  async function getPostprocess(root) {
+    if (!can("v2_postprocess")) return null;
+    return getJson("postprocess?" + qs({ root }));
+  }
+
+  async function setPostprocess(root, body) {
+    if (!can("v2_postprocess")) {
+      return { ok: false, unsupported: true, error: "후보정 기능이 아직 켜져 있지 않습니다." };
+    }
+    const payload = {
+      root: String(root || ""),
+      key: String((body && body.key) || ""),
+      seen: typeof (body && body.seen) === "string" ? body.seen : "",
+      op: String((body && body.op) || ""),
+    };
+    return postJson("postprocess/set", payload);
+  }
+
   // ── 7. 유료·무료 실행 제출 어댑터 (STUDIO_UX_V2A_SPEC §3.6 · 계약 §7.4 D4·D5: 공용 모듈 DPSubmit 만 호출) ──
   function submitAdapter() {
     return window.DPSubmit || null;
@@ -398,6 +418,6 @@ window.DPV2Api = (() => {
     pickCandidate, rejectCandidate, drainRun,
     getSeams, saveToForge, exportDownloadUrl,
     getMask, adjustMask, postMaskStack, fetchImageRgba, encodePngL, saveMaskPng,
-    getSpec, saveSpec, assistPrompt, getCropGen, postCropGen, submitAdapter, submitStage, applyChecked, waitJob, getJobQueue,
+    getSpec, saveSpec, assistPrompt, getCropGen, postCropGen, getPostprocess, setPostprocess, submitAdapter, submitStage, applyChecked, waitJob, getJobQueue,
   };
 })();

@@ -33,6 +33,9 @@ window.DPV2Inspector = (() => {
       if (p && cand && Store.isCandidatePicked(p, cand)) {
         Store.loadMaskStack(p.id, cand.key, false);
       }
+      if (Api.can("v2_postprocess")) {
+        Store.loadPostprocess(false);
+      }
     }
     renderInspector();
   }
@@ -1048,12 +1051,15 @@ window.DPV2Inspector = (() => {
           const cTl = Data.trafficLight(cand, patch.seam);
 
           const candModelTag = Data.formatCandidateModelTag(cand);
-          const modelRow = (candModelTag || cand.old_cell)
+          const hasPostOn = !!(cand.post && cand.post.on);
+          const postTitle = hasPostOn ? `후보정 적용 중 (${cand.post.label || cand.post.tool || "후보정"})` : "";
+          const modelRow = (candModelTag || cand.old_cell || hasPostOn)
             ? Data.el("div", {
               className: "cand-model-row",
-              title: `${candModelTag || "모델 기록 없음"}${cand.old_cell ? " · 현재 설정과 다른 옛 조건" : ""}`,
+              title: `${candModelTag || "모델 기록 없음"}${cand.old_cell ? " · 현재 설정과 다른 옛 조건" : ""}${postTitle ? ` · ${postTitle}` : ""}`,
             },
               candModelTag ? Data.el("span", { className: "cand-model-pill", text: candModelTag }) : null,
+              hasPostOn ? Data.el("span", { className: "cand-post-badge", text: "후보정", title: postTitle }) : null,
               cand.old_cell ? Data.el("span", { className: "cand-old-badge", text: "옛 조건" }) : null,
             )
             : null;
@@ -1152,15 +1158,20 @@ window.DPV2Inspector = (() => {
       }
     }
 
-    // ── TAB 3: 후보정 (비파괴 스마트 필터 · #C24 1~7) ──
+    // ── TAB 3: 후보정 (비파괴 스마트 필터 · #C24 1~7 + Forge 후보정 #C24 8~17) ──
     const activeCand = Store.currentCandidate(patch);
     const canRetouch = !!(patch && activeCand);
-    const rtEmpty = $("retouch-empty"), rtCont = $("retouch-content");
-    if (rtEmpty) rtEmpty.classList.toggle("hidden", canRetouch);
-    if (rtCont) rtCont.classList.toggle("hidden", !canRetouch);
+    const selPatches = Store.selectedPatches();
+    const batchPostKeys = collectPostprocessKeys(patch, activeCand);
+    const hasBatchPost = !canRetouch && selPatches.length > 1 && batchPostKeys.length > 0;
+    const rtEmpty = $("retouch-empty"), rtCont = $("retouch-content"), rtFiltersWrap = $("retouch-filters-wrap");
+    if (rtEmpty) rtEmpty.classList.toggle("hidden", canRetouch || hasBatchPost);
+    if (rtCont) rtCont.classList.toggle("hidden", !canRetouch && !hasBatchPost);
+    if (rtFiltersWrap) rtFiltersWrap.classList.toggle("hidden", !canRetouch);
 
+    const activePicked = canRetouch ? Store.isCandidatePicked(patch, activeCand) : false;
     if (canRetouch) {
-      const isPicked = Store.isCandidatePicked(patch, activeCand);
+      const isPicked = activePicked;
       const canMaskStack = Api.can("v2_mask_stack");
       if (Store.state.rightTab === "retouch" && isPicked) {
         const msEntry = Store.getMaskStackState(activeCand.key);
@@ -1253,14 +1264,426 @@ window.DPV2Inspector = (() => {
       setRange("rt-opacity", f.opacity); setTxt("rt-opacity-val", `${f.opacity}%`);
       setRange("rt-bright", f.bright); setTxt("rt-bright-val", f.bright > 0 ? `+${f.bright}` : String(f.bright));
       setRange("rt-sat", f.sat); setTxt("rt-sat-val", f.sat > 0 ? `+${f.sat}` : String(f.sat));
+    }
 
-      // Forge 후처리 버튼 게이트
-      const canPost = Api.can("v2_postprocess");
-      const upBtn = $("btn-tool-upscale"), bgBtn = $("btn-tool-bgremove");
-      if (upBtn) upBtn.disabled = !canPost;
-      if (bgBtn) bgBtn.disabled = !canPost;
-      setTxt("upscale-desc", canPost ? "업스케일 · 질감 정리 실행" : "Phase V2-C 연결 대기 중");
-      setTxt("bgremove-desc", canPost ? "배경 제거(RMBG) 누끼 실행" : "Phase V2-C 연결 대기 중");
+    // Forge 후처리 도구 섹션 (#C24 8~17 · 다중 선택 중 주 패치에 후보가 없어도 ★ 대상이 있으면 노출)
+    if (canRetouch || hasBatchPost) {
+      renderPostprocessSection(patch, activeCand, activePicked);
+    }
+  }
+
+  // ── Forge 후보정 UI 상태 (옵션 목록·한도·모델명은 전량 GET /postprocess 응답 기준 · #C24 8~17) ──
+  const ppUi = {
+    model: "",
+    scale: 2,
+    maskOffset: 0,
+    maskBlur: 0,
+  };
+
+  function collectPostprocessKeys(patch, activeCand) {
+    const selList = Store.selectedPatches();
+    if (selList.length <= 1) {
+      if (!patch || !activeCand || !Store.isCandidatePicked(patch, activeCand)) return [];
+      return [activeCand.key];
+    }
+    const keys = [];
+    const seen = new Set();
+    for (const p of selList) {
+      if (!p) continue;
+      const cur = Store.currentCandidate(p);
+      let k = "";
+      if (cur && Store.isCandidatePicked(p, cur)) {
+        k = cur.key;
+      } else if (p.pickedCand && p.pickedCand.key) {
+        k = p.pickedCand.key;
+      } else if (Array.isArray(p.pickedKeys) && p.pickedKeys.length) {
+        k = p.pickedKeys[0];
+      }
+      if (k && !seen.has(k)) {
+        seen.add(k);
+        keys.push(k);
+      }
+    }
+    return keys;
+  }
+
+  function findPatchLabelByCandKey(candKey) {
+    const patches = Store.getPatches();
+    for (const p of patches) {
+      if (!p || !Array.isArray(p.candidates)) continue;
+      const found = p.candidates.find((c) => c.key === candKey);
+      if (found) return `${p.name} #${found.n || 1}`;
+    }
+    const row = Store.getPostprocessCand(candKey);
+    if (row && row.crop_id) {
+      const p = Store.getPatch(row.crop_id);
+      return (p && p.name) || row.crop_id;
+    }
+    return candKey;
+  }
+
+  function renderPostprocessSection(patch, activeCand, isPicked) {
+    const setTxt = (id, t) => { const el = $(id); if (el) el.textContent = t; };
+    const toggleHidden = (id, hide) => { const el = $(id); if (el) el.classList.toggle("hidden", !!hide); };
+    const canPost = Api.can("v2_postprocess");
+    const upBtn = $("btn-tool-upscale"), bgBtn = $("btn-tool-bgremove");
+    const statusEl = $("pp-card-status");
+
+    if (!canPost) {
+      if (statusEl) {
+        statusEl.textContent = "꺼짐";
+        statusEl.className = "pp-card-status";
+      }
+      toggleHidden("pp-error-banner", true);
+      toggleHidden("pp-running-banner", true);
+      toggleHidden("pp-active-card", true);
+      toggleHidden("pp-meta-bar", true);
+      toggleHidden("pp-upscale-opts", true);
+      toggleHidden("pp-upscale-why", true);
+      toggleHidden("pp-bg-opts", true);
+      toggleHidden("pp-bg-why", true);
+      toggleHidden("pp-feedback-list", true);
+      if (upBtn) { upBtn.disabled = true; upBtn.title = "Forge 사용량이 잡힙니다"; }
+      if (bgBtn) { bgBtn.disabled = true; bgBtn.title = "Forge 사용량이 잡힙니다"; }
+      setTxt("upscale-title", "업스케일 · 질감 정리");
+      setTxt("upscale-desc", "서버에서 후보정 기능이 꺼져 있습니다");
+      setTxt("bgremove-title", "배경 제거 (누끼)");
+      setTxt("bgremove-desc", "서버에서 후보정 기능이 꺼져 있습니다");
+      return;
+    }
+
+    const pp = Store.state.postprocess;
+    const curRev = Store.state.S && Store.state.S.rev !== undefined ? Store.state.S.rev : null;
+    if (Store.state.rightTab === "retouch" && !pp.loading && (!pp.loaded && !pp.error || (pp.loaded && !pp.error && pp.rev !== curRev))) {
+      Store.loadPostprocess(false);
+    }
+
+    const ppBusy = !!(pp.busy || pp.submitting || pp.running || pp.loading);
+    const limit = (pp.limits && Number.isFinite(pp.limits.per_request)) ? pp.limits.per_request : 8;
+    const selPatches = Store.selectedPatches();
+    const isMultiSelect = selPatches.length > 1;
+    const targetKeys = collectPostprocessKeys(patch, activeCand);
+    const isMultiTarget = targetKeys.length > 1;
+    const singleKey = (targetKeys.length === 1) ? targetKeys[0] : null;
+    const candView = singleKey ? Store.getPostprocessCand(singleKey) : null;
+    const post = candView ? candView.post : null;
+    const singleIsPrimary = !!(singleKey && activeCand && isPicked && activeCand.key === singleKey);
+
+    if (statusEl) {
+      statusEl.className = "pp-card-status";
+      if (pp.running) {
+        statusEl.textContent = "진행 중";
+        statusEl.classList.add("busy");
+      } else if (pp.submitting) {
+        statusEl.textContent = "확인 중";
+        statusEl.classList.add("busy");
+      } else if (pp.loading) {
+        statusEl.textContent = "불러오는 중…";
+        statusEl.classList.add("busy");
+      } else if (pp.error) {
+        statusEl.textContent = "조회 오류";
+        statusEl.classList.add("err");
+      } else if (pp.loaded) {
+        statusEl.textContent = "준비됨";
+        statusEl.classList.add("ready");
+      } else {
+        statusEl.textContent = "대기 중";
+      }
+    }
+
+    // 조회 오류 배너
+    toggleHidden("pp-error-banner", !pp.error);
+    if (pp.error) setTxt("pp-error-text", `후보정 상태 조회 실패: ${pp.error}`);
+    const retryBtn = $("btn-pp-retry");
+    if (retryBtn) retryBtn.disabled = !!pp.loading;
+
+    // 진행 중 배너 (실제 서버 작업 진행 중에만 노출 — 승인 상자 대기 중에는 띄우지 않음)
+    const isRunning = !!pp.running;
+    toggleHidden("pp-running-banner", !isRunning);
+    if (isRunning) {
+      const r = pp.running;
+      const tLabel = r && r.tool === "upscale" ? "업스케일" : (r && r.tool === "bg_removal" ? "배경 제거" : "후보정");
+      const prog = (r && Number.isFinite(r.total) && r.total > 0) ? ` (${r.done || 0}/${r.total})` : "";
+      setTxt("pp-running-text", `${tLabel} 진행 중${prog}… 완료되면 캔버스가 자동 갱신됩니다.`);
+    }
+
+    // 현재 ★ 후보 파생본 카드 (#C24-13~16 · 단일 대상이면 다중 선택 중에도 실제 대상의 파생본 상태를 표시)
+    const activeCard = $("pp-active-card");
+    const showActive = !!(singleKey && post);
+    toggleHidden("pp-active-card", !showActive);
+    if (showActive && activeCard) {
+      activeCard.classList.toggle("muted", !post.on);
+      const eyeBtn = $("btn-pp-toggle");
+      if (eyeBtn) {
+        eyeBtn.classList.toggle("on", !!post.on);
+        eyeBtn.disabled = ppBusy;
+        eyeBtn.title = post.on
+          ? "후보정 끄기 (값·결과 보존 — 원본 복귀)"
+          : "받아 둔 후보정 결과 다시 켜기 (사용량 없음)";
+        eyeBtn.innerHTML = "";
+        eyeBtn.append(Data.icon(post.on ? "eye" : "eyeOff", 13));
+      }
+      const targetPrefix = (!singleIsPrimary && singleKey) ? `[${findPatchLabelByCandKey(singleKey)}] ` : "";
+      setTxt("pp-active-label", targetPrefix + (post.label || (post.tool === "upscale" ? "업스케일" : "배경 제거")));
+      const szText = Array.isArray(post.size) && post.size.length === 2 ? `${post.size[0]}×${post.size[1]}` : "";
+      if (post.on) {
+        const histTxt = post.hist > 0 ? ` · 이전 ${post.hist}단계` : "";
+        setTxt("pp-active-meta", `${szText ? `${szText} · ` : ""}적용 중${histTxt}`);
+      } else {
+        setTxt("pp-active-meta", `꺼짐 (받아 둔 결과 — 다시 켜도 사용량 없음)${szText ? ` · ${szText}` : ""}`);
+      }
+      // #C24-14: 이어 쓰기 입력 출처 명시
+      toggleHidden("pp-chain-hint", !post.on);
+      if (post.on) {
+        setTxt("pp-chain-hint", `현재 입력: 후보정 결과 (${post.label || post.tool}) — 다음 도구가 이 결과 위에 이어 적용됩니다.`);
+      }
+      // 결과 경고 표시 (비율 불일치 · 크기 미확대 · 알파 없음)
+      const warns = Array.isArray(post.warnings) ? post.warnings.filter(Boolean) : [];
+      const warnBox = $("pp-active-warnings");
+      toggleHidden("pp-active-warnings", !warns.length);
+      if (warnBox) {
+        warnBox.innerHTML = "";
+        for (const w of warns) warnBox.append(Data.el("div", { text: `⚠ ${w}` }));
+      }
+      // #C24-16: 배경 제거 파생본 미니 프리뷰 (배경 표시 모드 반영 — 화면 전용)
+      const showBgPreview = !!(post.tool === "bg_removal" && post.url);
+      toggleHidden("pp-bg-preview-wrap", !showBgPreview);
+      if (showBgPreview) {
+        const prevBox = $("pp-bg-preview-box");
+        const prevImg = $("pp-bg-preview-img");
+        if (prevBox) {
+          prevBox.classList.remove("bg-checker", "bg-light", "bg-dark");
+          prevBox.classList.add(`bg-${pp.bgPreviewBg || "checker"}`);
+        }
+        const resolvedUrl = Api.apiUrl(post.url);
+        if (prevImg && resolvedUrl && prevImg.dataset.srcRel !== post.url) {
+          prevImg.dataset.srcRel = post.url;
+          prevImg.src = resolvedUrl;
+        }
+      }
+      const btnCmp = $("btn-pp-compare");
+      if (btnCmp) btnCmp.disabled = !post.url;
+      const btnUndo = $("btn-pp-undo");
+      if (btnUndo) {
+        btnUndo.disabled = ppBusy;
+        btnUndo.title = post.hist > 0 ? `이전 단계로 되돌리기 (${post.hist}단계 남음)` : "원본 후보로 되돌리기";
+      }
+      const btnReset = $("btn-pp-reset");
+      if (btnReset) btnReset.disabled = ppBusy;
+    }
+
+    // 해상도 여유 · 다중 선택 배지 (다중 선택에서는 대상이 1장이어도 실제 유료 대상을 명시)
+    const densityEl = $("pp-density-info");
+    const selBadgeEl = $("pp-selection-badge");
+    const showMultiBadge = !!(isMultiSelect && targetKeys.length > 0);
+    const showMetaBar = !!(candView || showMultiBadge);
+    toggleHidden("pp-meta-bar", !showMetaBar);
+    if (densityEl) {
+      densityEl.classList.remove("warn");
+      if (isMultiTarget) {
+        densityEl.textContent = `다중 후보정 대상: ★ 채택 ${targetKeys.length}장 (한 번에 최대 ${limit}장)`;
+      } else if (isMultiSelect && singleKey) {
+        const who = findPatchLabelByCandKey(singleKey);
+        const den = candView && typeof candView.density === "number" ? ` · 해상도 여유 ${candView.density}×` : "";
+        densityEl.textContent = `선택 중 ★ 대상 1장: ${who}${den}`;
+        if (candView && typeof candView.density === "number" && candView.density < 1) densityEl.classList.add("warn");
+      } else if (candView) {
+        const s0 = Array.isArray(candView.size) ? `${candView.size[0]}×${candView.size[1]}` : "-";
+        const pl = Array.isArray(candView.placed) ? `${candView.placed[0]}×${candView.placed[1]}` : "-";
+        const den = candView.density;
+        if (typeof den === "number") {
+          densityEl.textContent = `원본 ${s0} · 배치 ${pl} · 해상도 여유 ${den}×${den < 1 ? " (늘어나 보임)" : ""}`;
+          if (den < 1) densityEl.classList.add("warn");
+        } else {
+          densityEl.textContent = `원본 ${s0} · 배치 ${pl}`;
+        }
+      } else {
+        densityEl.textContent = "";
+      }
+    }
+    if (selBadgeEl) {
+      selBadgeEl.classList.toggle("hidden", !showMultiBadge);
+      if (showMultiBadge) selBadgeEl.textContent = `★ ${targetKeys.length}/${limit}`;
+    }
+
+    // 업스케일 모델 · 배율 (서버 GET /postprocess 응답 기준 · #C24-9)
+    const upTools = pp.tools && pp.tools.upscale;
+    const upModels = (upTools && Array.isArray(upTools.models)) ? upTools.models : [];
+    const upSelEl = $("pp-upscale-model");
+    const upScaleEl = $("pp-upscale-scale");
+    toggleHidden("pp-upscale-opts", !upTools);
+    let selectedUpModel = null;
+    if (upTools && upSelEl && upScaleEl) {
+      const validIds = upModels.map((m) => m.id);
+      if (!ppUi.model || !validIds.includes(ppUi.model)) {
+        ppUi.model = (upTools.default_model && validIds.includes(upTools.default_model))
+          ? upTools.default_model
+          : (validIds[0] || "");
+      }
+      upSelEl.innerHTML = "";
+      for (const m of upModels) {
+        const opt = Data.el("option", {
+          value: m.id,
+          text: `${m.name}${m.external ? " (외부)" : ""}${m.available ? "" : " · 사용 불가"}`,
+        });
+        if (m.id === ppUi.model) opt.selected = true;
+        upSelEl.append(opt);
+      }
+      selectedUpModel = upModels.find((m) => m.id === ppUi.model) || upModels[0] || null;
+      upSelEl.disabled = ppBusy || !upModels.length;
+
+      const serverScales = Array.isArray(upTools.scales) && upTools.scales.length ? upTools.scales : [2, 4];
+      const candScales = (!isMultiTarget && candView && candView.can && candView.can.upscale && Array.isArray(candView.can.upscale.scales) && candView.can.upscale.scales.length)
+        ? candView.can.upscale.scales
+        : serverScales;
+      if (!candScales.includes(ppUi.scale)) {
+        ppUi.scale = candScales[0];
+      }
+      upScaleEl.innerHTML = "";
+      for (const sc of candScales) {
+        const opt = Data.el("option", { value: String(sc), text: `×${sc}` });
+        if (sc === ppUi.scale) opt.selected = true;
+        upScaleEl.append(opt);
+      }
+      upScaleEl.disabled = ppBusy || !candScales.length;
+    }
+
+    const singleUpCan = (!isMultiTarget && candView && candView.can && candView.can.upscale) || null;
+    const anyUpModelAvail = upModels.some((m) => m.available);
+    // 가용 모델이 있을 때 singleUpCan.ok === false 는 알파/최대 크기 등 이미지 자체 제약.
+    // 모델이 목록에서 빠진 경우(available === false)에는 이미 받아 둔 결과 재사용·복구(reuse/recover)가 가능하므로
+    // 버튼을 열어 두고 공용 제출 경로(postprocess/plan)의 서버 판정을 따른다.
+    const blockedByUpImage = !!(singleUpCan && singleUpCan.ok === false && anyUpModelAvail);
+    let upWhy = "";
+    if (!targetKeys.length) {
+      upWhy = "★ 채택된 후보를 선택해야 후보정할 수 있습니다.";
+    } else if (targetKeys.length > limit) {
+      upWhy = `한 번에 최대 ${limit}장까지 후보정할 수 있습니다 (현재 ${targetKeys.length}장).`;
+    } else if (blockedByUpImage && singleUpCan.why) {
+      upWhy = singleUpCan.why;
+    } else if (selectedUpModel && !selectedUpModel.available) {
+      upWhy = `${selectedUpModel.why || "목록에 없는 모델입니다"} — 받아 둔 결과 재사용·복구만 가능합니다.`;
+    } else if (singleUpCan && !singleUpCan.ok && singleUpCan.why) {
+      upWhy = singleUpCan.why;
+    }
+    toggleHidden("pp-upscale-why", !upWhy);
+    if (upWhy) setTxt("pp-upscale-why", upWhy);
+
+    const isChainedUpscale = !!(!isMultiTarget && singleKey && post && post.on && post.tool === "upscale");
+    const upModelName = selectedUpModel ? selectedUpModel.name : "업스케일";
+    if (isMultiTarget) {
+      setTxt("upscale-title", `업스케일 · 질감 정리 (${targetKeys.length}장)`);
+      setTxt("upscale-desc", `${upModelName} · ×${ppUi.scale} · 선택 ★ ${targetKeys.length}장 일괄 적용`);
+    } else if (isMultiSelect && singleKey) {
+      const who = findPatchLabelByCandKey(singleKey);
+      setTxt("upscale-title", isChainedUpscale ? "다시 업스케일 (★ 1장)" : "업스케일 · 질감 정리 (★ 1장)");
+      setTxt("upscale-desc", `${who} · ${upModelName} · ×${ppUi.scale}`);
+    } else if (isChainedUpscale) {
+      // #C24-14: 이미 업스케일한 ★ 에 다시 업스케일 시 새 요청임을 명확히 구분
+      setTxt("upscale-title", "다시 업스케일");
+      setTxt("upscale-desc", `${upModelName} · ×${ppUi.scale} · 현재 업스케일 결과에 추가 적용 (새 요청)`);
+    } else {
+      setTxt("upscale-title", "업스케일 · 질감 정리");
+      setTxt("upscale-desc", upTools ? `${upModelName} · ×${ppUi.scale}` : "후보정 정보를 불러오는 중…");
+    }
+    const upDisabled = ppBusy || !upTools || !targetKeys.length || targetKeys.length > limit || blockedByUpImage;
+    if (upBtn) {
+      upBtn.disabled = upDisabled;
+      upBtn.title = "Forge 사용량이 잡힙니다";
+    }
+
+    // 배경 제거 옵션 (서버 GET /postprocess 응답 기준 · #C24-9 · #C24-16)
+    const bgTools = pp.tools && pp.tools.bg_removal;
+    toggleHidden("pp-bg-opts", !bgTools);
+    if (bgTools) {
+      setTxt("pp-bg-model-label", bgTools.model || "RMBG-2.0");
+      const offBounds = (bgTools.opts && Array.isArray(bgTools.opts.mask_offset)) ? bgTools.opts.mask_offset : [-64, 64];
+      const blurBounds = (bgTools.opts && Array.isArray(bgTools.opts.mask_blur)) ? bgTools.opts.mask_blur : [0, 64];
+      const offEl = $("pp-bg-offset"), blurEl = $("pp-bg-blur");
+      if (offEl) {
+        offEl.min = String(offBounds[0]);
+        offEl.max = String(offBounds[1]);
+        ppUi.maskOffset = Math.max(offBounds[0], Math.min(offBounds[1], ppUi.maskOffset));
+        offEl.value = String(ppUi.maskOffset);
+        offEl.disabled = ppBusy;
+        setTxt("pp-bg-offset-val", ppUi.maskOffset > 0 ? `+${ppUi.maskOffset}` : String(ppUi.maskOffset));
+      }
+      if (blurEl) {
+        blurEl.min = String(blurBounds[0]);
+        blurEl.max = String(blurBounds[1]);
+        ppUi.maskBlur = Math.max(blurBounds[0], Math.min(blurBounds[1], ppUi.maskBlur));
+        blurEl.value = String(ppUi.maskBlur);
+        blurEl.disabled = ppBusy;
+        setTxt("pp-bg-blur-val", String(ppUi.maskBlur));
+      }
+      document.querySelectorAll("#pp-bg-preview-seg [data-pp-bg]").forEach((b) => {
+        b.classList.toggle("on", b.dataset.ppBg === (pp.bgPreviewBg || "checker"));
+      });
+    }
+
+    const singleBgCan = (!isMultiTarget && candView && candView.can && candView.can.bg_removal) || null;
+    let bgWhy = "";
+    if (!targetKeys.length) {
+      bgWhy = "★ 채택된 후보를 선택해야 배경을 제거할 수 있습니다.";
+    } else if (targetKeys.length > limit) {
+      bgWhy = `한 번에 최대 ${limit}장까지 후보정할 수 있습니다 (현재 ${targetKeys.length}장).`;
+    } else if (singleBgCan && !singleBgCan.ok && singleBgCan.why) {
+      bgWhy = singleBgCan.why;
+    }
+    toggleHidden("pp-bg-why", !bgWhy);
+    if (bgWhy) setTxt("pp-bg-why", bgWhy);
+
+    const bgModelName = (bgTools && bgTools.model) || "RMBG-2.0";
+    if (isMultiTarget) {
+      setTxt("bgremove-title", `배경 제거 (누끼) (${targetKeys.length}장)`);
+      setTxt("bgremove-desc", `${bgModelName} · 선택 ★ ${targetKeys.length}장 일괄 적용`);
+    } else if (isMultiSelect && singleKey) {
+      const who = findPatchLabelByCandKey(singleKey);
+      setTxt("bgremove-title", "배경 제거 (누끼) (★ 1장)");
+      setTxt("bgremove-desc", `${who} · ${bgModelName} · 침식/팽창 ${ppUi.maskOffset} · 흐림 ${ppUi.maskBlur}`);
+    } else {
+      setTxt("bgremove-title", "배경 제거 (누끼)");
+      setTxt("bgremove-desc", bgTools
+        ? `${bgModelName} · 침식/팽창 ${ppUi.maskOffset} · 흐림 ${ppUi.maskBlur}`
+        : "후보정 정보를 불러오는 중…");
+    }
+    const bgDisabled = ppBusy || !bgTools || !targetKeys.length || targetKeys.length > limit
+      || !!(singleBgCan && singleBgCan.ok === false);
+    if (bgBtn) {
+      bgBtn.disabled = bgDisabled;
+      bgBtn.title = "Forge 사용량이 잡힙니다";
+    }
+
+    // 패치별 실행 결과 피드백 (failed · warnings · blocked · #C24-10 · #C24-12)
+    const fbBox = $("pp-feedback-list");
+    if (fbBox) {
+      const entries = [...pp.feedbackByKey.entries()];
+      fbBox.classList.toggle("hidden", entries.length === 0);
+      fbBox.innerHTML = "";
+      if (entries.length) {
+        const head = Data.el("div", { className: "pp-fb-item" },
+          Data.el("strong", { text: "후보정 결과 알림" }),
+          Data.el("button", {
+            type: "button",
+            className: "text-link-btn",
+            text: "지우기",
+            onClick: () => Store.clearPostprocessFeedback(),
+          }),
+        );
+        fbBox.append(head);
+        for (const [k, info] of entries) {
+          const who = findPatchLabelByCandKey(k);
+          if (info.blocked) {
+            fbBox.append(Data.el("div", { className: "pp-fb-item err", text: `${who}: ${info.blocked}` }));
+          }
+          for (const e of info.failed || []) {
+            fbBox.append(Data.el("div", { className: "pp-fb-item err", text: `${who} 실패: ${e}` }));
+          }
+          for (const w of info.warnings || []) {
+            fbBox.append(Data.el("div", { className: "pp-fb-item warn", text: `${who} 주의: ${w}` }));
+          }
+        }
+      }
     }
   }
 
@@ -1294,7 +1717,8 @@ window.DPV2Inspector = (() => {
     }
     if (rightEl) rightEl.textContent = models.length ? models.join(", ") : "-";
 
-    const flowBusy = !!(Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy);
+    const postRunning = !!(Store.state.postprocess && (Store.state.postprocess.submitting || Store.state.postprocess.running));
+    const flowBusy = !!(Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy || postRunning);
     const btnRun = $("btn-run-selected");
     if (btnRun) {
       // #C15-2 · R2-4 · #C43-9 · #C46-1: AI 프롬프트 작성·합성 적용·패치별/프로젝트 모델 설정 저장 중에도 생성 단추를 비활성화해 옛 조건 승인 상자를 막는다
@@ -3206,6 +3630,136 @@ window.DPV2Inspector = (() => {
       }
     });
 
+    // ── Forge 후처리 도구 이벤트 (#C24 8~17 · DPSubmit.submitPaid("postprocess", ...) 경로만 사용) ──
+    const currentSinglePostKey = () => {
+      const p = Store.primaryPatch();
+      const cand = Store.currentCandidate(p);
+      const keys = collectPostprocessKeys(p, cand);
+      return keys.length === 1 ? keys[0] : null;
+    };
+
+    const btnPpRetry = $("btn-pp-retry");
+    if (btnPpRetry) btnPpRetry.addEventListener("click", () => Store.loadPostprocess(true));
+
+    const btnPpToggle = $("btn-pp-toggle");
+    if (btnPpToggle) btnPpToggle.addEventListener("click", async () => {
+      const key = currentSinglePostKey();
+      if (!key) return;
+      const row = Store.getPostprocessCand(key);
+      if (!row || !row.post) return;
+      await Store.setPostprocessState(key, row.post.on ? "off" : "on");
+    });
+
+    const btnPpUndo = $("btn-pp-undo");
+    if (btnPpUndo) btnPpUndo.addEventListener("click", async () => {
+      const key = currentSinglePostKey();
+      if (!key) return;
+      await Store.setPostprocessState(key, "undo");
+    });
+
+    const btnPpReset = $("btn-pp-reset");
+    if (btnPpReset) btnPpReset.addEventListener("click", async () => {
+      const key = currentSinglePostKey();
+      if (!key) return;
+      await Store.setPostprocessState(key, "reset");
+    });
+
+    const btnPpCompare = $("btn-pp-compare");
+    if (btnPpCompare) btnPpCompare.addEventListener("click", () => {
+      const key = currentSinglePostKey();
+      if (!key) return;
+      const row = Store.getPostprocessCand(key);
+      if (!row || !row.post || !row.post.url) return;
+      if (window.DPV2Overlays && typeof window.DPV2Overlays.openCompareOverlay === "function") {
+        window.DPV2Overlays.openCompareOverlay(key, {
+          mode: "postprocess",
+          patchId: row.crop_id || "",
+          postUrl: row.post.url,
+          postLabel: row.post.label || row.post.tool || "후보정",
+          tool: row.post.tool || "",
+        });
+      }
+    });
+
+    const ppUpModel = $("pp-upscale-model");
+    if (ppUpModel) ppUpModel.addEventListener("change", (e) => {
+      ppUi.model = String(e.target.value || "");
+      renderInspector();
+    });
+
+    const ppUpScale = $("pp-upscale-scale");
+    if (ppUpScale) ppUpScale.addEventListener("change", (e) => {
+      const n = Number(e.target.value);
+      if (Number.isFinite(n) && n > 0) ppUi.scale = n;
+      renderInspector();
+    });
+
+    const ppBgOff = $("pp-bg-offset");
+    if (ppBgOff) ppBgOff.addEventListener("input", (e) => {
+      const n = Math.round(Number(e.target.value));
+      if (Number.isFinite(n)) ppUi.maskOffset = n;
+      const vEl = $("pp-bg-offset-val");
+      if (vEl) vEl.textContent = ppUi.maskOffset > 0 ? `+${ppUi.maskOffset}` : String(ppUi.maskOffset);
+      const p = Store.primaryPatch();
+      const cand = Store.currentCandidate(p);
+      renderPostprocessSection(p, cand, !!(p && cand && Store.isCandidatePicked(p, cand)));
+    });
+
+    const ppBgBlur = $("pp-bg-blur");
+    if (ppBgBlur) ppBgBlur.addEventListener("input", (e) => {
+      const n = Math.round(Number(e.target.value));
+      if (Number.isFinite(n)) ppUi.maskBlur = n;
+      const vEl = $("pp-bg-blur-val");
+      if (vEl) vEl.textContent = String(ppUi.maskBlur);
+      const p = Store.primaryPatch();
+      const cand = Store.currentCandidate(p);
+      renderPostprocessSection(p, cand, !!(p && cand && Store.isCandidatePicked(p, cand)));
+    });
+
+    document.querySelectorAll("#pp-bg-preview-seg [data-pp-bg]").forEach((b) => {
+      b.addEventListener("click", () => {
+        Store.setPostBgPreviewMode(b.dataset.ppBg);
+      });
+    });
+
+    const btnToolUp = $("btn-tool-upscale");
+    if (btnToolUp) btnToolUp.addEventListener("click", async () => {
+      if (!Api.can("v2_postprocess")) return;
+      const p = Store.primaryPatch();
+      const cand = Store.currentCandidate(p);
+      const keys = collectPostprocessKeys(p, cand);
+      if (!keys.length) {
+        Store.toast("먼저 ★ 채택된 후보를 선택해 주세요.", "err");
+        return;
+      }
+      await Store.runPostprocess({
+        tool: "upscale",
+        keys,
+        model: ppUi.model || undefined,
+        scale: Number(ppUi.scale),
+      });
+    });
+
+    const btnToolBg = $("btn-tool-bgremove");
+    if (btnToolBg) btnToolBg.addEventListener("click", async () => {
+      if (!Api.can("v2_postprocess")) return;
+      const p = Store.primaryPatch();
+      const cand = Store.currentCandidate(p);
+      const keys = collectPostprocessKeys(p, cand);
+      if (!keys.length) {
+        Store.toast("먼저 ★ 채택된 후보를 선택해 주세요.", "err");
+        return;
+      }
+      await Store.runPostprocess({
+        tool: "bg_removal",
+        keys,
+        opts: {
+          mask_offset: Math.round(Number(ppUi.maskOffset)),
+          mask_blur: Math.round(Number(ppUi.maskBlur)),
+        },
+      });
+    });
+
     // 실행 도크 버튼
     const btnRun = $("btn-run-selected");
     if (btnRun) btnRun.addEventListener("click", () => runSelectedGeneration(false));
@@ -3254,9 +3808,10 @@ window.DPV2Inspector = (() => {
         renderRefVault();
         renderInspector();
         renderRunDock();
-      } else if (reason === "prefs" || reason === "mask-stack") {
+      } else if (reason === "prefs" || reason === "mask-stack" || reason === "postprocess") {
         if (reason === "prefs") renderPatchList();
         renderInspector();
+        if (reason === "postprocess") renderRunDock();
       } else if (reason === "filters") {
         // 캔버스 회전 손잡이 등으로 후보정 값이 바뀔 때 포커스를 깨지 않고 숫자 입력만 동기화한다
         const p = Store.primaryPatch();

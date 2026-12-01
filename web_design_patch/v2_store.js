@@ -50,6 +50,21 @@ window.DPV2Store = (() => {
     mask: null,      // 활성 마스크 편집 세션
     maskStackByKey: new Map(), // candKey -> { loaded, loading, saving, error, stack, final, adjust, rect, composite_sig, rev }
     maskStackBusy: false,
+    postprocess: {
+      loaded: false,
+      loading: false,
+      error: null,
+      rev: null,
+      tools: null,
+      limits: { per_request: 8 },
+      candsByKey: new Map(),
+      running: null,
+      busy: false,
+      submitting: false,
+      waitingPromptId: null,
+      bgPreviewBg: "checker", // checker | light | dark (화면 전용 — 서버 미전송)
+      feedbackByKey: new Map(), // candKey -> { failed: [], warnings: [], blocked: "" }
+    },
     selectedIds: new Set(),
     primaryId: null,
     lastClickedId: null,
@@ -2336,6 +2351,7 @@ window.DPV2Store = (() => {
       const d = await Api.getState(state.root, force || !prev ? undefined : prev.rev);
       let fullReload = !d.unchanged;
       let statusChanged = false;
+      let runningChanged = false;
       if (d.unchanged && prev) {
         const prevTitle = prev.title;
         prev.running = d.running;
@@ -2347,7 +2363,8 @@ window.DPV2Store = (() => {
           prev.export_state = d.export_state;
           prev.export_last = d.export_last;
         }
-        statusChanged = (!!prev.running !== prevRunning)
+        runningChanged = (!!prev.running !== prevRunning);
+        statusChanged = runningChanged
           || (!!prev.drain !== prevDrain)
           || (!!prev.drafting !== prevDrafting)
           || (prev.export_state !== prevExport)
@@ -2356,22 +2373,29 @@ window.DPV2Store = (() => {
             || d.refs_files_v !== prevRefsFilesVBefore || d.pipeline_rev !== prevPipeRevBefore
             || d.plan_v !== prevPlanVBefore) {
           fullReload = true;
-        } else if (Api.can("v2_crop_model") && !state.cropGenNeedsManualRetry && ("crop_gen_rev" in d)) {
-          // #C19-2 · R1-6 · #C43-2: unchanged 응답의 crop_gen_rev 가 직전 seen 과 다르거나,
-          // 손상(null)에서 정수로 복구(같은 판 번호 포함)되었을 때만 GET /crop_gen 을 다시 읽는다(첫 조회 실패 뒤에는 [다시 읽기]로만 복구)
-          const recoveredFromNull = (prevCropGenRevBefore === null && d.crop_gen_rev !== null);
-          const revDiff = d.crop_gen_rev !== null
-            ? (d.crop_gen_rev !== state.cropGenSeen || recoveredFromNull || !!state.cropGenError)
-            : prevCropGenRevBefore !== null;
-          if (revDiff) {
-            await loadCropGen();
-            if (prevCropGenRevBefore !== d.crop_gen_rev || recoveredFromNull) {
-              invalidateAllSpecs();
-              if (state.primaryId && Api.can("v2_spec_edit")) {
-                await loadSpec(state.primaryId, true);
+        } else {
+          if (Api.can("v2_crop_model") && !state.cropGenNeedsManualRetry && ("crop_gen_rev" in d)) {
+            // #C19-2 · R1-6 · #C43-2: unchanged 응답의 crop_gen_rev 가 직전 seen 과 다르거나,
+            // 손상(null)에서 정수로 복구(같은 판 번호 포함)되었을 때만 GET /crop_gen 을 다시 읽는다(첫 조회 실패 뒤에는 [다시 읽기]로만 복구)
+            const recoveredFromNull = (prevCropGenRevBefore === null && d.crop_gen_rev !== null);
+            const revDiff = d.crop_gen_rev !== null
+              ? (d.crop_gen_rev !== state.cropGenSeen || recoveredFromNull || !!state.cropGenError)
+              : prevCropGenRevBefore !== null;
+            if (revDiff) {
+              await loadCropGen();
+              if (prevCropGenRevBefore !== d.crop_gen_rev || recoveredFromNull) {
+                invalidateAllSpecs();
+                if (state.primaryId && Api.can("v2_spec_edit")) {
+                  await loadSpec(state.primaryId, true);
+                }
               }
+              await loadPipelineAndPlan();
+              statusChanged = true;
             }
-            await loadPipelineAndPlan();
+          }
+          // 다른 창이 후보정 작업을 시작·종료해 S.running 이 바뀌면 rev 변화 전이라도 1회 후보정 상태를 동기화한다(주기 호출 없음)
+          if (runningChanged && Api.can("v2_postprocess") && (state.rightTab === "retouch" || state.postprocess.loaded)) {
+            await loadPostprocess(true);
             statusChanged = true;
           }
         }
@@ -2414,11 +2438,16 @@ window.DPV2Store = (() => {
           || (prev !== null && prevAppliedIdsSig !== nextAppliedIdsSig)
           || (hasPendingCropGen && prevStateRevBefore !== undefined && state.S.rev !== prevStateRevBefore)
         );
+        const fullRunningChanged = !!(state.S && state.S.running) !== prevRunning;
         await Promise.all([
           loadLayout(),
           loadRefs(true),
           loadPipelineAndPlan(),
           needCropGen ? loadCropGen() : Promise.resolve(),
+          (Api.can("v2_postprocess") && (state.rightTab === "retouch" || state.postprocess.loaded)
+            && state.S && (state.S.rev !== state.postprocess.rev || fullRunningChanged || runningChanged))
+            ? loadPostprocess(true)
+            : Promise.resolve(),
         ]);
         await loadSeams();
         const patches = getPatches();
@@ -3149,6 +3178,391 @@ window.DPV2Store = (() => {
     }
   }
 
+  // ── 8.5 V2-C Forge 후보정 브릿지 (#C24 8~17 · STUDIO_UX_V2C_SPEC §10.9) ──
+  let postLoadInFlight = null;
+  let postLoadSeq = 0;
+
+  function getPostprocessCand(candKey) {
+    if (!candKey) return null;
+    return state.postprocess.candsByKey.get(candKey) || null;
+  }
+
+  function clearPostprocessFeedback(keys = null) {
+    if (!keys) {
+      state.postprocess.feedbackByKey.clear();
+    } else {
+      for (const k of keys) state.postprocess.feedbackByKey.delete(k);
+    }
+    emit("postprocess");
+  }
+
+  function setPostBgPreviewMode(mode) {
+    if (!["checker", "light", "dark"].includes(mode)) return;
+    if (state.postprocess.bgPreviewBg === mode) return;
+    state.postprocess.bgPreviewBg = mode;
+    emit("postprocess");
+  }
+
+  function recordPostFeedback(candKey, patchObj) {
+    if (!candKey) return;
+    const prev = state.postprocess.feedbackByKey.get(candKey) || { failed: [], warnings: [], blocked: "" };
+    const next = {
+      failed: Array.isArray(patchObj.failed) ? patchObj.failed.slice() : prev.failed.slice(),
+      warnings: Array.isArray(patchObj.warnings) ? patchObj.warnings.slice() : prev.warnings.slice(),
+      blocked: typeof patchObj.blocked === "string" ? patchObj.blocked : prev.blocked,
+    };
+    if (!next.failed.length && !next.warnings.length && !next.blocked) {
+      state.postprocess.feedbackByKey.delete(candKey);
+    } else {
+      state.postprocess.feedbackByKey.set(candKey, next);
+    }
+  }
+
+  function applyPostprocessView(res, revAtFetch) {
+    const pp = state.postprocess;
+    pp.loaded = true;
+    pp.error = null;
+    pp.rev = revAtFetch !== undefined ? revAtFetch : (state.S && state.S.rev !== undefined ? state.S.rev : pp.rev);
+    pp.tools = (res && res.tools) || null;
+    pp.limits = (res && res.limits && Number.isFinite(res.limits.per_request))
+      ? { per_request: Number(res.limits.per_request) }
+      : { per_request: 8 };
+    const nextMap = new Map();
+    for (const row of (res && Array.isArray(res.cands) ? res.cands : [])) {
+      if (row && typeof row.key === "string") nextMap.set(row.key, row);
+    }
+    pp.candsByKey = nextMap;
+    pp.running = (res && res.running && typeof res.running === "object") ? res.running : null;
+  }
+
+  async function waitPostprocessJob(root, promptId, meta = null) {
+    const pp = state.postprocess;
+    if (!root || !promptId) return null;
+    if (pp.waitingPromptId === promptId) return null;
+    pp.waitingPromptId = promptId;
+    if (!pp.running && meta) {
+      pp.running = { prompt_id: promptId, tool: meta.tool || "", done: 0, total: meta.total || 0 };
+    }
+    emit("postprocess");
+    try {
+      // #C24-12: 업스케일은 Forge 마감(900초)까지 걸릴 수 있어 timeoutMs 를 넉넉히(960초) 준다
+      const waitRes = await Api.waitJob(root, promptId, { timeoutMs: 960000, intervalMs: 1200 });
+      if (state.root !== root) return waitRes;
+      if (!waitRes || !waitRes.done) {
+        const msg = waitRes && waitRes.reason === "timeout"
+          ? "후보정 대기 시간이 초과되었습니다 — 서버에서 계속 진행 중일 수 있으니 잠시 뒤 확인해 주세요."
+          : "후보정 진행 상태를 확인하지 못했습니다 — 잠시 뒤 다시 확인해 주세요.";
+        toast(msg, "err");
+        return waitRes;
+      }
+      const dpPost = waitRes.record && waitRes.record.outputs && waitRes.record.outputs.dp_post;
+      if (dpPost && typeof dpPost === "object") {
+        const doneArr = Array.isArray(dpPost.done) ? dpPost.done : [];
+        const reusedArr = Array.isArray(dpPost.reused) ? dpPost.reused : [];
+        const recoveredArr = Array.isArray(dpPost.recovered) ? dpPost.recovered : [];
+        const failedArr = Array.isArray(dpPost.failed) ? dpPost.failed : [];
+        const warnArr = Array.isArray(dpPost.warnings) ? dpPost.warnings : [];
+
+        for (const k of [...doneArr, ...reusedArr, ...recoveredArr]) {
+          state.postprocess.feedbackByKey.delete(k);
+        }
+        const failMap = new Map();
+        for (const f of failedArr) {
+          if (!f || !f.key) continue;
+          const arr = failMap.get(f.key) || [];
+          arr.push(f.error || "후보정 처리 실패");
+          failMap.set(f.key, arr);
+        }
+        for (const [k, errs] of failMap.entries()) {
+          recordPostFeedback(k, { failed: errs });
+        }
+        const warnMap = new Map();
+        for (const w of warnArr) {
+          if (!w || !w.key || !w.text) continue;
+          const arr = warnMap.get(w.key) || [];
+          arr.push(w.text);
+          warnMap.set(w.key, arr);
+        }
+        for (const [k, ws] of warnMap.entries()) {
+          recordPostFeedback(k, { warnings: ws });
+        }
+
+        const parts = [];
+        if (doneArr.length) parts.push(`완료 ${doneArr.length}건`);
+        if (reusedArr.length) parts.push(`재사용 ${reusedArr.length}건`);
+        if (recoveredArr.length) parts.push(`복구 ${recoveredArr.length}건`);
+        if (failedArr.length) parts.push(`실패 ${failedArr.length}건`);
+        if (dpPost.stopped_reason === "drain") {
+          toast("중단 요청으로 남은 후보정 작업을 멈췄습니다.", "err");
+        } else if (dpPost.stopped_reason === "overload") {
+          toast("Forge 서버 과부하로 남은 후보정 작업을 멈췄습니다.", "err");
+        } else if (failedArr.length) {
+          const firstErr = failedArr[0] && failedArr[0].error ? ` — ${failedArr[0].error}` : "";
+          toast(`후보정 일부 실패 (${parts.join(" · ")})${firstErr}`, "err");
+        } else if (warnArr.length) {
+          toast(`후보정 완료 (${parts.join(" · ")}) — 주의 사항을 확인해 주세요.`, "ok");
+        } else if (parts.length) {
+          toast(`후보정 완료 (${parts.join(" · ")})`, "ok");
+        }
+      } else if (!waitRes.ok) {
+        const msgs = waitRes.record && waitRes.record.status && Array.isArray(waitRes.record.status.messages)
+          ? waitRes.record.status.messages
+          : [];
+        const errEntry = msgs.find((row) => Array.isArray(row) && row[0] === "execution_error");
+        const detail = errEntry && errEntry[1] && errEntry[1].exception_message;
+        toast(detail || "후보정 작업이 실패로 끝났습니다.", "err");
+      }
+      return waitRes;
+    } finally {
+      if (pp.waitingPromptId === promptId) pp.waitingPromptId = null;
+      pp.running = null;
+      if (state.root === root) {
+        await refreshAll(true).catch(() => {});
+        await loadPostprocess(true).catch(() => {});
+      }
+      emit("postprocess");
+    }
+  }
+
+  async function loadPostprocess(force = false) {
+    if (!state.root || !Api.can("v2_postprocess")) return null;
+    const pp = state.postprocess;
+    const curRev = state.S && state.S.rev !== undefined ? state.S.rev : null;
+    if (!force && pp.loaded && !pp.error && pp.rev === curRev) {
+      return pp;
+    }
+    if (!force && postLoadInFlight) return postLoadInFlight;
+    const reqRoot = state.root;
+    const seq = ++postLoadSeq;
+    pp.loading = true;
+    emit("postprocess");
+    const p = (async () => {
+      try {
+        const res = await Api.getPostprocess(reqRoot);
+        if (state.root !== reqRoot || seq !== postLoadSeq) return null;
+        if (!res) return null;
+        applyPostprocessView(res, state.S && state.S.rev !== undefined ? state.S.rev : curRev);
+        // 다른 창이나 새로고침 시점에 이미 서버에서 후보정이 돌고 있으면 끝을 기다려 자동 갱신한다
+        if (pp.running && pp.running.prompt_id && !pp.submitting && pp.waitingPromptId !== pp.running.prompt_id) {
+          waitPostprocessJob(reqRoot, pp.running.prompt_id, pp.running).catch(() => {});
+        }
+        return pp;
+      } catch (err) {
+        if (state.root === reqRoot && seq === postLoadSeq) {
+          pp.error = (err && err.message) || "후보정 상태를 불러오지 못했습니다.";
+        }
+        return null;
+      } finally {
+        if (seq === postLoadSeq) {
+          pp.loading = false;
+          postLoadInFlight = null;
+        }
+        emit("postprocess");
+      }
+    })();
+    postLoadInFlight = p;
+    return p;
+  }
+
+  async function setPostprocessState(candKey, op) {
+    if (!state.root || !candKey || !Api.can("v2_postprocess")) return null;
+    if (!["on", "off", "undo", "reset"].includes(op)) return null;
+    const pp = state.postprocess;
+    if (pp.busy || pp.submitting || pp.running || pp.loading) {
+      toast("후보정 상태를 불러오거나 처리하는 중입니다 — 잠시 뒤 다시 눌러 주세요.");
+      return null;
+    }
+    // 클릭 시점에 화면이 보고 있던 post.at 스냅샷을 보존한다(재조회로 최신 at 을 덮어써 409 충돌 감지를 무력화하지 않도록)
+    const prevRow = pp.candsByKey.get(candKey) || null;
+    const hadDisplayedPost = !!(prevRow && prevRow.post);
+    const displayedAt = (prevRow && prevRow.post && typeof prevRow.post.at === "string") ? prevRow.post.at : "";
+    const reqRoot = state.root;
+
+    pp.busy = true;
+    emit("postprocess");
+    try {
+      const curRev = state.S && state.S.rev !== undefined ? state.S.rev : null;
+      if (!pp.loaded || pp.error || (curRev !== null && pp.rev !== curRev)) {
+        const loaded = await loadPostprocess(true);
+        if (state.root !== reqRoot) return null;
+        if (!loaded || pp.error) {
+          toast(`후보정 상태를 읽지 못했습니다: ${pp.error || "조회 실패"}`, "err");
+          return null;
+        }
+        if (pp.running) {
+          toast("다른 창에서 후보정 작업이 진행 중입니다 — 끝난 뒤 다시 눌러 주세요.", "err");
+          return null;
+        }
+        const freshRow = pp.candsByKey.get(candKey) || null;
+        const freshHasPost = !!(freshRow && freshRow.post);
+        const freshAt = (freshRow && freshRow.post && typeof freshRow.post.at === "string") ? freshRow.post.at : "";
+        if (freshHasPost !== hadDisplayedPost || freshAt !== displayedAt) {
+          toast("다른 창에서 후보정 상태가 변경되어 최신 값으로 갱신했습니다. 확인 뒤 다시 눌러 주세요.", "err");
+          return null;
+        }
+      }
+      const curRow = pp.candsByKey.get(candKey);
+      const seen = hadDisplayedPost ? displayedAt : ((curRow && curRow.post && typeof curRow.post.at === "string") ? curRow.post.at : "");
+      const res = await Api.setPostprocess(reqRoot, { key: candKey, seen, op });
+      if (state.root !== reqRoot) return null;
+      if (res && res.unsupported) {
+        toast(res.error || "후보정 기능이 아직 켜져 있지 않습니다.", "err");
+        return null;
+      }
+      if (curRow && res && "post" in res) {
+        curRow.post = res.post;
+      }
+      if (res && res.rev !== undefined) pp.rev = res.rev;
+      if (op === "off") {
+        toast("후보정 표시를 껐습니다 — 받아 둔 결과는 남아 다시 켜도 사용량이 들지 않습니다.", "ok");
+      } else if (op === "on") {
+        toast("받아 둔 후보정 결과를 다시 켰습니다 (사용량 없음).", "ok");
+      } else if (op === "undo") {
+        toast(res && res.post ? "후보정을 이전 단계로 되돌렸습니다." : "후보정을 원본 상태로 되돌렸습니다.", "ok");
+      } else if (op === "reset") {
+        toast("후보정 기록을 지웠습니다 (받아 둔 결과는 남아 같은 요청은 다시 과금되지 않습니다).", "ok");
+      }
+      await refreshAll(true);
+      await loadPostprocess(true);
+      return res;
+    } catch (err) {
+      const status = err && err.status;
+      const reason = err && err.data && err.data.reason;
+      if (status === 409 && reason === "changed") {
+        toast("다른 창에서 후보정 상태가 변경되어 최신 값으로 갱신했습니다.", "err");
+      } else if (status === 409 && reason === "not_picked") {
+        toast("★ 채택된 후보에서만 후보정 상태를 변경할 수 있습니다.", "err");
+      } else {
+        toast(`후보정 상태 변경 실패: ${(err && err.message) || "요청 실패"}`, "err");
+      }
+      if (state.root === reqRoot) {
+        await loadPostprocess(true).catch(() => {});
+        await refreshAll(true).catch(() => {});
+      }
+      return null;
+    } finally {
+      pp.busy = false;
+      emit("postprocess");
+    }
+  }
+
+  async function runPostprocess({ tool, keys, model, scale, opts } = {}) {
+    if (!state.root) return { ok: false, reason: "no_project" };
+    if (!Api.can("v2_postprocess")) {
+      toast("후보정 기능이 아직 켜져 있지 않습니다.", "err");
+      return { ok: false, reason: "disabled" };
+    }
+    const pp = state.postprocess;
+    if (pp.submitting || pp.busy || pp.running) {
+      toast("이미 후보정 작업이 진행 중입니다 — 끝난 뒤 다시 눌러 주세요.");
+      return { ok: false, reason: "busy" };
+    }
+    const cleanKeys = [...new Set((Array.isArray(keys) ? keys : []).filter((k) => typeof k === "string" && k.trim()))];
+    if (!cleanKeys.length) {
+      toast("후보정할 ★ 채택 후보를 선택하세요.", "err");
+      return { ok: false, reason: "no_selection" };
+    }
+    // #C24-10: 숫자는 반드시 유한 숫자로 넘긴다(문자열 금지 → DPSubmit plan_error 방지)
+    const payload = { root: state.root, tool, keys: cleanKeys };
+    if (tool === "upscale") {
+      if (typeof model === "string" && model.trim()) payload.model = model.trim();
+      if (scale !== undefined && scale !== null) {
+        const numScale = Number(scale);
+        if (!Number.isFinite(numScale)) {
+          toast("업스케일 배율 값이 올바르지 않습니다.", "err");
+          return { ok: false, reason: "plan_error" };
+        }
+        payload.scale = numScale;
+      }
+    } else if (tool === "bg_removal" && opts && typeof opts === "object") {
+      const cleanOpts = {};
+      if (opts.mask_offset !== undefined && opts.mask_offset !== null) {
+        const n = Math.round(Number(opts.mask_offset));
+        if (!Number.isFinite(n)) {
+          toast("엣지 침식/팽창 값이 올바르지 않습니다.", "err");
+          return { ok: false, reason: "plan_error" };
+        }
+        cleanOpts.mask_offset = n;
+      }
+      if (opts.mask_blur !== undefined && opts.mask_blur !== null) {
+        const n = Math.round(Number(opts.mask_blur));
+        if (!Number.isFinite(n)) {
+          toast("엣지 흐림 값이 올바르지 않습니다.", "err");
+          return { ok: false, reason: "plan_error" };
+        }
+        cleanOpts.mask_blur = n;
+      }
+      payload.opts = cleanOpts;
+    }
+
+    pp.submitting = true;
+    // 새로 시도하는 키들의 이전 피드백은 비워 최신 결과를 명확히 보인다
+    for (const k of cleanKeys) pp.feedbackByKey.delete(k);
+    emit("postprocess");
+    try {
+      const res = await Api.submitStage("postprocess", payload);
+      if (!res || !res.ok) {
+        const reason = res && res.reason;
+        if (reason === "cancelled") {
+          toast("후보정 승인을 취소했습니다.");
+        } else if (reason === "blocked") {
+          const bl = Array.isArray(res.blocked) ? res.blocked : [];
+          for (const item of bl) {
+            if (item && item.key && item.why) {
+              recordPostFeedback(item.key, { blocked: item.why });
+            }
+          }
+          toast(res.error || (bl[0] && bl[0].why) || "선택한 후보에 후보정을 적용할 수 없습니다.", "err");
+        } else {
+          toast((res && (res.error || res.message || res.reason)) || "후보정 요청을 시작하지 못했습니다.", "err");
+          if (["stale", "not_picked", "running", "busy"].includes(reason)) {
+            await loadPostprocess(true).catch(() => {});
+          }
+        }
+        return res || { ok: false, reason: "unknown" };
+      }
+
+      const summary = res.summary || {};
+      const blockedList = Array.isArray(summary.blocked) ? summary.blocked : [];
+      for (const item of blockedList) {
+        if (item && item.key && item.why) {
+          recordPostFeedback(item.key, { blocked: item.why });
+        }
+      }
+      if (summary.new === 0 && ((summary.reuse || 0) > 0 || (summary.recover || 0) > 0)) {
+        const parts = [];
+        if (summary.reuse) parts.push(`재사용 ${summary.reuse}건`);
+        if (summary.recover) parts.push(`복구 ${summary.recover}건`);
+        toast(`이미 받아 둔 후보정 결과를 적용합니다 (${parts.join(" · ")} · 추가 요청 없음)…`, "ok");
+      } else {
+        const toolName = tool === "upscale" ? "업스케일" : "배경 제거";
+        toast(`Forge ${toolName} 후보정을 시작했습니다 (${summary.new || cleanKeys.length}건)…`, "ok");
+      }
+
+      if (res.prompt_id) {
+        const activeCount = (summary.new || 0) + (summary.reuse || 0) + (summary.recover || 0);
+        const runMeta = { prompt_id: res.prompt_id, tool, total: activeCount || cleanKeys.length };
+        // 제출 단계가 끝나고 서버 실행 단계로 전환됐으므로 running 을 먼저 세팅한 뒤 submitting 을 해제해
+        // 대기 중 이력 조회 일시 실패 후 loadPostprocess 가 재연결을 놓치지 않게 한다
+        pp.running = runMeta;
+        pp.submitting = false;
+        emit("postprocess");
+        await waitPostprocessJob(state.root, res.prompt_id, runMeta);
+      }
+      return res;
+    } catch (err) {
+      toast(`후보정 요청 실패: ${(err && err.message) || "알 수 없는 오류"}`, "err");
+      return { ok: false, reason: "unknown", error: err && err.message };
+    } finally {
+      pp.submitting = false;
+      // 이력 조회 일시 실패 뒤 서버에 아직 작업이 남아 있으면 완료 대기자를 하나만 보장 연결한다(영구 잠금 방지)
+      if (state.root && pp.running && pp.running.prompt_id && pp.waitingPromptId !== pp.running.prompt_id) {
+        waitPostprocessJob(state.root, pp.running.prompt_id, pp.running).catch(() => {});
+      }
+      emit("postprocess");
+    }
+  }
+
   // #C21-6: 채택(POST /pick) 요청이 도는 동안 같은 후보의 중복 클릭을 잠근다
   function pickBusyKey(cropId, tid, key) {
     return `${cropId || ""}|${tid || ""}|${key || ""}`;
@@ -3183,7 +3597,9 @@ window.DPV2Store = (() => {
     state, subscribe, emit, toast,
     loadPrefs, savePrefs, applyPrefsToDom, activeTheme, activeAccentHex, initForgeThemeListener,
     getHomePrefs, saveHomePrefs, saveHistoryPanelPrefs, togglePinnedProject,
-    ensurePatchMeta, getCandidateFilters, syncCandidateFiltersFromAdjust, syncCandidateFiltersFromStack, isCandidatePicked, getMaskStackState, loadMaskStack, updateMaskStack, markFieldDirty, loadSpec, savePatchSpec, applyQuickSpecChange, awaitPendingQuickSpecs, applySpecResponse, invalidateAllSpecs, projectPrepareRaw, projectPrepare, buildPreparePayload,
+    ensurePatchMeta, getCandidateFilters, syncCandidateFiltersFromAdjust, syncCandidateFiltersFromStack, isCandidatePicked, getMaskStackState, loadMaskStack, updateMaskStack,
+    getPostprocessCand, loadPostprocess, setPostprocessState, runPostprocess, setPostBgPreviewMode, clearPostprocessFeedback,
+    markFieldDirty, loadSpec, savePatchSpec, applyQuickSpecChange, awaitPendingQuickSpecs, applySpecResponse, invalidateAllSpecs, projectPrepareRaw, projectPrepare, buildPreparePayload,
     isPatchCheckedForRun, setPatchCheckedForRun, setAllCheckedForRun,
     getPatches, getPatch, primaryPatch, selectedPatches, clearSelection,
     currentCandidate, selectCandidate, selectTargetForCrop, moveCropZ, isPickBusy, pickCandidateGuarded,

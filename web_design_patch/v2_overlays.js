@@ -933,13 +933,31 @@ window.DPV2Overlays = (() => {
     zoom: 1,
     dragging: false,
     loading: false,
+    patchId: "",
+    postCompare: null, // #C24-15: { postUrl, postLabel, tool } — 후보 원본(file_url) vs 후보정 파생본(post.url) 비교 모드
   };
   let cmpRenderSeq = 0;
+
+  function compareTargetPatch(candKey = "", patchId = "") {
+    if (patchId) {
+      const byId = Store.getPatch(patchId);
+      if (byId && Array.isArray(byId.candidates) && byId.candidates.length) return byId;
+    }
+    const primary = Store.primaryPatch();
+    if (!candKey) return primary;
+    if (primary && Array.isArray(primary.candidates) && primary.candidates.some((c) => c.key === candKey)) {
+      return primary;
+    }
+    for (const p of Store.getPatches()) {
+      if (p && Array.isArray(p.candidates) && p.candidates.some((c) => c.key === candKey)) return p;
+    }
+    return primary;
+  }
 
   function syncComparePickBtn() {
     const coPick = $("co-pick");
     if (!coPick) return;
-    const p = Store.primaryPatch();
+    const p = compareTargetPatch(cmpState.candKey, cmpState.patchId);
     const busy = !!(p && p.target && cmpState.candKey && Store.isPickBusy(p.id, p.target.tid, cmpState.candKey));
     // #C43-10: 현재 후보 이미지가 실제로 로드 완료된 경우에만 채택 버튼을 연다
     const imageReady = !!(cmpState.candKey && cmpState.loadedCandKey === cmpState.candKey);
@@ -949,19 +967,23 @@ window.DPV2Overlays = (() => {
       : (!imageReady ? "후보 이미지를 불러온 뒤 채택할 수 있습니다." : "현재 보고 있는 후보를 확정 적용합니다");
   }
 
-  async function openCompareOverlay(candKey = "") {
-    const patch = Store.primaryPatch();
+  async function openCompareOverlay(candKey = "", opts = null) {
+    const patch = compareTargetPatch(candKey, opts && opts.patchId ? opts.patchId : "");
     if (!patch || !patch.candidates.length) {
       Store.toast("비교할 생성 후보가 아직 없습니다.");
       return;
     }
     const cur = Store.currentCandidate(patch);
     cmpState.open = true;
+    cmpState.patchId = patch.id;
     cmpState.candKey = candKey || (cur && cur.key) || patch.candidates[0].key;
     cmpState.loadedCandKey = "";
     cmpState.split = 0.5;
     cmpState.blinkOrig = false;
     cmpState.zoom = 1;
+    cmpState.postCompare = (opts && opts.mode === "postprocess" && opts.postUrl)
+      ? { postUrl: opts.postUrl, postLabel: opts.postLabel || "후보정", tool: opts.tool || "" }
+      : null;
     $("compare-overlay").classList.remove("hidden");
     await renderCompareOverlay();
   }
@@ -970,7 +992,11 @@ window.DPV2Overlays = (() => {
     cmpRenderSeq += 1;
     cmpState.open = false;
     cmpState.loading = false;
+    cmpState.patchId = "";
     cmpState.loadedCandKey = "";
+    cmpState.postCompare = null;
+    const cbox = $("co-compare-box");
+    if (cbox) cbox.classList.remove("bg-checker", "bg-light", "bg-dark");
     $("compare-overlay").classList.add("hidden");
   }
 
@@ -986,7 +1012,7 @@ window.DPV2Overlays = (() => {
   }
 
   async function renderCompareOverlay() {
-    const patch = Store.primaryPatch();
+    const patch = compareTargetPatch(cmpState.candKey, cmpState.patchId);
     if (!patch || !cmpState.open) return;
     const cand = patch.candidates.find((c) => c.key === cmpState.candKey) || patch.candidates[0];
     if (!cand) return;
@@ -998,10 +1024,19 @@ window.DPV2Overlays = (() => {
     syncComparePickBtn();
 
     const candTag = Data.formatCandidateModelTag(cand);
-    $("co-title").textContent = `${patch.name} — 후보 #${cand.n || 1} 정밀 비교`;
-    $("co-label-after").textContent = `후보 #${cand.n || 1} (${cand.variant || "V1"})`
-      + (candTag ? ` · ${candTag}` : "")
-      + (cand.old_cell ? " · 옛 조건" : "");
+    const isPostCmp = !!(cmpState.postCompare && cmpState.postCompare.postUrl);
+    const lblBefore = document.querySelector("#co-compare-box .co-label-before");
+    if (isPostCmp) {
+      $("co-title").textContent = `${patch.name} — 후보정 원본 / 결과 비교`;
+      if (lblBefore) lblBefore.textContent = `후보 원본 (Before)`;
+      $("co-label-after").textContent = `후보정 결과 (${cmpState.postCompare.postLabel || "후보정"})`;
+    } else {
+      $("co-title").textContent = `${patch.name} — 후보 #${cand.n || 1} 정밀 비교`;
+      if (lblBefore) lblBefore.textContent = "원본 (Before)";
+      $("co-label-after").textContent = `후보 #${cand.n || 1} (${cand.variant || "V1"})`
+        + (candTag ? ` · ${candTag}` : "")
+        + (cand.old_cell ? " · 옛 조건" : "");
+    }
     $("co-zoom-reset").textContent = `${Math.round(cmpState.zoom * 100)}%`;
 
     // R2-5: 우측 후보 레일을 이미지 로드 전에 즉시 갱신해 선택 강조가 늦은 이미지 응답에 되돌려지지 않게 한다
@@ -1020,7 +1055,7 @@ window.DPV2Overlays = (() => {
         rail.append(Data.el("button", {
           type: "button",
           className: "co-rail-item" + (c.key === cand.key ? " on" : ""),
-          onClick: () => { cmpState.candKey = c.key; renderCompareOverlay(); },
+          onClick: () => { cmpState.postCompare = null; cmpState.candKey = c.key; renderCompareOverlay(); },
         },
           thumb ? Data.el("img", { src: thumb, alt: "" }) : null,
           Data.el("span", {},
@@ -1031,9 +1066,25 @@ window.DPV2Overlays = (() => {
       });
     }
 
-    const beforeRel = (patch.target && patch.target.before_url) || (Store.state.S && Store.state.S.canvas && Store.state.S.canvas.base_url);
-    const afterRel = cand.big_url || cand.pick_url || cand.thumb_url;
+    const beforeRel = isPostCmp
+      ? (cand.file_url || cand.big_url || cand.pick_url || cand.thumb_url)
+      : ((patch.target && patch.target.before_url) || (Store.state.S && Store.state.S.canvas && Store.state.S.canvas.base_url));
+    const afterRel = isPostCmp
+      ? cmpState.postCompare.postUrl
+      : (cand.big_url || cand.pick_url || cand.thumb_url);
     const boxSize = Math.min(720, window.innerHeight - 160, window.innerWidth - 220);
+    const drawContain = (ctx, img, w, h) => {
+      const iw = img.naturalWidth || w;
+      const ih = img.naturalHeight || h;
+      if (Math.abs((iw / Math.max(1, ih)) - (w / Math.max(1, h))) < 0.01) {
+        ctx.drawImage(img, 0, 0, w, h);
+        return;
+      }
+      const scale = Math.min(w / Math.max(1, iw), h / Math.max(1, ih));
+      const dw = Math.round(iw * scale);
+      const dh = Math.round(ih * scale);
+      ctx.drawImage(img, Math.round((w - dw) / 2), Math.round((h - dh) / 2), dw, dh);
+    };
 
     try {
       const [bImg, aImg] = await Promise.all([
@@ -1042,17 +1093,31 @@ window.DPV2Overlays = (() => {
       ]);
       // R2-5: 더 최신 후보 전환·닫기가 일어났으면 늦게 도착한 앞 후보 이미지를 캔버스에 그리지 않는다
       if (!cmpState.open || seq !== cmpRenderSeq || cmpState.candKey !== targetKey) return;
-      const aspect = (aImg.naturalWidth || 1) / Math.max(1, aImg.naturalHeight || 1);
+      const refImg = isPostCmp ? bImg : aImg;
+      const aspect = (refImg.naturalWidth || 1) / Math.max(1, refImg.naturalHeight || 1);
       const cw = aspect >= 1 ? boxSize : Math.round(boxSize * aspect);
       const ch = aspect >= 1 ? Math.round(boxSize / aspect) : boxSize;
 
       const cBefore = $("co-canvas-before"), cAfter = $("co-canvas-after");
       cBefore.width = cw; cBefore.height = ch;
       cAfter.width = cw; cAfter.height = ch;
-      cBefore.getContext("2d").drawImage(bImg, 0, 0, cw, ch);
-      cAfter.getContext("2d").drawImage(cmpState.blinkOrig ? bImg : aImg, 0, 0, cw, ch);
+      const bCtx = cBefore.getContext("2d"), aCtx = cAfter.getContext("2d");
+      bCtx.clearRect(0, 0, cw, ch);
+      aCtx.clearRect(0, 0, cw, ch);
+      if (isPostCmp) {
+        drawContain(bCtx, bImg, cw, ch);
+        drawContain(aCtx, cmpState.blinkOrig ? bImg : aImg, cw, ch);
+      } else {
+        bCtx.drawImage(bImg, 0, 0, cw, ch);
+        aCtx.drawImage(cmpState.blinkOrig ? bImg : aImg, 0, 0, cw, ch);
+      }
 
       const cbox = $("co-compare-box");
+      cbox.classList.remove("bg-checker", "bg-light", "bg-dark");
+      if (isPostCmp && cmpState.postCompare.tool === "bg_removal") {
+        const bgMode = (Store.state.postprocess && Store.state.postprocess.bgPreviewBg) || "checker";
+        cbox.classList.add(`bg-${bgMode}`);
+      }
       cbox.style.width = `${cw}px`;
       cbox.style.height = `${ch}px`;
       cbox.style.transform = `scale(${cmpState.zoom})`;
@@ -3949,7 +4014,7 @@ window.DPV2Overlays = (() => {
     if (coPick) coPick.addEventListener("click", async () => {
       // #C43-10: 이미지 로드 실패 또는 로딩 중에는 채택 요청을 보내지 않는다
       if (cmpState.loading || !cmpState.candKey || cmpState.loadedCandKey !== cmpState.candKey) return;
-      const p = Store.primaryPatch();
+      const p = compareTargetPatch(cmpState.candKey, cmpState.patchId);
       if (!p || !p.target) return;
       if (Store.isPickBusy(p.id, p.target.tid, cmpState.candKey)) return;
       coPick.disabled = true;
@@ -3969,7 +4034,7 @@ window.DPV2Overlays = (() => {
     });
     const coToRt = $("co-to-retouch");
     if (coToRt) coToRt.addEventListener("click", () => {
-      const p = Store.primaryPatch();
+      const p = compareTargetPatch(cmpState.candKey, cmpState.patchId);
       if (p && p.target) Store.selectCandidate(p.target.key, cmpState.candKey);
       closeCompareOverlay();
       if (window.DPV2Inspector) window.DPV2Inspector.setActiveTab("retouch");
