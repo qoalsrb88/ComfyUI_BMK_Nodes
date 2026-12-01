@@ -626,6 +626,13 @@
       "reason": "no_export"
     }
   },
+  "forge_save_no_base": {
+    "status": 409,
+    "response": {
+      "error": "베이스 없이 내보낸 PSD 는 Forge 자료에 저장할 수 없습니다 — 베이스를 포함해 Export 한 뒤 저장해 주세요.",
+      "reason": "no_base"
+    }
+  },
   "forge_save_too_large": {
     "status": 413,
     "response": {

@@ -3165,6 +3165,38 @@ def node_fixes(dp, NODES):
     check(pR not in (pA, pB, pA3) and _sha_file(pA) == shaA and b00.name == "00.Base" and tuple(b00.bbox) == (0, 0, 320, 256),
           f"R1 다시 만든 프로젝트도 덮어쓰지 않음({Path(pR).name}), R4 00.Base bbox {tuple(b00.bbox)}")
 
+    section("KV1-A 베이스 없는 Export(패치만): 이름 접미사 _patch · 레이어 구성 · 재사용 · 기록 (STUDIO_KV1_SPEC D673–D683)")
+    hP, rootP = _fx_project(dp, FX / "baseP", "fx_patch", rr, gb2)
+    pF, _u = _run_export(dp, hP, "dp", "pixel", "none", "raw", "hand", True, True)
+    shaF, recF = _sha_file(pF), load(rootP)["exports"][-1]
+    pP, uP = _run_export(dp, hP, "dp", "pixel", "none", "raw", "hand", False, False)
+    recP = load(rootP)["exports"][-1]
+    stemP = os.path.splitext(pP)[0]
+    check(Path(pF).name == f"dp_r{recF['rev']}.psd" and Path(pP).name == f"dp_r{recP['rev']}_patch.psd" and pP != pF
+          and os.path.isfile(stemP + "_mask.png") and os.path.isfile(stemP + ".json") and _sha_file(pF) == shaF,
+          f"KV1-A 베이스 없는 Export 는 _patch 이름 + 같은 stem 의 사이드카({Path(pP).name}), 베이스 포함 파일은 그대로")
+    check([x.name for x in PSDImage.open(pP)] == ["03.수정"] and "변경 없음" not in uP[0]
+          and recP["options"]["include_base"] is False and recP["options"]["include_crop_outlines"] is False
+          and recF["options"]["include_base"] is True and recP["hash"] != recF["hash"] and recP["problems"] == 0,
+          "KV1-A 레이어 = 03.수정 하나 · 기록 options 에 include_base False · 해시는 베이스 포함과 다름 · 검사 문제 0")
+    pP2, uP2 = _run_export(dp, hP, "dp", "pixel", "none", "raw", "hand", False, False)
+    pF2, uF2 = _run_export(dp, hP, "dp", "pixel", "none", "raw", "hand", True, True)
+    check(pP2 == pP and "변경 없음" in uP2[0] and pF2 == pF and "변경 없음" in uF2[0] and len(load(rootP)["exports"]) == 2
+          and store.last_export(rootP, load(rootP))["psd"] == recF["psd"],
+          "KV1-A 켬·끔을 오가도 각자 자기 파일을 '변경 없음'으로 재사용(기록은 둘 그대로), 마지막 Export = 방금 돌려준 쪽")
+    pO, _u = _run_export(dp, hP, "dp", "pixel", "none", "raw", "hand", False, True)
+    check(Path(pO).name == f"dp_r{load(rootP)['exports'][-1]['rev']}_patch.psd" and pO not in (pP, pF)
+          and [x.name for x in PSDImage.open(pO)] == ["02.크롭영역", "03.수정"],
+          f"KV1-A 베이스 없이 외곽선만 켠 조합도 _patch 이름({Path(pO).name})")
+    # 같은 이름·같은 rev 의 다른 프로젝트(출력 폴더가 같다): 베이스 포함은 _2, 베이스 없는 것은 _patch_2 — 서로의 파일을 덮지 않는다
+    hQ, rootQ = _fx_project(dp, FX / "baseQ", "fx_patch", rr, gb2)
+    shaP = _sha_file(pP)
+    pQF, _u = _run_export(dp, hQ, "dp", "pixel", "none", "raw", "hand", True, True)
+    pQP, _u = _run_export(dp, hQ, "dp", "pixel", "none", "raw", "hand", False, False)
+    check(Path(pQF).name == f"{Path(pF).stem}_2.psd" and Path(pQP).name == f"{Path(pP).stem}_2.psd"
+          and Path(pQP).parent == Path(pP).parent and _sha_file(pP) == shaP and _sha_file(pF) == shaF,
+          f"KV1-A 이름 충돌: 베이스 포함 {Path(pQF).name} · 베이스 없음 {Path(pQP).name}(_patch_2), 앞 프로젝트 파일 그대로")
+
 
 # ═════════════════════════════════════════════════════════════════
 # M2-S. store 트랜잭션·3-way 병합·잠금·루트 레지스트리·가격표 (M2_SPEC §1) — 옛 tools/_dp_test_store2.py
@@ -74556,6 +74588,17 @@ def forge_f2_import_unit():
             assets = await client.assets("dev:alice", "org1")
             actual = next(a for a in assets["items"] if a.get("client_request_id") == requests[0])
             check(actual["id"] not in first.text and origin not in first.text and set(value(first)["asset"]) == {"id", "name"}, "F2C 저장 응답 ID 불투명·이름만")
+            # KV-1 D677: 베이스 없이 내보낸 PSD(패치만)는 병합 프리뷰가 흰 바탕 위 패치뿐이라 Forge 자료로 올리지 않는다
+            manifest["exports"][0].update(rev=14, options={"include_base": False})
+            store.write_json_atomic(Path(root, store.MANIFEST_NAME), manifest)
+            with patch.object(client, "upload_asset", side_effect=AssertionError("베이스 없는 Export 는 올리지 않는다")):
+                response = await request("save", {"root": root_key})
+            check(response.status == 409 and value(response) == api["forge_save_no_base"]["response"], "KV1-A 베이스 없는 Export 는 Forge 저장 409 no_base(업로드 0)")
+            manifest["exports"][0]["options"] = {"include_base": True}
+            store.write_json_atomic(Path(root, store.MANIFEST_NAME), manifest)
+            response = await request("save", {"root": root_key})
+            check(response.status == 200 and set(value(response)["asset"]) == {"id", "name"}, "KV1-A 베이스를 포함한 Export(options 있음)는 그대로 저장")
+            manifest["exports"][0].pop("options")
             # 인코딩 상한은 실제 25MiB+ PNG 로 검사한다.
             manifest["exports"][0]["rev"] = 13  # 새 Export 이므로 기존 r12 메모리 캐시를 쓰지 않는다.
             store.write_json_atomic(Path(root, store.MANIFEST_NAME), manifest)
