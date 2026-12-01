@@ -496,6 +496,7 @@
             </div>
 
             <div id="retouch-content" class="tab-pane hidden">
+              <div id="retouch-filters-wrap" class="retouch-filters-wrap">
               <div class="retouch-note" id="retouch-note">
                 포토샵 스마트 필터처럼 각 효과 눈(👁)을 끄고 켜며 비파괴로 비교할 수 있습니다.
               </div>
@@ -610,16 +611,107 @@
                   </div>
                 </div>
               </div>
+              </div>
 
-              <!-- 5. Forge 후처리 도구 (v2_postprocess 게이트) -->
-              <div class="forge-tools-card">
-                <span class="block-label">Forge 후처리 도구</span>
-                <button type="button" class="forge-tool-btn" id="btn-tool-upscale">
-                  <span><strong>업스케일 · 질감 정리</strong><small id="upscale-desc">Phase V2-C 연결 예정</small></span>
-                </button>
-                <button type="button" class="forge-tool-btn" id="btn-tool-bgremove">
-                  <span><strong>배경 제거 (누끼)</strong><small id="bgremove-desc">Phase V2-C 연결 예정</small></span>
-                </button>
+              <!-- 5. Forge 후처리 도구 (v2_postprocess 게이트 · #C24 8~17) -->
+              <div class="forge-tools-card" id="forge-tools-card">
+                <div class="pp-card-head">
+                  <span class="block-label">Forge 후처리 도구</span>
+                  <span class="pp-card-status" id="pp-card-status">준비 중</span>
+                </div>
+
+                <!-- 조회 오류 · 재시도 배너 -->
+                <div class="pp-error-banner hidden" id="pp-error-banner" role="alert">
+                  <span id="pp-error-text"></span>
+                  <button type="button" class="mini-btn" id="btn-pp-retry">다시 읽기</button>
+                </div>
+
+                <!-- 진행 중 상태 배너 -->
+                <div class="pp-running-banner hidden" id="pp-running-banner" role="status">
+                  <span id="pp-running-text">후보정 진행 중…</span>
+                </div>
+
+                <!-- 현재 ★ 후보 파생본 상태 · 눈 · 되돌리기 · 초기화 · 원본 비교 (#C24-13~16) -->
+                <div class="pp-active-card hidden" id="pp-active-card">
+                  <div class="pp-active-head">
+                    <button type="button" class="eye-btn on" id="btn-pp-toggle" title="후보정 결과 표시 전환 (다시 켜도 사용량 없음)"></button>
+                    <div class="pp-active-titles">
+                      <strong id="pp-active-label">후보정 적용 중</strong>
+                      <small id="pp-active-meta"></small>
+                    </div>
+                  </div>
+                  <div class="pp-chain-hint hidden" id="pp-chain-hint"></div>
+                  <div class="pp-active-warnings hidden" id="pp-active-warnings"></div>
+                  <div class="pp-bg-preview-wrap hidden" id="pp-bg-preview-wrap">
+                    <div class="pp-bg-preview-box bg-checker" id="pp-bg-preview-box">
+                      <img id="pp-bg-preview-img" alt="후보정 파생본 미리보기" draggable="false" />
+                    </div>
+                  </div>
+                  <div class="pp-active-actions">
+                    <button type="button" class="mini-btn" id="btn-pp-compare" title="후보 원본과 후보정 결과 나란히 비교">원본과 비교</button>
+                    <button type="button" class="mini-btn" id="btn-pp-undo" title="이전 단계로 되돌리기 (이력이 없으면 원본으로)">되돌리기</button>
+                    <button type="button" class="mini-btn" id="btn-pp-reset" title="후보정 기록 지우기 (받아 둔 결과 파일은 남아 재요청 시 추가 과금 없음)">초기화</button>
+                  </div>
+                </div>
+
+                <!-- 선택 ★ 후보 해상도 여유 / 다중 선택 안내 -->
+                <div class="pp-meta-bar hidden" id="pp-meta-bar">
+                  <span id="pp-density-info"></span>
+                  <span class="pp-sel-pill hidden" id="pp-selection-badge"></span>
+                </div>
+
+                <!-- 업스케일 도구 (#C24-9~14) -->
+                <div class="pp-tool-box" id="pp-upscale-box">
+                  <div class="pp-opts-row hidden" id="pp-upscale-opts">
+                    <label class="pp-field">
+                      <span>모델</span>
+                      <select class="select-input" id="pp-upscale-model" aria-label="업스케일 모델"></select>
+                    </label>
+                    <label class="pp-field pp-field-scale">
+                      <span>배율</span>
+                      <select class="select-input" id="pp-upscale-scale" aria-label="업스케일 배율"></select>
+                    </label>
+                  </div>
+                  <div class="pp-why hidden" id="pp-upscale-why"></div>
+                  <button type="button" class="forge-tool-btn" id="btn-tool-upscale" title="Forge 사용량이 잡힙니다">
+                    <span><strong id="upscale-title">업스케일 · 질감 정리</strong><small id="upscale-desc">서버에서 후보정 기능이 꺼져 있습니다</small></span>
+                  </button>
+                </div>
+
+                <!-- 배경 제거 도구 (#C24-9~16) -->
+                <div class="pp-tool-box" id="pp-bgremove-box">
+                  <div class="pp-bg-opts hidden" id="pp-bg-opts">
+                    <div class="pp-bg-model-row">
+                      <span>모델</span>
+                      <strong id="pp-bg-model-label">RMBG-2.0</strong>
+                    </div>
+                    <div class="slider-row">
+                      <label for="pp-bg-offset">침식/팽창</label>
+                      <input type="range" id="pp-bg-offset" min="-64" max="64" step="1" value="0" />
+                      <span id="pp-bg-offset-val">0</span>
+                    </div>
+                    <div class="slider-row">
+                      <label for="pp-bg-blur">경계 흐림</label>
+                      <input type="range" id="pp-bg-blur" min="0" max="64" step="1" value="0" />
+                      <span id="pp-bg-blur-val">0</span>
+                    </div>
+                    <div class="pp-bg-preview-row">
+                      <span>배경 표시 <small>(미리보기 전용)</small></span>
+                      <div class="pp-seg-btns" id="pp-bg-preview-seg" role="group" aria-label="배경 표시 미리보기">
+                        <button type="button" class="mini-btn on" data-pp-bg="checker">투명</button>
+                        <button type="button" class="mini-btn" data-pp-bg="light">흰색</button>
+                        <button type="button" class="mini-btn" data-pp-bg="dark">어두움</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="pp-why hidden" id="pp-bg-why"></div>
+                  <button type="button" class="forge-tool-btn" id="btn-tool-bgremove" title="Forge 사용량이 잡힙니다">
+                    <span><strong id="bgremove-title">배경 제거 (누끼)</strong><small id="bgremove-desc">서버에서 후보정 기능이 꺼져 있습니다</small></span>
+                  </button>
+                </div>
+
+                <!-- 패치별 실행 실패·경고·차단 피드백 (#C24-10 · #C24-12) -->
+                <div class="pp-feedback-list hidden" id="pp-feedback-list" role="status"></div>
               </div>
             </div>
           </div>

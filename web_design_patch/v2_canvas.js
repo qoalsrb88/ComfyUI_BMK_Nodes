@@ -192,14 +192,15 @@ window.DPV2Canvas = (() => {
     ovImg.style.width = `${Math.max(1, x2 - x1)}px`;
     ovImg.style.height = `${Math.max(1, y2 - y1)}px`;
 
-    // 비파괴 스마트 필터 실시간 프리뷰 적용 (#C13-6② · #C24-6: v2_mask_stack ON 의 ★ 채택 후보는 서버 합성본 #canvas-composite 가
-    // 이미 스택(페더·페이드·불투명도·변형 눈)을 반영하므로, 미저장 변형 초안이나 화면 전용 색감(밝기/채도)이 없으면 중복 덮어쓰기를 숨긴다)
+    // 비파괴 스마트 필터 실시간 프리뷰 적용 (#C13-6② · #C24-6 · #C24-15: v2_mask_stack ON 이거나 파생본(cand.post.on)이 켜진 ★ 채택 후보는
+    // 서버 합성본 #canvas-composite 가 이미 스택/파생본을 반영하므로, 미저장 변형 초안이나 화면 전용 색감(밝기/채도)이 없으면 중복 덮어쓰기를 숨긴다)
     const f = Store.getCandidateFilters(patch, cand);
     const hasLocalColor = !!(f.bright || f.sat);
     const touched = f._touched || {};
     const hasUnsavedTf = !!(touched.dx || touched.dy || touched.rot || touched.scale);
     const stackOn = Api.can("v2_mask_stack");
-    if (!info.previewing && stackOn && !hasLocalColor && !hasUnsavedTf) {
+    const hasActivePost = !!(cand && cand.post && cand.post.on);
+    if (!info.previewing && (stackOn || hasActivePost) && !hasLocalColor && !hasUnsavedTf) {
       ovImg.classList.add("hidden");
       if (badge) badge.classList.add("hidden");
       return;
