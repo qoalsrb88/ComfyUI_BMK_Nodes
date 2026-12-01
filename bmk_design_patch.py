@@ -93,7 +93,8 @@ M3 는 Spec Draft(VLM 이 specs/<crop_id>.json 초안을 씀)를 더한다.
                  optional 맨 뒤 위젯 — 폴더 이름 하나(store.check_export_subfolder), 비우거나 project 폴더 이름이면 project 폴더 이름 —
                  그때는 export 해시·기록 options 에 subfolder 를 넣지 않아 그 전과 같음).
                  정합은 SO quad 에 affine 으로(비파괴), color=toned 면 톤 보정한 풀해상도 PNG 를 임베드.
-                 이미 있는 파일은 덮어쓰지 않는다(<prefix>_r<rev>_2 …). 병합 프리뷰는 레이어와 같은 순서로 직접 합성.
+                 이미 있는 파일은 덮어쓰지 않는다(<prefix>_r<rev>_2 …). include_base 를 끄면(패치만) 이름이 <prefix>_r<rev>_patch.
+                 병합 프리뷰는 레이어와 같은 순서로 직접 합성.
                  정합·z순서는 상류 Compose 설정(핸들), 없으면 기본값. ui bmk_dp_export = 결과 하나
                  {outcome: new(새 파일) | unchanged(같은 내용의 기존 파일) | empty(넣을 후보 없음 — 쓰지 않음), psd, rev}.
                  new·unchanged 는 그 PSD 의 export 해시를 board_pref.json 에 남긴다(store.save_board_export — unchanged 는 exports[] 에
@@ -2631,10 +2632,12 @@ class BMKDesignPatchExportPSD:
         rev = int(m["rev"])
         out_dir = _output_dir(sub or folder)
         os.makedirs(out_dir, exist_ok=True)
-        stem, k = f"{prefix}_r{rev}", 1
+        # 베이스 없이 내보낸 파일(패치만 — KV-1 D676)은 이름으로 구분한다. export 해시·기록 options 는 그대로(이름만 다름)
+        stem0 = f"{prefix}_r{rev}" + ("" if include_base else "_patch")
+        stem, k = stem0, 1
         while any(os.path.exists(os.path.join(out_dir, stem + ext)) for ext in (".psd", "_mask.png", ".json")):
             k += 1  # 같은 이름(다른 base_dir·다시 만든·복사한) 프로젝트의 파일이나 PS 에서 고친 파일을 덮어쓰지 않는다
-            stem = f"{prefix}_r{rev}_{k}"
+            stem = f"{stem0}_{k}"
         psd_path = os.path.join(out_dir, stem + ".psd")
         W, H = m["canvas"]
         wr = dpsd.PSDWriter((W, H))

@@ -804,6 +804,7 @@ def routes(accounts: ForgeAccounts) -> tuple:
         "forge_unreachable": (503, "Forge 에 연결하지 못했습니다 — 잠시 뒤 다시 시도해 주세요."),
         "forge_stale": (404, "목록이 오래됐습니다 — 다시 불러온 뒤 골라 주세요."),
         "no_export": (409, "먼저 Export 를 실행해 주세요."),
+        "no_base": (409, "베이스 없이 내보낸 PSD 는 Forge 자료에 저장할 수 없습니다 — 베이스를 포함해 Export 한 뒤 저장해 주세요."),
         "too_large": (413, "그림이 25MB 를 넘어 Forge 자료에 올릴 수 없습니다 — 내려받아 직접 올려 주세요."),
         "busy": (409, "앞선 저장이 끝난 뒤 다시 눌러 주세요"),
         "already_saved": (409, "이미 저장한 그림입니다 — Forge 내 자료에서 확인해 주세요"),
@@ -1198,6 +1199,11 @@ def routes(accounts: ForgeAccounts) -> tuple:
                 or os.path.commonpath([os.path.realpath(path), os.path.realpath(output)]) != os.path.realpath(output)
                 or not os.path.isfile(path)):
             reject("no_export")
+        # 베이스 없이 내보낸 PSD(패치만 — KV-1 D677)의 병합 프리뷰는 흰 바탕 위 패치뿐이다 — 합성 그림으로 올리지 않는다.
+        # options 가 없는 옛 기록은 지금처럼 통과한다. 있는데 베이스 포함이 분명하지 않으면(False·깨진 값) 올리지 않는다.
+        options = record.get("options")
+        if options is not None and not (isinstance(options, dict) and options.get("include_base", True) is True):
+            reject("no_base")
         return path, os.path.splitext(os.path.basename(path))[0], f"dp-save-{backend._nonce(root)}-r{record['rev']}"
 
     def exported(path):
