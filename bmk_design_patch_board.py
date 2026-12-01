@@ -2417,7 +2417,10 @@ def _ps_export_match(path, exports: list[dict]) -> tuple[str, str, str, dict]:
     _length, _index, original, rec = max(matches, key=lambda x: x[:2])
     if os.path.normcase(psd) != os.path.normcase(original):
         suffix = stem[_length:]
-        if suffix[0].isdigit() or re.search(r"^_\d+(?=\D|$)|_\d+$", suffix) or os.path.lexists(os.path.splitext(psd)[0] + ".json"):
+        # _patch… = 베이스 없는 Export 의 자동 이름(<prefix>_r<rev>_patch — KV-1 D676). 같은 폴더·같은 rev 를 쓰는 다른 프로젝트의
+        # 그 파일이나 그 PS 사본을 이 프로젝트의 <prefix>_r<rev> 사본으로 잇지 않는다(이 프로젝트 것이면 더 긴 stem 이 먼저 맞는다)
+        if (suffix[0].isdigit() or re.search(r"^_\d+(?=\D|$)|_\d+$|^_patch(?![a-z0-9])", suffix)
+                or os.path.lexists(os.path.splitext(psd)[0] + ".json")):
             raise _Reject(400, "다른 Export 자동 이름 또는 자체 사이드카가 있는 PSD는 PS 사본으로 가져올 수 없습니다")
     psd, side = _ps_export_paths(psd, original)
     if (os.path.normcase(psd) != os.path.normcase(original)

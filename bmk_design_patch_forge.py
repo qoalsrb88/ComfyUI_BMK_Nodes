@@ -1200,9 +1200,9 @@ def routes(accounts: ForgeAccounts) -> tuple:
                 or not os.path.isfile(path)):
             reject("no_export")
         # 베이스 없이 내보낸 PSD(패치만 — KV-1 D677)의 병합 프리뷰는 흰 바탕 위 패치뿐이다 — 합성 그림으로 올리지 않는다.
-        # options 가 없는 옛 기록은 지금처럼 통과한다.
+        # options 가 없는 옛 기록은 지금처럼 통과한다. 있는데 베이스 포함이 분명하지 않으면(False·깨진 값) 올리지 않는다.
         options = record.get("options")
-        if isinstance(options, dict) and options.get("include_base") is False:
+        if options is not None and not (isinstance(options, dict) and options.get("include_base", True) is True):
             reject("no_base")
         return path, os.path.splitext(os.path.basename(path))[0], f"dp-save-{backend._nonce(root)}-r{record['rev']}"
 

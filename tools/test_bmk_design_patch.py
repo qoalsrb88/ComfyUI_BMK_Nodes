@@ -2948,7 +2948,7 @@ def node_fixes(dp, NODES):
     FX = NODES / "fixes"
     OUTD = NODES / "output" / "design_patch"
     shutil.rmtree(FX, ignore_errors=True)
-    for nm in ("fx_syn", "fx_branch", "fx_same", "fx_copy", "fx_dup"):
+    for nm in ("fx_syn", "fx_branch", "fx_same", "fx_copy", "fx_dup", "fx_patch"):
         shutil.rmtree(OUTD / nm, ignore_errors=True)
     FX.mkdir(parents=True)
     IMP, CIN, ANA, COM = (dp.BMKDesignPatchImportPSD(), dp.BMKDesignPatchCandidateIn(), dp.BMKDesignPatchAnalyze(),
@@ -48180,7 +48180,9 @@ def polish5_psmask_unit():
         check(status == 200 and {r["key"] for r in case_preview["changed"]} == set(keys[:2]),
               "대소문자가 다른 사본 가져오기: 원래 사이드카 사용")
         foreign = []
-        for suffix in ("1", "1_ps", "_2", "_ps_2", "_2_ps", "_2 copy", "_23_ps", "_foreign"):
+        # _patch… = 같은 폴더·같은 rev 를 쓰는 다른 프로젝트의 베이스 없는 Export(KV-1 D676)와 그 PS 사본 — 이 프로젝트의 사본이 아니다
+        for suffix in ("1", "1_ps", "_2", "_ps_2", "_2_ps", "_2 copy", "_23_ps", "_patch", "_patch_ps", "_patch copy",
+                       "_patch_2", "_patch_2_ps", "_foreign"):
             path = psd.with_name(psd.stem + suffix + ".psd")
             path.write_bytes(original_bytes)
             if suffix == "_foreign":
@@ -74589,11 +74591,16 @@ def forge_f2_import_unit():
             actual = next(a for a in assets["items"] if a.get("client_request_id") == requests[0])
             check(actual["id"] not in first.text and origin not in first.text and set(value(first)["asset"]) == {"id", "name"}, "F2C 저장 응답 ID 불투명·이름만")
             # KV-1 D677: 베이스 없이 내보낸 PSD(패치만)는 병합 프리뷰가 흰 바탕 위 패치뿐이라 Forge 자료로 올리지 않는다
-            manifest["exports"][0].update(rev=14, options={"include_base": False})
-            store.write_json_atomic(Path(root, store.MANIFEST_NAME), manifest)
-            with patch.object(client, "upload_asset", side_effect=AssertionError("베이스 없는 Export 는 올리지 않는다")):
-                response = await request("save", {"root": root_key})
-            check(response.status == 409 and value(response) == api["forge_save_no_base"]["response"], "KV1-A 베이스 없는 Export 는 Forge 저장 409 no_base(업로드 0)")
+            manifest["exports"][0]["rev"] = 14
+            # False 말고도 베이스 포함이 분명하지 않은 기록(깨진 값·형식)은 올리지 않는다
+            for label, options in (("False", {"include_base": False}), ("0", {"include_base": 0}), ("문자열", {"include_base": "false"}),
+                                   ("null", {"include_base": None}), ("목록", [])):
+                manifest["exports"][0]["options"] = options
+                store.write_json_atomic(Path(root, store.MANIFEST_NAME), manifest)
+                with patch.object(client, "upload_asset", side_effect=AssertionError("베이스 없는 Export 는 올리지 않는다")):
+                    response = await request("save", {"root": root_key})
+                check(response.status == 409 and value(response) == api["forge_save_no_base"]["response"],
+                      "KV1-A 베이스 없는 Export 는 Forge 저장 409 no_base(업로드 0) — include_base " + label)
             manifest["exports"][0]["options"] = {"include_base": True}
             store.write_json_atomic(Path(root, store.MANIFEST_NAME), manifest)
             response = await request("save", {"root": root_key})
