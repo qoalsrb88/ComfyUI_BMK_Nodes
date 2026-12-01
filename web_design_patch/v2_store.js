@@ -1185,10 +1185,18 @@ window.DPV2Store = (() => {
 
   let maskSwitchAsking = false;
 
+  function clearMaskFinalRetryTimer(ms) {
+    if (!ms || !ms.finalRetryTimer) return;
+    clearTimeout(ms.finalRetryTimer);
+    ms.finalRetryTimer = null;
+  }
+
   function closeMaskSession() {
     if (!state.mask) return;
+    clearMaskFinalRetryTimer(state.mask);
     state.mask = null;
     emit("mask");
+    emit("mask-stack");
   }
 
   function restoreSelectionToMask(ms) {
@@ -2710,39 +2718,100 @@ window.DPV2Store = (() => {
     return out;
   }
 
-  // #C24-6: final.sig 가 바뀔 때만 final.url(L PNG)을 다시 받아 3층 미리보기의 마스크로 사용한다
+  // #C61 (BL-22): 한 브러시 세션에서 409 stale 자동 재조회 상한(최대 2회) 및 간격(300ms → 1000ms)
+  const MASK_FINAL_STALE_DELAYS = [300, 1000];
+
+  // #C24-6 · #C61 (BL-22): final.sig 가 바뀔 때만 final.url(L PNG)을 다시 받아 3층 미리보기의 마스크로 사용한다
   async function loadMaskFinalToSession(ms, finalInfo) {
-    if (!ms || !Api.can("v2_mask_stack")) return false;
+    if (!ms || state.mask !== ms || !Api.can("v2_mask_stack")) return false;
+    clearMaskFinalRetryTimer(ms);
+    ms.finalReqSeq = (ms.finalReqSeq || 0) + 1;
+    const seq = ms.finalReqSeq;
+    const reqRoot = state.root;
     if (!finalInfo || !finalInfo.url || !finalInfo.sig) {
       ms.final = null;
       ms.finalSig = "";
       ms.finalPx = null;
+      ms.finalStaleRetries = 0;
+      ms.finalStaleExhausted = false;
+      ms.finalStaleNotified = false;
+      ms.finalFailedSig = "";
       emit("mask");
+      emit("mask-stack");
+      return false;
+    }
+    if (ms.finalStaleExhausted && ms.finalFailedSig === finalInfo.sig) {
       return false;
     }
     if (ms.finalSig === finalInfo.sig && ms.finalPx && ms.finalPx.length === ms.w * ms.h) {
       ms.final = finalInfo;
+      ms.finalStaleRetries = 0;
+      ms.finalStaleExhausted = false;
+      ms.finalStaleNotified = false;
+      ms.finalFailedSig = "";
       return true;
     }
     const targetSig = finalInfo.sig;
     try {
       const finImg = await Api.fetchImageRgba(finalInfo.url);
-      if (state.mask !== ms) return false;
+      if (state.mask !== ms || state.root !== reqRoot || ms.finalReqSeq !== seq) return false;
       const arr = rgbaToMaskF32(finImg, ms.w, ms.h);
       if (arr) {
         ms.final = finalInfo;
         ms.finalSig = targetSig;
         ms.finalPx = arr;
+        ms.finalStaleRetries = 0;
+        ms.finalStaleExhausted = false;
+        ms.finalStaleNotified = false;
+        ms.finalFailedSig = "";
         emit("mask");
+        emit("mask-stack");
         return true;
       }
     } catch (err) {
-      // 409 stale(v 낡음) 등은 다음 loadMaskStack 으로 자연 복구되며, 실패 시 기존 편집 마스크로 안전 폴백한다
+      if (state.mask !== ms || state.root !== reqRoot || ms.finalReqSeq !== seq) return false;
+      // #C61 (BL-22): 409 stale 자동 재조회는 세션당 최대 2회(300ms → 1000ms)로 제한하고, 넘으면 편집 마스크 폴백 + 1회 알림
       if (err && err.stale && ms.info && ms.info.crop_id) {
-        loadMaskStack(ms.info.crop_id, ms.key, true);
+        const tried = ms.finalStaleRetries || 0;
+        if (tried < MASK_FINAL_STALE_DELAYS.length) {
+          const waitMs = MASK_FINAL_STALE_DELAYS[tried];
+          ms.finalStaleRetries = tried + 1;
+          ms.finalStaleExhausted = false;
+          ms.finalRetryTimer = setTimeout(() => {
+            ms.finalRetryTimer = null;
+            if (state.mask !== ms || state.root !== reqRoot) return;
+            loadMaskStack(ms.info.crop_id, ms.key, true);
+          }, waitMs);
+        } else {
+          ms.finalStaleExhausted = true;
+          ms.finalFailedSig = targetSig;
+          emit("mask");
+          emit("mask-stack");
+          if (!ms.finalStaleNotified) {
+            ms.finalStaleNotified = true;
+            toast("마스크 미리보기를 새로 받지 못했습니다 — 편집 마스크로 표시합니다.", "err", {
+              label: "다시 불러오기",
+              onClick: () => { reloadMaskFinal(); },
+            });
+          }
+        }
       }
     }
     return false;
+  }
+
+  async function reloadMaskFinal() {
+    const ms = state.mask;
+    if (!ms || !ms.info || !ms.info.crop_id || !Api.can("v2_mask_stack")) return false;
+    clearMaskFinalRetryTimer(ms);
+    ms.finalStaleRetries = 0;
+    ms.finalStaleExhausted = false;
+    ms.finalStaleNotified = false;
+    ms.finalFailedSig = "";
+    emit("mask-stack");
+    const entry = await loadMaskStack(ms.info.crop_id, ms.key, true, { skipFinalLoad: true });
+    if (state.mask !== ms || !entry || entry.error || !entry.final) return false;
+    return loadMaskFinalToSession(ms, entry.final);
   }
 
   function applyMaskInfoToStackCache(cropId, candKey, info) {
@@ -2769,7 +2838,7 @@ window.DPV2Store = (() => {
   }
 
   // #C24-2: 후보정 탭에서 ★ 후보 선택·변경 시 GET mask?root=&key= 1회 조회(주기 호출 금지)
-  async function loadMaskStack(cropId, candKey, force = false) {
+  async function loadMaskStack(cropId, candKey, force = false, opts = null) {
     if (!state.root || !candKey) return null;
     const entry = ensureMaskStackEntry(candKey);
     const curRev = state.S && state.S.rev !== undefined ? state.S.rev : null;
@@ -2790,7 +2859,7 @@ window.DPV2Store = (() => {
         if (state.mask && state.mask.key === candKey) {
           state.mask.stack = entry.stack;
           state.mask.adjust = info.adjust || state.mask.adjust;
-          if (Api.can("v2_mask_stack") && info.final) {
+          if (Api.can("v2_mask_stack") && info.final && !(opts && opts.skipFinalLoad)) {
             loadMaskFinalToSession(state.mask, info.final);
           }
         }
@@ -2968,6 +3037,7 @@ window.DPV2Store = (() => {
       if (onlyIfClean && (state.mask !== startMask || (state.mask && state.mask.dirty))) {
         return null;
       }
+      clearMaskFinalRetryTimer(state.mask);
       state.mask = {
         key: candKey,
         info,
@@ -2982,6 +3052,12 @@ window.DPV2Store = (() => {
         final: info.final || null,
         finalSig: "",
         finalPx: null,
+        finalStaleRetries: 0,
+        finalStaleExhausted: false,
+        finalStaleNotified: false,
+        finalFailedSig: "",
+        finalRetryTimer: null,
+        finalReqSeq: 0,
         layers,
         dirty: false,
         ops: [],
@@ -3117,6 +3193,6 @@ window.DPV2Store = (() => {
     applyCropGenResponse, invalidateCropGen, isCropGenUnavailable, loadCropGen, saveProjectPrepare, buildCropGenModelPatch, genEntryToPatch, buildGroupedChanges, updateCropGen, countCropGenOverrides, countCustomModelOverrides,
     startPolling, stopPolling,
     addCrop, updateCrop, updateCropFresh, deleteCrop,
-    openMaskSession, closeMaskSession, saveMaskSession,
+    openMaskSession, closeMaskSession, saveMaskSession, reloadMaskFinal,
   };
 })();
