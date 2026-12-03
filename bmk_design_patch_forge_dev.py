@@ -350,7 +350,8 @@ class FakeForge:
                 valid = isinstance(value, str) and re.fullmatch(r"[0-9]{1,7}x[0-9]{1,7}", value) is not None
                 if valid:
                     size = list(map(int, value.split("x")))
-                lo, hi = limits["area"]
+                # 서버 자체의 창 — 같은 서버 모델을 스튜디오의 두 항목(2K·4K 창)이 나눠 쓰므로 스튜디오 항목의 창(area)과 다를 수 있다
+                lo, hi = limits.get("server_area", limits["area"])
                 if (forbidden or not valid or min(size) <= 0 or not lo <= size[0] * size[1] <= hi
                         or max(size) > limits["max_ratio"] * min(size)):
                     error = errors[0] + f" WxH 형식, {lo}~{hi}화소, 긴 변은 짧은 변의 {limits['max_ratio']}배 이하여야 합니다."

@@ -115,9 +115,12 @@ window.DPSubmit = (() => {
     const size = option("image_size"), level = option("thinking_level");
     const thinking = { minimal: "간단히", medium: "보통", high: "깊게" };
     const hasComplexity = Array.isArray(m?.complexities) ? m.complexities.length : /^gpt-image-2\.6-/.test(p.model);
+    const max = p.max_size;  // 서버가 요청 크기를 실은 묶음(4K 창 모델)만 — 그 묶음에서 가장 큰 요청 크기
+    const sized = Array.isArray(max) && max.length === 2 && max.every(side => Number.isSafeInteger(side) && side > 0);
     return (m?.label || p.model) + (m && !m.qualities.length ? "" : ` · 품질 ${p.quality}`)
       + (hasComplexity ? ` · 복잡도 ${p.complexity || "high"}` : "")
-      + (size ? ` · 해상도 ${size}` : "") + (level ? ` · 추론 ${thinking[level]}` : "");
+      + (size ? ` · 해상도 ${size}` : "") + (level ? ` · 추론 ${thinking[level]}` : "")
+      + (sized ? ` · 요청 크기 최대 ${max[0]}×${max[1]}` : "");
   }
 
   async function read(path, query, options) {
@@ -225,6 +228,9 @@ window.DPSubmit = (() => {
     finally { paying = false; }
   }
 
+  // 서버가 묶음에 실은 한 줄(4K 창 모델의 사용량 안내 등). 글이 아니거나 비었거나 너무 길면 싣지 않는다.
+  const groupNote = (g) => (typeof g?.note === "string" && g.note.trim() && g.note.length <= 80 ? g.note.trim() : "");
+
   function approvalLines(run, prepare) {
     if (!Number.isSafeInteger(run?.need) || run.need < 0) return null;
     let groups = run.groups;
@@ -241,6 +247,7 @@ window.DPSubmit = (() => {
       const g = groups[0];
       lines.push(`모델 ${modelText(g)}`, `잡 ${run.need}건 · 그림 ${g.images}장`);
       if (g.fan_out) lines.push("이 모델은 장마다 따로 생성합니다");
+      if (groupNote(g)) lines.push(groupNote(g));
     } else {
       const shown = groups.length > 6 ? 5 : groups.length;
       for (const g of groups.slice(0, shown)) {
@@ -250,6 +257,7 @@ window.DPSubmit = (() => {
       const sum = (rows, key) => rows.reduce((total, g) => total + g[key], 0);
       if (rest.length) lines.push(`그 밖 ${rest.length}종 — 잡 ${sum(rest, "need")}건 · 그림 ${sum(rest, "images")}장`);
       lines.push(`합계 잡 ${run.need}건 · 그림 ${sum(groups, "images")}장`);
+      for (const note of new Set(groups.map(groupNote).filter(Boolean))) lines.push(note);  // 「그 밖」에 접힌 묶음의 줄도 보인다
     }
     return lines;
   }

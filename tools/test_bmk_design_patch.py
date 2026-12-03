@@ -62459,7 +62459,7 @@ def ux_v2a_body_unit():
     check({n: mdl.guidance_checkpoint(n) for n in mdl.MODELS}
           == {"gpt-image-2.6-sunburst": "gpt_image_25_sunburst", "gpt-image-2.6-flare": "gpt_image_25_flare",
               "gpt-image-2.5-sunburst": "gpt_image_25_sunburst", "gpt-image-2.5-flare": "gpt_image_25_flare", "seedream-5.5": "seedream_5_5",
-              "ideogram-4.5": "ideogram_4_5", "nano-banana-2.1": "gemini-nano-banana-2.1", "nano-banana-2": "gemini_flash2",
+              "seedream-5.5-4k": "seedream_5_5", "ideogram-4.5": "ideogram_4_5", "nano-banana-2.1": "gemini-nano-banana-2.1", "nano-banana-2": "gemini_flash2",
               "nano-banana-pro": "gemini3"}, "V2B 모델별 지침 checkpoint(2.6 은 2.5 지침으로)")
     check(all(mdl.guidance_checkpoint(n) in profiles for n in mdl.MODELS) and mdl.guidance_checkpoint("none") is None
           and mdl.guidance_checkpoint(None) is None, "V2B 모델 표의 모든 모델이 지침 프로필에 닿음(정본 기준)")
@@ -62574,6 +62574,8 @@ V2B_PINNED = {
     "gpt-image-2.5-sunburst": "6ae742657627e0c0ff3d02e75dfae3bd6e81443386da601c26cf13bdfcc7b24e",
     "gpt-image-2.5-flare": "e63429a7629a9182e3267d3c31a926974eb0c8c98981209bf047595e67385990",
     "seedream-5.5": "4da1b44348dd18062031a58689af14d563d39a0f9616957dadf68ed8d2ae073b",
+    # KV-1 묶음 B(2026-12-03)에서 더한 모델 항목의 기준값 — 위아래의 기존 줄은 그대로다(새 줄만 더했다)
+    "seedream-5.5-4k": "2e2bdd8c4d2799701b68086f4815a0218d2e61aea43d9bbd28d1c22522810b89",
     "ideogram-4.5": "c9f15d06ce07af8afdf406b1283180b9198574e5df5be74f4a4aae7ed3c01589",
     "nano-banana-2.1": "1fbd83f75847b3899950872aedfee1653ef26fcf38a0f85a77db3f3a5fa632b2",
     "nano-banana-2": "4a647e0c60da5449dd60b7ab257eced725b14c4030e4a3c3b2ba75982038ffa9",
@@ -62586,6 +62588,7 @@ V2B_PINNED_RERUN = {
     "server:gpt-image-2.5-sunburst": "b8368c4860a6a40e097ceb2f65f97c2a819d348bd54a166d8d6ab05a654d7cd6",
     "server:gpt-image-2.5-flare": "a8c755423f76e84c8bf36d374b3cbf883eaf04c19967a42690702ca4050ea6e0",
     "server:seedream-5.5": "3367fc49b1a56cf037eb97788b1af739ad1d367e097121ef29632f0ae2a06504",
+    "server:seedream-5.5-4k": "629c0338025928ac2726d03e9c782e0e6b004757ca8cd7307be46b1d73f5daae",  # KV-1 묶음 B 에서 더한 항목
     "server:ideogram-4.5": "d5ae05ee392804bf6808adc3192acf22e6ce815a70022b4e9a8890830c2ffda9",
     "server:nano-banana-2.1": "34a7a57ec30eebac2ab6aa5b9951b205fe2e14bf9ce847827b3dc2578fe6ea22",
     "server:nano-banana-2": "838365211f331f10dea2984320730c6010e2c311afcab1daa7c7aa51f828e133",
@@ -63940,6 +63943,15 @@ def ux_v2b_plan_unit():
               and len([e for e in approval["blocked"] if e.get("blocked")]) == plan["filtered"] == 1,
               "V2BP 승인 해시의 호출만 포함·완료·사전 승인·차단·선택 밖 제외")
         check(select([pre, done, blocked])["groups"] == [], "V2BP 승인 대상 없음")
+        # KV-1 D693: 안내 줄이 있는 모델(4K 창)의 묶음만 그 줄과 가장 큰 요청 크기를 싣는다 — 다른 묶음의 모양은 그대로
+        wide = "seedream-5.5-4k"
+        kv = select([job(a, "w1", wide, 2, size=[2322, 3572]), job(b, "w2", wide, 1, size=[3840, 2160]), job(a, "w3", wide, 1, size=[2048, 2048]),
+                     job(a, "s1", "seedream-5.5", 1, size=[1732, 2664]), first])["groups"]
+        check([g["model"] for g in kv] == [gpt, "seedream-5.5", wide]
+              and kv[0] == {"model": gpt, "quality": "max", "need": 2, "images": 4, "fan_out": False, "crops": 1}
+              and set(kv[1]) == {"model", "quality", "need", "images", "fan_out", "crops"} and (kv[1]["need"], kv[1]["images"]) == (1, 1)
+              and kv[2] == dict(kv[1], model=wide, need=3, images=4, crops=2, note=models.get(wide).usage_note, max_size=[3840, 2160]),
+              f"KB9 계획 묶음 — 4K 항목만 안내 줄·가장 큰 요청 크기 {kv}")
         with patch.object(board, "server_mode", return_value=False), patch.object(board, "_mock_active", return_value=True):
             select([first])
             spec = _pl_api()["routes"]["GET /pipeline/plan"]
@@ -64075,6 +64087,10 @@ function setup(groups, { need, problem, pipe, history, post, backend = "forge" }
     lines: () => elements("P").map(p => p.textContent), click: ok => elements("BUTTON")[ok ? 0 : 1].fire("click", { isTrusted: true }) };
 }
 const many = Array.from({length: 7}, (_, i) => ({ ...gpt, need: 1, images: i + 1, quality: "q" + i }));
+// KV-1 D693: 4K 창 묶음 — 서버가 실은 안내 줄(note)과 가장 큰 요청 크기(max_size)
+const wideNote = "4K 는 사용량이 더 잡힐 수 있습니다";
+const wide = { model: "seedream-5.5-4k", quality: "standard", need: 2, images: 3, fan_out: true, note: wideNote, max_size: [3840, 2160] };
+const wideText = "Seedream 5.5 · 4K · 요청 크기 최대 3840×2160";
 const detail = g => g.model + " · 품질 " + g.quality + " — 잡 1건 · 그림 " + g.images + "장";
 for (const [name, groups, expected] of [
   ["단일·혼합 장 수", [gpt], [header(2), "모델 " + gptText, "잡 2건 · 그림 5장"]],
@@ -64083,7 +64099,13 @@ for (const [name, groups, expected] of [
     "합계 잡 3건 · 그림 8장"]],
   ["여섯 묶음", many.slice(0,6), [header(6), ...many.slice(0,6).map(detail), "합계 잡 6건 · 그림 21장"]],
   ["일곱 묶음", many, [header(7), ...many.slice(0,5).map(detail), "그 밖 2종 — 잡 2건 · 그림 13장", "합계 잡 7건 · 그림 28장"]],
-  ["옛 서버", undefined, [header(2), "모델 " + gptText, "잡 2건 · 그림 8장"]]
+  ["옛 서버", undefined, [header(2), "모델 " + gptText, "잡 2건 · 그림 8장"]],
+  ["4K 단일", [wide], [header(2), "모델 " + wideText, "잡 2건 · 그림 3장", "이 모델은 장마다 따로 생성합니다", wideNote]],
+  ["4K 섞임", [gpt, wide, { ...wide, need: 1, images: 1, max_size: [2048, 2048] }], [header(5), gptText + " — 잡 2건 · 그림 5장",
+    wideText + " — 잡 2건 · 그림 3장 · 장마다 따로 생성", "Seedream 5.5 · 4K · 요청 크기 최대 2048×2048 — 잡 1건 · 그림 1장 · 장마다 따로 생성",
+    "합계 잡 5건 · 그림 9장", wideNote]],
+  ["4K 가 접힌 묶음", [...many.slice(0, 6), wide], [header(8), ...many.slice(0,5).map(detail), "그 밖 2종 — 잡 3건 · 그림 9장",
+    "합계 잡 8건 · 그림 24장", wideNote]]
 ]) await scenario(name, async () => {
   const s = setup(groups), paid = s.paid(); await sleep(1);
   const lines = s.lines(); s.click(true); assert((await paid).ok);
@@ -64096,6 +64118,19 @@ await scenario("묶음 건수 오류", async () => {
     assert(!api.asking()); assert(!s.calls.some(c => c.body));
   }
   return true;
+});
+await scenario("4K 안내 줄·요청 크기의 잘못된 값은 싣지 않음", () => {
+  env();
+  const plain = [header(2), "모델 Seedream 5.5 · 4K", "잡 2건 · 그림 3장", "이 모델은 장마다 따로 생성합니다"];
+  for (const bad of [{ note: 5 }, { note: "" }, { note: "   " }, { note: "가".repeat(81) }, { note: null }, { note: ["4K"] }]) {
+    assert.deepEqual([...api.approvalLines({need: 2, groups: [{ ...wide, max_size: undefined, ...bad }]}, null)], plain);
+  }
+  for (const bad of [[0, 10], [10], [10, 20, 30], ["3840", 2160], [1.5, 2], "3840x2160", null, [-1, 5], [Number.MAX_SAFE_INTEGER + 1, 1]]) {
+    assert.equal(api.modelText({ ...wide, max_size: bad }), "Seedream 5.5 · 4K");
+  }
+  assert.equal(api.modelText({ ...gpt, max_size: [3840, 2160] }), gptText + " · 요청 크기 최대 3840×2160");
+  assert.deepEqual(api.approvalLines({need: 2, groups: [{ ...wide, note: "  " + "가".repeat(76) + "  " }]}, null).at(-1), "가".repeat(76));
+  return api.approvalLines({need: 4, groups: [wide, { ...wide, max_size: [2048, 2048] }]}, null).filter(line => line === wideNote).length === 1;
 });
 await scenario("승인 본문을 만들 수 없는 입력", () => {
   env();
@@ -69161,6 +69196,309 @@ async def _fs_scoped_roots(bd, out, call, login, sessions):
                   "FS26 T1 로컬 _root_param 은 기존 전역 조회 결과·호출 그대로")
 
 
+def kv1_b_unit():
+    """Sprint KV-1 묶음 B(명세 _proto/STUDIO_KV1_SPEC.md D685–D696) — 같은 서버 모델의 4K 창 항목(seedream-5.5-4k) · 모델별 입력
+    축소 상한 · 입력 예산 가드 · 반영 보고의 경고. 기존 모델의 키·요청 크기·보내는 입력 바이트가 그대로인지를 함께 본다.
+    승인 상자·계획 묶음은 ux_v2b_plan_unit, 제출 기록(사이드카)은 forge_models_backend_unit, 가짜 Forge 는 forge_models_dev_unit. --quick 포함."""
+    section("KV-1 묶음 B — Seedream 5.5 4K 창 · 입력 상한 (kv1_b_unit)")
+    import dataclasses
+    from tempfile import mkdtemp
+    from unittest.mock import patch
+    import bmk_design_patch_models as models
+    import bmk_design_patch_forge_backend as fb
+    import bmk_design_patch_runner as runner
+
+    base_name, wide_name = "seedream-5.5", "seedream-5.5-4k"
+    base, wide = models.get(base_name), models.get(wide_name)
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="kv1_b_", dir=OUT_ROOT.resolve()))
+
+    # ── 모델 표(D685·D686·D688·D690·D691·D694·D695) ──
+    differs = {f.name for f in dataclasses.fields(models.Model) if getattr(base, f.name) != getattr(wide, f.name)}
+    check(differs == {"name", "label", "area", "max_input_pixels", "input_budget", "usage_note"},
+          f"KB1 4K 항목은 이름·창·입력 상한·예산·안내 줄만 다름 {sorted(differs)}")
+    check((wide.label, wide.checkpoint, wide.area, wide.max_ratio, wide.min_side) == ("Seedream 5.5 · 4K", base.checkpoint, (921_600, 8_294_400), 16, 512)
+          and (wide.max_input_pixels, wide.input_budget) == (8_294_400, 40 * 1024 * 1024) and wide.usage_note == "4K 는 사용량이 더 잡힐 수 있습니다"
+          and (wide.max_inputs, wide.max_n, wide.fan_out) == (base.max_inputs, base.max_n, base.fan_out) == (10, models.PROVIDER_CALL_LIMIT, True),
+          "KB1 4K 항목의 값(창 921,600~8,294,400 · 입력 상한 8,294,400 · 예산 40MB · 장 수·입력 수는 2K 항목과 같음)")
+    check(models.INPUT_PIXELS == runner.MAX_INPUT_PIXELS == 2048 * 2048
+          and all((m.max_input_pixels, m.input_budget, m.usage_note) == (models.INPUT_PIXELS, None, "")
+                  for name, m in models.MODELS.items() if name != wide_name), "KB1 그 밖의 모델은 입력 상한 2048²·예산 없음·안내 줄 없음")
+    check(list(models.MODELS).index(wide_name) == list(models.MODELS).index(base_name) + 1 and models.is_forge_only(wide_name)
+          and wide_name not in models.names(False) and wide_name in models.names(True) and len(models.MODELS) == 10,
+          "KB1 표의 자리 = 2K 항목 바로 뒤 · 서버 모드 전용(로컬판 선택지에는 없음)")
+    check(models.gen_bundle(wide_name) == {"model": wide_name} and models.job_quality(wide_name, "max") == models.job_quality(base_name, "max")
+          and models.guidance_checkpoint(wide_name) == models.guidance_checkpoint(base_name) == base.checkpoint,
+          "KB1 4K 항목의 묶음·품질·지침 프로필은 2K 항목과 같은 식")
+    listed, gone = {base.checkpoint: 10}, {"other": 4}
+    for name in (base_name, wide_name):
+        check(models.describe(name, listed, checked=True)["available"] and not models.describe(name, gone, checked=True)["available"]
+              and models.describe(name, {base.checkpoint: 3}, checked=True)["max_inputs"] == 3,
+              f"KB1 카탈로그 판정은 같은 서버 id 로(둘이 함께 켜지고 꺼짐) {name}")
+    row = models.describe(wide_name)
+    check(row["label"] == "Seedream 5.5 · 4K" and set(row) == set(models.describe(base_name))
+          and {k: v for k, v in row.items() if k not in ("name", "label")} == {k: v for k, v in models.describe(base_name).items() if k not in ("name", "label")},
+          "KB1 화면에 주는 한 줄은 이름·표시 이름만 다름(새 칸 없음)")
+
+    # ── 생성 조건 키(D685): 기존 키 그대로, 4K 항목은 다른 키 공간 ──
+    args = dict(prompt="dp-prompt/1 test 프롬프트 @image1", input_shas=["AA" * 32, "bb" * 32], template_version="dp-prompt/1", variant="V1")
+    old_key = store.cell_key(base_name, models.FIXED_QUALITY, [2048, 1536], None, **args)
+    check(old_key == "2717ee955f1d6475d6e7fe32", f"KB2 2K 항목의 생성 조건 키 불변(07a6d7b 에서 뽑은 값): {old_key}")
+    check(store.cell_key(wide_name, models.FIXED_QUALITY, [2048, 1536], None, **args) == "d356354aff5104ae1bc91242" != old_key,
+          "KB2 4K 항목은 같은 재료라도 다른 키")
+
+    # ── 요청 크기(D686·D687): 2K 항목은 07a6d7b 의 값 그대로, 4K 항목은 상한만 다르다 ──
+    pinned = {  # (크롭) → 규칙별 (2K 항목, 4K 항목) — 2K 쪽은 07a6d7b 에서 뽑은 값
+        (1300, 2000): {"user_k": ((1732, 2664), (2322, 3572)), "int_k_2560": ((1732, 2664), (2322, 3572))},
+        (512, 512): {"user_k": ((2048, 2048), (2048, 2048)), "int_k_2560": ((2150, 2150), (2560, 2560))},
+        (3000, 4000): {"user_k": ((1862, 2482), (2494, 3324)), "int_k_2560": ((1862, 2482), (2494, 3324))},
+        (2880, 2880): {"user_k": ((2048, 2048), (2048, 2048)), "int_k_2560": ((2150, 2150), (2880, 2880))},
+        (4000, 250): {"user_k": ((8576, 536), (11520, 720)), "int_k_2560": ((8192, 512), (8192, 512))},
+        (200, 300): {"user_k": ((1024, 1536), (1024, 1536)), "int_k_2560": ((1600, 2400), (1600, 2400))},
+    }
+    for (w, h), rules in pinned.items():
+        for rule, (small, large) in rules.items():
+            got_small, got_large = models.output_size(base_name, w, h, rule), models.output_size(wide_name, w, h, rule)
+            check(got_small[:2] == small and got_large[:2] == large, f"KB3 요청 크기 {w}x{h} {rule}: {got_small[:2]} · {got_large[:2]}")
+            check(base.area[0] <= small[0] * small[1] <= base.area[1] and wide.area[0] <= large[0] * large[1] <= wide.area[1]
+                  and large[0] * large[1] >= small[0] * small[1] and "problem" not in got_small[2] and "problem" not in got_large[2]
+                  and got_large[2]["model"] == wide_name and got_large[2]["pixels"] == large[0] * large[1],
+                  f"KB3 두 항목 모두 자기 창 안 · 4K 항목이 더 작지 않음 {w}x{h} {rule}")
+    for size, small_ok, large_ok in (([2150, 2150], True, True), ([2152, 2150], False, True), ([3840, 2160], False, True), ([2880, 2880], False, True),
+                                     ([3842, 2160], False, False), ([2882, 2880], False, False), ([960, 960], True, True), ([958, 960], False, False),
+                                     ([8192, 512], True, True), ([8194, 512], False, False), ([11520, 720], False, True), ([4096, 510], False, False)):
+        check((models.size_problem(base_name, size) is None, models.size_problem(wide_name, size) is None) == (small_ok, large_ok),
+              f"KB3 창 경계 {size} — 2K {small_ok} · 4K {large_ok}")
+
+    # ── 입력 축소의 순수 계산(D688·D689) ──
+    check([models.encoded_len(n) for n in (0, 1, 2, 3, 4, 300)] == [0, 4, 4, 4, 8, 400], "KB4 base64 글자 수")
+    check(models.input_pixel_cap(wide_name) == 8_294_400 and models.input_pixel_cap(None) == models.input_pixel_cap("missing") == models.INPUT_PIXELS
+          and all(models.input_pixel_cap(name) == models.INPUT_PIXELS for name in models.MODELS if name != wide_name), "KB4 모델별 입력 화소 상한")
+    mb = 1024 * 1024
+    over = [(5_000_000, 20 * mb), (6_000_000, 20 * mb), (1_000_000, 30 * mb), (8_000_000, 19 * mb)]
+    check(models.shrink_pick(wide_name, over) == 0, "KB4 예산을 넘으면 2048² 를 넘는 입력 가운데 바이트가 가장 큰 것(같으면 앞) — 작은 화소의 큰 파일은 고르지 않음")
+    check(models.shrink_pick(wide_name, [(5_000_000, 10 * mb), (8_000_000, 25 * mb), (models.INPUT_PIXELS, 30 * mb)]) == 1, "KB4 바이트가 가장 큰 것부터")
+    check(models.shrink_pick(wide_name, [(models.INPUT_PIXELS, 40 * mb), (100, 40 * mb)]) is None, "KB4 모두 2048² 이하면 예산을 넘어도 더 줄이지 않음")
+    budget_bytes = wide.input_budget * 3 // 4
+    check(models.shrink_pick(wide_name, [(8_000_000, budget_bytes)]) is None and models.shrink_pick(wide_name, [(8_000_000, budget_bytes + 1)]) == 0
+          and models.shrink_pick(wide_name, []) is None, "KB4 예산 경계(같으면 그대로 · 한 바이트 넘으면 줄임)")
+    check(all(models.shrink_pick(name, over * 4) is None for name in models.MODELS if name != wide_name) and models.shrink_pick("missing", over) is None,
+          "KB4 예산이 없는 모델은 아무것도 고르지 않음")
+    check(models.shrink_target(8_294_400) == 6_635_520 and models.shrink_target(5_242_882) == models.INPUT_PIXELS + 1
+          and models.shrink_target(5_242_881) == models.INPUT_PIXELS
+          and models.shrink_target(5_000_000) == models.shrink_target(models.INPUT_PIXELS) == models.INPUT_PIXELS,
+          "KB4 한 단계 = 화소 0.8배 · 2048² 아래로는 내려가지 않음")
+    note = models.input_budget_note(wide_name, [(12_000_000, 30 * mb), (12_000_000, 30 * mb)])  # 상한 넘는 입력은 화소 비율만큼 준다고 어림
+    check(models.input_budget_note(wide_name, [(12_000_000, 30 * mb)]) is None and isinstance(note, str) and "약 55MB" in note
+          and "Seedream 5.5 · 4K 의 예산 40MB" in note and "큰 입력부터 줄여 보냅니다" in note
+          and models.input_budget_note(wide_name, [(8_000_000, 31 * mb)]) is not None and models.input_budget_note(wide_name, []) is None
+          and all(models.input_budget_note(name, [(12_000_000, 300 * mb)]) is None for name in models.MODELS if name != wide_name),
+          f"KB4 반영 보고 경고의 어림 — 예산이 있는 모델만: {note}")
+    flat = models.input_budget_note(wide_name, [(models.INPUT_PIXELS, 30 * mb), (1000, 30 * mb)])  # 모두 2048² 이하 — shrink_pick 이 줄이지 않는 경우
+    check(isinstance(flat, str) and "Seedream 5.5 · 4K 의 예산 40MB" in flat and "줄여 보냅니다" not in flat
+          and flat.endswith("더 줄일 수 있는 큰 입력이 없어 그대로 보냅니다.")
+          and "큰 입력부터 줄여 보냅니다" in models.input_budget_note(wide_name, [(models.INPUT_PIXELS + 1, 30 * mb), (1000, 30 * mb)]),
+          f"KB4 줄일 수 있는 입력이 없으면 그대로 보낸다고 알림: {flat}")
+
+    # ── 입력 인코딩(D688·D689) ──
+    def legacy(paths):  # 07a6d7b 의 encode_inputs 본문 그대로
+        images = []
+        for path in paths:
+            with Image.open(path) as source:
+                im = source.convert("RGB")
+            if im.width * im.height > 2048 * 2048:
+                scale = math.sqrt(2048 * 2048 / (im.width * im.height))
+                im = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, "PNG")
+            images.append(buf.getvalue())
+        return images
+
+    def picture(name, w, h, mode="RGB", seed=0):
+        yy, xx = np.mgrid[0:h, 0:w]
+        arr = np.dstack([(xx * 3 + seed) % 256, (yy * 5 + seed * 7) % 256, ((xx + yy) // 9 + seed) % 256]).astype(np.uint8)
+        im = Image.fromarray(arr)
+        if mode == "RGBA":
+            im.putalpha(Image.fromarray(((xx + yy) % 256).astype(np.uint8)))
+        elif mode == "P":
+            im = im.quantize(16)
+        path = out / name
+        im.save(path, "PNG")
+        return str(path)
+
+    def sizes(blobs):
+        result = []
+        for blob in blobs:
+            with Image.open(io.BytesIO(blob)) as im:
+                result.append((im.size, im.mode))
+        return result
+
+    small = picture("small.png", 64, 48)
+    alpha = picture("alpha.png", 300, 200, "RGBA", 3)
+    indexed = picture("indexed.png", 120, 90, "P", 5)
+    big = picture("big.png", 2600, 2000, seed=11)        # 5.2MP — 2048² 는 넘고 4K 상한 안
+    mid = picture("mid.png", 2400, 2000, "RGBA", 17)     # 4.8MP
+    huge = picture("huge.png", 4000, 3000, seed=23)      # 12MP — 4K 상한도 넘음
+    mixed = [small, big, alpha, indexed]
+    want = legacy(mixed)
+    check(sizes(want) == [((64, 48), "RGB"), ((2335, 1796), "RGB"), ((300, 200), "RGB"), ((120, 90), "RGB")], "KB5 기준(07a6d7b 식)의 보낸 크기")
+    check(fb.encode_inputs(mixed) == want, "KB5 모델을 주지 않으면 07a6d7b 와 같은 바이트")
+    for name in models.MODELS:
+        if name == wide_name:
+            continue
+        reduced = []
+        check(fb.encode_inputs(mixed, name, reduced) == want and reduced == [], f"KB5 기존 모델의 입력 바이트 불변·더 줄인 기록 없음 {name}")
+    check(fb.encode_inputs(mixed, "missing") == want and fb.encode_inputs([], wide_name) == [], "KB5 모르는 모델은 기본 상한 · 빈 입력")
+    reduced = []
+    sent = fb.encode_inputs([small, big, mid, huge], wide_name, reduced)
+    check(sizes(sent) == [((64, 48), "RGB"), ((2600, 2000), "RGB"), ((2400, 2000), "RGB"), ((3325, 2494), "RGB")] and reduced == []
+          and 3325 * 2494 <= wide.max_input_pixels, "KB5 4K 항목은 8,294,400 화소까지 그대로 · 넘는 입력만 그 상한으로(예산 안이면 기록 없음)")
+    check(sent[0] == want[0] and sent[1] != want[1], "KB5 2048² 이하 입력은 두 항목이 같은 바이트 · 그 위는 4K 항목이 더 크게 보냄")
+    def legacy_ideogram(paths, size):
+        """07a6d7b 의 _encode_ideogram_inputs 절차 그대로 — 첫 입력을 요청 크기로 맞춘 PNG 를 다시 입력 인코딩에 넣는다."""
+        with Image.open(paths[0]) as source:
+            target = source.convert("RGB").resize(tuple(size), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        target.save(buf, "PNG")
+        buf.seek(0)
+        return legacy([buf, *paths[1:]])
+
+    ideo_want = legacy_ideogram([alpha, big], [1536, 1024])
+    ideo = fb._encode_ideogram_inputs([alpha, big], [1536, 1024], "ideogram-4.5", reduced)
+    check(sizes(ideo) == [((1536, 1024), "RGB"), ((2335, 1796), "RGB")] and ideo == ideo_want
+          and fb._encode_ideogram_inputs([alpha, big], [1536, 1024]) == ideo_want and reduced == []
+          and fb._encode_ideogram_inputs([], [1536, 1024], "ideogram-4.5") == [],
+          "KB5 Ideogram 경로는 모델을 주어도 07a6d7b 절차와 같은 바이트(무늬가 있는 첫 입력)")
+
+    def with_budget(budget):
+        return patch.dict(models.MODELS, {wide_name: dataclasses.replace(wide, input_budget=budget)})
+
+    total = sum(models.encoded_len(len(blob)) for blob in sent)
+    with with_budget(total):
+        reduced = []
+        check(fb.encode_inputs([small, big, mid, huge], wide_name, reduced) == sent and reduced == [], "KB6 합계가 예산과 같으면 그대로")
+    heaviest = max(range(1, 4), key=lambda i: (len(sent[i]), -i))
+    with with_budget(total - 1):
+        reduced = []
+        one = fb.encode_inputs([small, big, mid, huge], wide_name, reduced)
+        first = [list(s) for s, _ in sizes(sent)]
+        after = [list(s) for s, _ in sizes(one)]
+        check([r["index"] for r in reduced] == [heaviest] and reduced[0]["from"] == first[heaviest] and reduced[0]["to"] == after[heaviest]
+              and after[heaviest][0] * after[heaviest][1] < first[heaviest][0] * first[heaviest][1]
+              and all(one[i] == sent[i] for i in range(4) if i != heaviest)
+              and sum(models.encoded_len(len(blob)) for blob in one) <= total - 1,
+              f"KB6 한 바이트 넘으면 바이트가 가장 큰 입력 하나만 한 단계 줄임 {reduced}")
+    with with_budget(1):
+        reduced = []
+        floor = fb.encode_inputs([small, big, mid, huge], wide_name, reduced)
+        check(floor == legacy([small, big, mid, huge]), "KB6 예산을 맞출 수 없으면 2048² 에서 멈춤 = 기존 모델이 보내는 바이트(그 아래로는 안 줄임)")
+        check(reduced == [{"index": 1, "from": [2600, 2000], "to": [2335, 1796]}, {"index": 2, "from": [2400, 2000], "to": [2243, 1869]},
+                          {"index": 3, "from": [3325, 2494], "to": [2364, 1773]}],
+              f"KB6 더 줄인 입력의 기록(from = 입력 상한만 적용한 크기 · 2048² 이하 입력은 없음) {reduced}")
+        check(fb.encode_inputs([small, big, mid, huge], wide_name) == floor and fb.encode_inputs([small], wide_name) == legacy([small]),
+              "KB6 기록 목록을 주지 않아도 같은 결과 · 줄일 것이 없으면 그대로")
+        check(fb.encode_inputs(mixed, base_name) == want, "KB6 예산은 그 항목에만 — 2K 항목은 그대로")
+    # 한 변이 1px 로 고정되는 긴 그림: 줄인 뒤에도 목표 화소를 넘으면 가드가 같은 입력을 같은 크기로 되풀이한다(교차 리뷰 1번)
+    thin, flat_wide = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (1, 150), (10, 200, 30)).save(thin, "PNG")
+    Image.new("RGB", (150, 1), (10, 200, 30)).save(flat_wide, "PNG")
+    turns = []
+    real_pick = models.shrink_pick
+
+    def counted(name, items):
+        turns.append(list(items))
+        if len(turns) > 30:
+            raise RuntimeError("입력 예산 가드가 끝나지 않음")
+        return real_pick(name, items)
+
+    with patch.object(models, "INPUT_PIXELS", 100), patch.object(models, "shrink_pick", counted), with_budget(1):
+        reduced = []
+        try:
+            thin_sent = fb.encode_inputs([thin, flat_wide], wide_name, reduced)
+        except RuntimeError:
+            thin_sent = None
+    check(thin_sent is not None and sizes(thin_sent) == [((1, 100), "RGB"), ((100, 1), "RGB")]
+          and reduced == [{"index": 0, "from": [1, 150], "to": [1, 100]}, {"index": 1, "from": [150, 1], "to": [100, 1]}] and len(turns) <= 6,
+          f"KB6 한 변이 1px 인 긴 그림도 가드가 끝남(줄인 크기가 목표 화소를 지킴) {reduced} · {len(turns)}회")
+    check(sizes([fb._png_within(thin, 100)[0], fb._png_within(flat_wide, 100)[0]]) == [((1, 122), "RGB"), ((122, 1), "RGB")],
+          "KB6 가드 밖의 축소(입력 상한)는 그런 그림에서도 지금까지와 같은 크기")
+
+    # ── Prepare(D685·D687·D689·D694·D695): 프로젝트 기본·패치별 설정으로 4K 항목을 골랐을 때 ──
+    dp = _dp_package()
+    pl = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_pipeline")
+    pmodels = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_models")
+    pre = dp.BMKDesignPatchPrepare()
+    art = np.full((2000, 2600, 3), (60, 100, 140), dtype=np.uint8)
+    art[::16, :, 1] = 180
+    rects = [("001_body", [0, 0, 1300, 2000]), ("002_side", [1300, 0, 2600, 2000])]
+
+    def prepared(tag, name, entries=None, **kw):
+        handle, root = _fx_project(dp, out, tag, rects, art)
+        ids = {c["name"]: c["id"] for c in store.load_manifest(root)["crops"]}
+        if entries:
+            store.update_crop_gen(root, lambda crops: crops.update({ids[k]: v for k, v in entries.items()}), expect_rev=None)
+        _, _, report = pre.run(handle, **_v2b_args(pl, name, variants="V1", **kw))
+        manifest = store.load_manifest(root)
+        return manifest, report, {c["name"]: [j for j in manifest["jobs"] if j["crop_id"] == c["id"]] for c in manifest["crops"]}
+
+    with _v2b_env(dp, out):
+        check(pl.defaults()["prepare"]["model"] not in (base_name, wide_name) and wide_name in pre.INPUT_TYPES()["required"]["model"][0],
+              "KB7 기본 모델은 그대로 · 서버 모드 선택지에 4K 항목")
+        m2, report2, jobs2 = prepared("p2k", base_name)
+        m4, report4, jobs4 = prepared("p4k", wide_name)
+        check([j["size"] for j in m2["jobs"]] == [[1732, 2664]] * 2 and [j["size"] for j in m4["jobs"]] == [[2322, 3572]] * 2
+              and {j["model"] for j in m4["jobs"]} == {wide_name} and all(j["size_info"]["model"] == wide_name for j in m4["jobs"]),
+              "KB7 같은 크롭(1300×2000) — 2K 항목 1732×2664 · 4K 항목 2322×3572")
+        check(all(a["cell_key"] != b["cell_key"] and a["prompt"] == b["prompt"] and [i["sha"] for i in a["inputs"]] == [i["sha"] for i in b["inputs"]]
+                  and a["quality"] == b["quality"] == pmodels.FIXED_QUALITY and "opts" not in b and "complexity" not in b
+                  for a, b in zip(m2["jobs"], m4["jobs"])), "KB7 프롬프트·입력·품질은 같고 키만 다름(D692 같은 지침)")
+        check("줄여 보냅니다" not in report2 + report4 and wide_name in report4 and wide_name not in report2,
+              "KB7 작은 입력은 경고 없음 · 보고에 4K 항목의 이름")
+        mm, report_mixed, mixed_jobs = prepared("pmix", base_name, {"002_side": pmodels.gen_bundle(wide_name)})
+        check([j["model"] for j in mixed_jobs["001_body"]] == [base_name] and [j["model"] for j in mixed_jobs["002_side"]] == [wide_name]
+              and mixed_jobs["001_body"][0]["size"] == [1732, 2664] and mixed_jobs["002_side"][0]["size"] == [2322, 3572],
+              "KB7 패치별 설정으로 한 패치만 4K 항목")
+        check(mixed_jobs["001_body"] == jobs2["001_body"] and mixed_jobs["002_side"] == jobs4["002_side"],
+              "KB7 섞어 써도 각 패치의 작업은 그 모델만 쓴 프로젝트와 같은 바이트")
+        with patch.dict(pmodels.MODELS, {wide_name: dataclasses.replace(pmodels.get(wide_name), input_budget=1)}):
+            mw, report_warn, _ = prepared("pwarn", wide_name)
+            _, report_base, _ = prepared("pwarn2k", base_name)
+            _, report_one, one_jobs = prepared("pwarnmix", base_name, {"002_side": pmodels.gen_bundle(wide_name)})
+            with patch.object(pmodels, "INPUT_PIXELS", 1000):  # 이 크롭(1300×2000)이 「줄일 수 있는 큰 입력」이 되게
+                mb_, report_big, _ = prepared("pwarnbig", wide_name)
+        keep = "더 줄일 수 있는 큰 입력이 없어 그대로 보냅니다"
+        check(report_warn.count(keep) == 2 and "줄여 보냅니다" not in report_warn and "Seedream 5.5 · 4K 의 예산" in report_warn
+              and [j["cell_key"] for j in mw["jobs"]] == [j["cell_key"] for j in m4["jobs"]],
+              "KB7 입력 어림이 예산을 넘으면 반영 보고에 패치마다 한 번 경고(2048² 이하 입력뿐이면 그대로 보낸다고) · 작업·키는 그대로")
+        check(report_big.count("큰 입력부터 줄여 보냅니다") == 2 and keep not in report_big
+              and [j["cell_key"] for j in mb_["jobs"]] == [j["cell_key"] for j in m4["jobs"]],
+              "KB7 줄일 수 있는 입력이 있으면 줄여 보낸다고 알림 · 작업·키는 그대로")
+        check("의 예산" not in report_base and report_one.count(keep) == 1 and "002_side" in report_one,
+              "KB7 경고는 4K 항목을 쓰는 패치에만")
+        # 교차 리뷰 3번: 이미 있는 입력 캐시 파일(inputs/<해시>.png)이 깨져 있으면 Prepare 는 그 파일을 다시 쓰지 않는다 —
+        # 어림하려고 그 파일을 열다가 반영 전체가 멈추면 안 된다(2K 항목은 원래 멈추지 않는다)
+        outcome = {}
+        for tag, name in (("pbad2k", base_name), ("pbad4k", wide_name)):
+            handle_bad, root_bad = _fx_project(dp, out, tag, rects, art)
+            pre.run(handle_bad, **_v2b_args(pl, name, variants="V1"))
+            made = store.load_manifest(root_bad)
+            keys = [j["cell_key"] for j in made["jobs"]]
+            sources = {c["source"] for c in made["crops"]}
+            cached = sorted({i["file"] for j in made["jobs"] for i in j["inputs"]} - sources)  # 작업의 입력 캐시만(크롭 소스는 그대로)
+            for rel in cached:
+                Path(root_bad, rel).write_bytes(b"not a png")
+            try:
+                pre.run(handle_bad, **_v2b_args(pl, name, variants="V1"))
+                outcome[name] = bool(cached) and [j["cell_key"] for j in store.load_manifest(root_bad)["jobs"]] == keys
+            except Exception as e:
+                outcome[name] = repr(e)[:120]
+        check(outcome == {base_name: True, wide_name: True}, f"KB7 입력 캐시 파일이 깨져 있어도 반영은 그대로(어림만 건너뜀) {outcome}")
+    with _v2b_env(dp, out, server=False):
+        check(wide_name not in pre.INPUT_TYPES()["required"]["model"][0] and list(pre.INPUT_TYPES()["required"]["model"][0]) == list(pl._MODELS),
+              "KB7 로컬판 선택지는 지금의 넷 그대로")
+        expect_raises(lambda: pl.validate_section("prepare", _v2b_args(pl, wide_name)), "KB7 로컬판은 4K 항목을 거절", contains="Forge 서버")
+
+
 def forge_models_unit():
     """Forge 2단계 공용 — 모델 표(bmk_design_patch_models)·생성 조건 키의 선택 재료 opts·응답 정본의 모델 절. 명세
     _proto/STUDIO_FORGE_MODELS_SPEC.md §3.1–§3.3. --quick 포함."""
@@ -69200,8 +69538,8 @@ def forge_models_unit():
     check(dpm.LOCAL_MODELS == tuple(dpl._MODELS) and dpm.names(False) == tuple(dpl._MODELS),
           "FM3 로컬판 선택지 = 지금의 넷(순서 포함)")
     check(dpm.names(True)[:4] == tuple(dpl._MODELS) and set(dpm.names(True)[4:]) == set(dpm.FORGE_ONLY)
-          == {"seedream-5.5", "ideogram-4.5", "nano-banana-2.1", "nano-banana-2", "nano-banana-pro"},
-          "FM3 서버 모드 선택지 = 넷 + 서버 전용 다섯")
+          == {"seedream-5.5", "seedream-5.5-4k", "ideogram-4.5", "nano-banana-2.1", "nano-banana-2", "nano-banana-pro"},
+          "FM3 서버 모드 선택지 = 넷 + 서버 전용 여섯")
     check({name: fixture["generate"]["checkpoints"][name] for name in fixture["generate"]["checkpoints"]}
           == {name: m.checkpoint for name, m in dpm.MODELS.items() if m.kind == "gpt"}, "FM3 GPT 매핑은 F2 정본 그대로")
     for name in (name for name in dpm.FORGE_ONLY if dpm.get(name).area):  # 비율 목록으로 그리는 모델의 한도는 forge_models2_unit
@@ -69320,7 +69658,7 @@ def forge_models2_unit():
     spec = fixture["models"]
     gem = spec["limits"]["gemini"]
     names = ("nano-banana-2.1", "nano-banana-2", "nano-banana-pro")
-    check(tuple(dpm.names(True)[6:]) == names and all(dpm.get(name).kind == "gemini" and dpm.get(name).family == "nano-banana"
+    check(tuple(dpm.names(True)[-3:]) == names and all(dpm.get(name).kind == "gemini" and dpm.get(name).family == "nano-banana"
                                                        for name in names), "FN1 나노바나나 계열 셋 — 표의 순서 = 2.1 → 2 → 프로")
     check(list(dpm.RATIOS) == gem["ratios"] and {k: list(v) for k, v in dpm.RATIO_SIZES.items()} == gem["ratio_sizes"]
           and dpm.IMAGE_SIZES == gem["image_sizes"] and dpm.RATIO_TOLERANCE == gem["ratio_tolerance"],
@@ -71263,6 +71601,8 @@ def forge_models_backend_unit():
                 continue
             root, job, paths = project(name)
             expected = copy.deepcopy(spec["request"])
+            if "image_size" in expected:
+                job["size"] = list(map(int, expected["image_size"].split("x")))
             images = [base64.b64decode(item.split(",", 1)[1]) for item in expected["input_images"][0]]
             body = fb.build_request(job, images, organization_id=expected["organization_id"],
                                     request_id=expected["request_id"], prompt_autopilot=expected["prompt_autopilot"])
@@ -71375,6 +71715,31 @@ def forge_models_backend_unit():
         with active(context(r, c)):
             report = await run_plan(r, fb.ForgeBackend(context(r, c)))
         check(report.done == 1 and len(store.load_manifest(r)["candidates"]) == 2, "FMB Seedream 부분 성공은 받은 장만 후보")
+
+        # KV-1 D689: 입력 예산이 있는 모델이 예산 때문에 더 줄여 보낸 입력은 그 제출의 사이드카에 남는다(예산이 없는 모델은 키가 없다).
+        # 작은 시험 그림(32×24)으로 그 길을 타려고 바닥(INPUT_PIXELS)과 예산을 작게 바꾼다.
+        import dataclasses
+        wide_name = "seedream-5.5-4k"
+        with patch.object(models, "INPUT_PIXELS", 100), \
+                patch.dict(models.MODELS, {wide_name: dataclasses.replace(models.get(wide_name), input_budget=1)}):
+            for name in ("seedream-5.5", wide_name):
+                r, j, paths = project(name, n=3)
+                remember()
+                c = Client(contract["job"]["seedream_partial"])
+                with active(context(r, c)):
+                    report = await run_plan(r, fb.ForgeBackend(context(r, c)))
+                shapes = []
+                for data in c.submissions[0]["input_images"][0]:
+                    with Image.open(io.BytesIO(base64.b64decode(data.split(",", 1)[1]))) as im:
+                        shapes.append(list(im.size))
+                last = fb.read_sidecar(r, j["cell_key"], 0)["requests"][-1]
+                if name == wide_name:
+                    check(report.done == 1 and all(w * h <= 100 for w, h in shapes) and last["state"] == "submitted"
+                          and last.get("inputs_reduced") == [{"index": i, "from": [32, 24], "to": shapes[i]} for i in range(2)],
+                          f"KB8 예산 때문에 더 줄인 입력은 사이드카에 기록 {last.get('inputs_reduced')}")
+                else:
+                    check(report.done == 1 and shapes == [[32, 24], [32, 24]] and "inputs_reduced" not in last,
+                          "KB8 예산이 없는 모델은 그대로 보내고 기록도 없음")
 
         for name, spec in contract["requests"].items():
             for phrase in spec["errors"]["input"]:
@@ -71576,10 +71941,11 @@ def forge_models_backend_unit():
                               "S6 목록 읽기 성공의 models_error 는 null")
                         gone = dict(catalog)
                         gone.pop(models.get("seedream-5.5").checkpoint)
+                        seedream_rows = ["seedream-5.5", "seedream-5.5-4k"]  # 같은 서버 모델을 쓰는 두 항목(KV-1 D691)
                         remember(gone, age=601)
                         c.catalog = fg.ForgeError("unreachable")
                         value = await env(session)
-                        check([row["name"] for row in value["caps"]["models"] if not row["available"]] == ["seedream-5.5"],
+                        check([row["name"] for row in value["caps"]["models"] if not row["available"]] == seedream_rows,
                               "FMB env 실패 시 옛 기억")
                         check("models_error" in value["caps"] and value["caps"]["models_error"] is None,
                               "S6 사용 가능한 옛 기억은 모델별 판정 유지")
@@ -71604,7 +71970,7 @@ def forge_models_backend_unit():
                                 reads = len(c.reads)
                                 value = await env(session)
                                 check(value["caps"].get("models_error") is None
-                                      and [row["name"] for row in value["caps"]["models"] if not row["available"]] == ["seedream-5.5"],
+                                      and [row["name"] for row in value["caps"]["models"] if not row["available"]] == seedream_rows,
                                       "T1 env 는 61초 지난 실패 표지를 무시하고 옛 목록으로 대조")
                                 check(len(c.reads) == reads + int(age > 600) and fb.catalog_failed(key),
                                       "T1 env 의 표지 만료는 목록 TTL·실행 안 표지에 영향 없음")
@@ -71612,7 +71978,7 @@ def forge_models_backend_unit():
                         c.catalog["models"] = [row for row in c.catalog["models"] if row["checkpoint"] in gone]
                         value = await env(session)
                         check("models_error" in value["caps"] and value["caps"]["models_error"] is None
-                              and [row["name"] for row in value["caps"]["models"] if not row["available"]] == ["seedream-5.5"]
+                              and [row["name"] for row in value["caps"]["models"] if not row["available"]] == seedream_rows
                               and not fb.catalog_failed(key), "S6 재조회 성공은 오류 해제·퇴역 모델만 불가")
                         fb.forget_catalog()
                         c.catalog = {"models": []}
@@ -72385,12 +72751,21 @@ def forge_models_dev_unit():
                 if name == seedream and key == "background":
                     check(all(job[k] == v for k, v in models["job"]["seedream_failed_input"].items() if k != "_comment"),
                           "FMD3 Seedream 배경 오류는 정본 실패 값과 동일")
-        lo, hi = models["limits"][seedream]["area"]
+        lo, hi = models["limits"][seedream]["server_area"]  # 서버 자체의 창(스튜디오의 2K 항목 창 area 보다 넓다 — KV-1)
         for size in (None, [], "auto", "0x1024", "-1x1024", "1x1", f"{math.isqrt(hi) + 1}x{math.isqrt(hi) + 1}", f"1x{lo}"):
             await failed(payload(seedream, image_size=size), models["requests"][seedream]["errors"]["input"][0])
         missing_size = payload(seedream)
         del missing_size["image_size"]
         await failed(missing_size, models["requests"][seedream]["errors"]["input"][0])
+        # KV-1: 스튜디오의 두 항목(2K·4K 창)은 같은 서버 모델이다 — 서버 창(8,294,400 화소)까지는 받고, 그 위만 실패
+        wide_request = payload("seedream-5.5-4k", input_images=[[second_uri]])
+        check(wide_request["checkpoint"] == models["requests"][seedream]["request"]["checkpoint"] and wide_request["image_size"] == "3840x2160"
+              and set(wide_request) == set(payload(seedream)), "FMD3 4K 항목의 요청 예시 = 같은 checkpoint·같은 키 · image_size 만 다름")
+        for size in ("3840x2160", "2880x2880", "2322x3572", f"{math.isqrt(models['limits'][seedream]['area'][1]) + 1}x{math.isqrt(models['limits'][seedream]['area'][1]) + 1}"):
+            job, record = await generate(payload("seedream-5.5-4k", image_size=size, input_images=[[second_uri]]))
+            check(job["status"] == "completed" and await result_size(job) == tuple(map(int, size.split("x")))
+                  and record["checkpoint"] == wide_request["checkpoint"], f"FMD3 4K 창의 요청은 서버 창 안에서 완료 {size}")
+        await failed(payload("seedream-5.5-4k", image_size="3842x2160"), models["requests"][seedream]["errors"]["input"][0])
         # Forge 자체의 창은 양의 변·면적·비율이다. 스튜디오의 min_side 를 추가로 강제하지 않는다.
         for size in (f"{math.isqrt(lo)}x{math.isqrt(lo)}", "400x4000"):
             job, _ = await generate(payload(seedream, image_size=size, input_images=[[second_uri]]))
@@ -80495,6 +80870,8 @@ if __name__ == "__main__":
         ux_v2c_route_unit()
     if want("ux_v2c_flow_unit"):
         ux_v2c_flow_unit()
+    if want("kv1_b_unit"):
+        kv1_b_unit()
     if want("ux_v2c_post_pixels_unit"):
         ux_v2c_post_pixels_unit()
     if want("ux_v2c_post_unit"):

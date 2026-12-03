@@ -17,6 +17,11 @@
               opts["aspect_ratio"] 에 적힌다(없으면 발사하지 않는다)
   family      같은 계열의 묶음 이름. 표의 순서가 계열 안의 우선순위다(모델이 서버 목록에서 빠지면 다음 것을 권한다)
   complexities 요청의 복잡도 선택지(GPT Image 2.6 계열만 — store.COMPLEXITY_MODELS 와 같은 모델). 비어 있으면 복잡도가 없는 모델이다
+  max_input_pixels 보내기 직전에 입력 그림 한 장을 줄이는 화소 상한(기본 INPUT_PIXELS = 2048²). 생성 조건 키에는 들어가지 않는다
+              (키는 원본 파일의 지문) — 그래서 이미 쓰이는 모델의 값은 바꾸지 않는다(같은 키로 다른 입력이 나가게 된다)
+  input_budget 한 요청에 싣는 입력 전체(base64 글자 수)의 예산. None = 보지 않는다(지금까지의 모델 전부). 값이 있는 모델은 넘으면
+              큰 입력부터 줄여 보낸다(shrink_pick 이 정하는 순서 — INPUT_PIXELS 아래로는 줄이지 않는다)
+  usage_note  승인 상자에 덧붙일 한 줄(없으면 ""). 값이 있는 모델은 승인 상자가 요청 크기도 함께 보인다
 
 패치별 생성 설정(UX v2-B — 프로젝트 폴더의 crop_gen.json 한 항목): 패치마다 모델 묶음과 장 수를 따로 정한다.
   {"model", "quality"?, "opts"?, "complexity"?, "n"?}
@@ -42,6 +47,8 @@ COMPLEXITIES = ("low", "medium", "high")  # GPT Image 2.6 계열의 복잡도 �
 DEFAULT_COMPLEXITY = "high"
 GEN_KEYS = ("model", "quality", "opts", "complexity", "n")  # 패치별 생성 설정 한 항목의 키(저장 순서)
 GEN_BROKEN = "패치의 생성 설정을 읽지 못했습니다"
+INPUT_PIXELS = 2048 * 2048  # 입력 한 장의 기본 축소 상한 — runner.MAX_INPUT_PIXELS 와 같은 값(로컬판 GPT 경로와 같은 바이트를 보낸다)
+INPUT_SHRINK_STEP = 0.8     # 입력 예산을 넘을 때 한 단계에 줄이는 화소 비율
 
 
 @dataclass(frozen=True)
@@ -64,6 +71,9 @@ class Model:
     opt_defaults: dict = field(default_factory=dict)
     ratios: tuple = ()               # 정해진 가로세로비로만 그리는 모델의 비율 목록
     complexities: tuple = ()         # 복잡도 선택지(GPT Image 2.6 계열만)
+    max_input_pixels: int = INPUT_PIXELS  # 입력 한 장의 축소 상한(화소 수)
+    input_budget: int | None = None  # 한 요청의 입력 전체 예산(base64 글자 수) — None 이면 보지 않는다
+    usage_note: str = ""             # 승인 상자에 덧붙일 한 줄
 
 
 def _gpt(name: str, checkpoint: str, complexities: tuple = ()) -> Model:
@@ -99,6 +109,11 @@ MODELS: dict[str, Model] = {m.name: m for m in (
     _gpt("gpt-image-2.5-flare", "gpt_image_25_flare"),
     Model(name="seedream-5.5", label="Seedream 5.5", checkpoint="seedream_5_5", kind="seedream", max_inputs=10,
           max_n=PROVIDER_CALL_LIMIT, fan_out=True, area=(921_600, 4_624_220), max_ratio=16, min_side=512),
+    # 같은 서버 모델의 4K 창(KV-1 D685) — 기존 항목의 창을 넓히면 그 항목의 요청 크기·생성 조건 키가 바뀌므로 항목을 따로 둔다.
+    # 출력 창·입력 상한 = 서버가 받는 최대 출력 화소(8,294,400), 입력 예산 = 40MB(서버 앞단의 본문 한도를 확인하기 전의 값)
+    Model(name="seedream-5.5-4k", label="Seedream 5.5 · 4K", checkpoint="seedream_5_5", kind="seedream", max_inputs=10,
+          max_n=PROVIDER_CALL_LIMIT, fan_out=True, area=(921_600, 8_294_400), max_ratio=16, min_side=512,
+          max_input_pixels=8_294_400, input_budget=40 * 1024 * 1024, usage_note="4K 는 사용량이 더 잡힐 수 있습니다"),
     Model(name="ideogram-4.5", label="Ideogram 4.5", checkpoint="ideogram_4_5", kind="ideogram", max_inputs=5, max_n=8,
           qualities=("low", "medium", "high"), default_quality="high", prompt_used=True, area=(1, 4_194_304)),
     # 나노바나나 계열 — 순서가 계열 안의 우선순위다(2.1 → 2 → 프로)
@@ -419,6 +434,53 @@ def describe(name, catalog=None, *, checked: bool = False) -> dict:
             "fallback": family_fallback(name, catalog) if checked else None,
             "max_inputs": limit, "max_n": m.max_n, "fan_out": m.fan_out,
             "max_refs": max(0, limit - 1), "supports_quality": bool(m.qualities), "complexities": list(m.complexities)}
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 입력 축소(KV-1 D688·D689) — 순수 계산만. 그림을 줄이고 다시 인코딩하는 일은 부르는 쪽(forge_backend.encode_inputs)이 한다
+# ══════════════════════════════════════════════════════════════════════
+def input_pixel_cap(name) -> int:
+    """그 모델로 보낼 입력 한 장의 화소 상한(모르는 모델은 기본값)."""
+    m = get(name)
+    return m.max_input_pixels if m is not None else INPUT_PIXELS
+
+
+def encoded_len(nbytes: int) -> int:
+    """nbytes 바이트를 base64 로 실었을 때의 글자 수(요청 본문에 실리는 크기)."""
+    return 4 * ((int(nbytes) + 2) // 3)
+
+
+def shrink_pick(name, items) -> int | None:
+    """입력 예산을 넘었을 때 다음에 한 단계 줄일 입력의 자리(줄일 것이 없으면 None).
+    items = [(화소 수, 인코딩한 바이트 수), …] — 지금 보낼 상태 그대로. 예산이 없는 모델·예산 안이면 None.
+    고르는 규칙: 화소가 INPUT_PIXELS 를 넘는 것 가운데 바이트가 가장 큰 것(같으면 앞의 것). 모든 입력이 INPUT_PIXELS 이하면
+    더 줄이지 않는다 — 기존 모델이 보내는 수준 아래로는 내려가지 않는다(그때는 예산을 넘은 채로 보낸다)."""
+    m = get(name)
+    if m is None or m.input_budget is None or sum(encoded_len(b) for _, b in items) <= m.input_budget:
+        return None
+    big = [(-b, i) for i, (px, b) in enumerate(items) if px > INPUT_PIXELS]
+    return min(big)[1] if big else None
+
+
+def shrink_target(pixels: int) -> int:
+    """한 단계 줄인 화소 상한 — 지금의 INPUT_SHRINK_STEP 배, INPUT_PIXELS 아래로는 내려가지 않는다."""
+    return max(INPUT_PIXELS, int(pixels * INPUT_SHRINK_STEP))
+
+
+def input_budget_note(name, items) -> str | None:
+    """반영 보고에 남길 경고(없으면 None). items = [(화소 수, 파일 바이트 수), …] — 작업 하나의 입력 파일들.
+    보낼 때의 크기를 어림한다: 화소 상한을 넘는 입력은 바이트가 화소에 비례해 준다고 본다. 어림이 예산을 넘으면 경고 —
+    실제로 줄이는 것은 보낼 때 인코딩한 크기로 정한다(이 어림과 다를 수 있다). 줄일 수 있는 입력(INPUT_PIXELS 초과)이 하나도
+    없으면 「그대로 보냅니다」로 알린다(shrink_pick 이 줄이지 않는 경우와 같은 판정)."""
+    m = get(name)
+    if m is None or m.input_budget is None:
+        return None
+    total = sum(encoded_len(b if px <= m.max_input_pixels else b * m.max_input_pixels / px) for px, b in items)
+    if total <= m.input_budget:
+        return None
+    tail = ("보낼 때 큰 입력부터 줄여 보냅니다." if any(px > INPUT_PIXELS for px, _ in items)
+            else "더 줄일 수 있는 큰 입력이 없어 그대로 보냅니다.")
+    return f"입력 그림의 합계가 약 {total / 1048576:.0f}MB 로 {m.label} 의 예산 {m.input_budget / 1048576:.0f}MB 를 넘습니다 — {tail}"
 
 
 # ══════════════════════════════════════════════════════════════════════
