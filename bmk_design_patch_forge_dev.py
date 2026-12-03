@@ -210,8 +210,9 @@ class FakeForge:
 
     def _catalog(self):
         result = copy.deepcopy(self._fixture["models"]["catalog"]["response"])
-        result["models"] = [row for row in result["models"] if row["checkpoint"] not in self._retired]
+        # 정본에 이미 있는 업스케일 줄은 퇴역시키면 빠진 채로 둔다 — 아래 보충은 정본에 그 줄이 없을 때만.
         listed = {row["id"] for row in result["models"]}
+        result["models"] = [row for row in result["models"] if row["checkpoint"] not in self._retired]
         result["models"].extend(
             dict(id=model, name=name, architecture="upscale", supported_modes=["upscale"], backend=backend,
                  checkpoint=_UPSCALE_FILES.get(model), max_input_images=None, variant=variant, max_scale=limit)

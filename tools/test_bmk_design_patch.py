@@ -66095,6 +66095,21 @@ def ux_v2c_dev_unit():
               and set(new) - set(old) == {*post.MODELS, pid_file} and all(post._available(m, new) is None for m in post.MODELS)
               and post._available("pid_upscale", legacy) is not None,
               "V2CD 파일 경로 checkpoint 행도 id 로 찾음 — 기존 키·값 불변")
+        check(all(dp.models.availability(n, legacy) == dp.models.availability(n, new) for n in dp.models.names(True)),
+              "V2CD 생성 모델별 판정은 id 키를 싣기 전 규칙의 사전과 같음")
+        # 목록에서 빠진(퇴역) 업스케일 모델은 id 로도 파일 경로로도 찾을 수 없다. 되살리면 돌아온다.
+        fake.retire(pid_file)
+        try:
+            status, gone = await call("GET", "/api/image/templates")
+            parsed = post.fg.parse_catalog(gone)
+            check(status == 200 and gone["count"] == len(gone["models"]) == catalog["count"] - 1
+                  and "pid_upscale" not in parsed and pid_file not in parsed and "magnific_v2" in parsed
+                  and post._available("pid_upscale", parsed) is not None and post._available("magnific_v2", parsed) is None,
+                  "V2CD 퇴역한 업스케일 모델은 목록·판정에서 빠짐")
+        finally:
+            fake.retire(pid_file, False)
+        status, back = await call("GET", "/api/image/templates")
+        check(status == 200 and back == catalog, "V2CD 업스케일 모델 되살림 — 목록 원래대로")
 
         async def final_job(tool, data):
             receipt = await client.submit_post(token, tool, data)
