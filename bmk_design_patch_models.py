@@ -470,15 +470,17 @@ def shrink_target(pixels: int) -> int:
 def input_budget_note(name, items) -> str | None:
     """반영 보고에 남길 경고(없으면 None). items = [(화소 수, 파일 바이트 수), …] — 작업 하나의 입력 파일들.
     보낼 때의 크기를 어림한다: 화소 상한을 넘는 입력은 바이트가 화소에 비례해 준다고 본다. 어림이 예산을 넘으면 경고 —
-    실제로 줄이는 것은 보낼 때 인코딩한 크기로 정한다(이 어림과 다를 수 있다)."""
+    실제로 줄이는 것은 보낼 때 인코딩한 크기로 정한다(이 어림과 다를 수 있다). 줄일 수 있는 입력(INPUT_PIXELS 초과)이 하나도
+    없으면 「그대로 보냅니다」로 알린다(shrink_pick 이 줄이지 않는 경우와 같은 판정)."""
     m = get(name)
     if m is None or m.input_budget is None:
         return None
     total = sum(encoded_len(b if px <= m.max_input_pixels else b * m.max_input_pixels / px) for px, b in items)
     if total <= m.input_budget:
         return None
-    return (f"입력 그림의 합계가 약 {total / 1048576:.0f}MB 로 {m.label} 의 예산 {m.input_budget / 1048576:.0f}MB 를 넘습니다 — "
-            "보낼 때 큰 입력부터 줄여 보냅니다.")
+    tail = ("보낼 때 큰 입력부터 줄여 보냅니다." if any(px > INPUT_PIXELS for px, _ in items)
+            else "더 줄일 수 있는 큰 입력이 없어 그대로 보냅니다.")
+    return f"입력 그림의 합계가 약 {total / 1048576:.0f}MB 로 {m.label} 의 예산 {m.input_budget / 1048576:.0f}MB 를 넘습니다 — {tail}"
 
 
 # ══════════════════════════════════════════════════════════════════════

@@ -69294,6 +69294,11 @@ def kv1_b_unit():
           and models.input_budget_note(wide_name, [(8_000_000, 31 * mb)]) is not None and models.input_budget_note(wide_name, []) is None
           and all(models.input_budget_note(name, [(12_000_000, 300 * mb)]) is None for name in models.MODELS if name != wide_name),
           f"KB4 반영 보고 경고의 어림 — 예산이 있는 모델만: {note}")
+    flat = models.input_budget_note(wide_name, [(models.INPUT_PIXELS, 30 * mb), (1000, 30 * mb)])  # 모두 2048² 이하 — shrink_pick 이 줄이지 않는 경우
+    check(isinstance(flat, str) and "Seedream 5.5 · 4K 의 예산 40MB" in flat and "줄여 보냅니다" not in flat
+          and flat.endswith("더 줄일 수 있는 큰 입력이 없어 그대로 보냅니다.")
+          and "큰 입력부터 줄여 보냅니다" in models.input_budget_note(wide_name, [(models.INPUT_PIXELS + 1, 30 * mb), (1000, 30 * mb)]),
+          f"KB4 줄일 수 있는 입력이 없으면 그대로 보낸다고 알림: {flat}")
 
     # ── 입력 인코딩(D688·D689) ──
     def legacy(paths):  # 07a6d7b 의 encode_inputs 본문 그대로
@@ -69349,9 +69354,21 @@ def kv1_b_unit():
     check(sizes(sent) == [((64, 48), "RGB"), ((2600, 2000), "RGB"), ((2400, 2000), "RGB"), ((3325, 2494), "RGB")] and reduced == []
           and 3325 * 2494 <= wide.max_input_pixels, "KB5 4K 항목은 8,294,400 화소까지 그대로 · 넘는 입력만 그 상한으로(예산 안이면 기록 없음)")
     check(sent[0] == want[0] and sent[1] != want[1], "KB5 2048² 이하 입력은 두 항목이 같은 바이트 · 그 위는 4K 항목이 더 크게 보냄")
-    ideo = fb._encode_ideogram_inputs([small, big], [1536, 1024], "ideogram-4.5", reduced)
-    check(sizes(ideo) == [((1536, 1024), "RGB"), ((2335, 1796), "RGB")] and ideo == fb._encode_ideogram_inputs([small, big], [1536, 1024])
-          and reduced == [], "KB5 Ideogram 경로는 모델을 주어도 같은 바이트")
+    def legacy_ideogram(paths, size):
+        """07a6d7b 의 _encode_ideogram_inputs 절차 그대로 — 첫 입력을 요청 크기로 맞춘 PNG 를 다시 입력 인코딩에 넣는다."""
+        with Image.open(paths[0]) as source:
+            target = source.convert("RGB").resize(tuple(size), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        target.save(buf, "PNG")
+        buf.seek(0)
+        return legacy([buf, *paths[1:]])
+
+    ideo_want = legacy_ideogram([alpha, big], [1536, 1024])
+    ideo = fb._encode_ideogram_inputs([alpha, big], [1536, 1024], "ideogram-4.5", reduced)
+    check(sizes(ideo) == [((1536, 1024), "RGB"), ((2335, 1796), "RGB")] and ideo == ideo_want
+          and fb._encode_ideogram_inputs([alpha, big], [1536, 1024]) == ideo_want and reduced == []
+          and fb._encode_ideogram_inputs([], [1536, 1024], "ideogram-4.5") == [],
+          "KB5 Ideogram 경로는 모델을 주어도 07a6d7b 절차와 같은 바이트(무늬가 있는 첫 입력)")
 
     def with_budget(budget):
         return patch.dict(models.MODELS, {wide_name: dataclasses.replace(wide, input_budget=budget)})
@@ -69381,6 +69398,30 @@ def kv1_b_unit():
         check(fb.encode_inputs([small, big, mid, huge], wide_name) == floor and fb.encode_inputs([small], wide_name) == legacy([small]),
               "KB6 기록 목록을 주지 않아도 같은 결과 · 줄일 것이 없으면 그대로")
         check(fb.encode_inputs(mixed, base_name) == want, "KB6 예산은 그 항목에만 — 2K 항목은 그대로")
+    # 한 변이 1px 로 고정되는 긴 그림: 줄인 뒤에도 목표 화소를 넘으면 가드가 같은 입력을 같은 크기로 되풀이한다(교차 리뷰 1번)
+    thin, flat_wide = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (1, 150), (10, 200, 30)).save(thin, "PNG")
+    Image.new("RGB", (150, 1), (10, 200, 30)).save(flat_wide, "PNG")
+    turns = []
+    real_pick = models.shrink_pick
+
+    def counted(name, items):
+        turns.append(list(items))
+        if len(turns) > 30:
+            raise RuntimeError("입력 예산 가드가 끝나지 않음")
+        return real_pick(name, items)
+
+    with patch.object(models, "INPUT_PIXELS", 100), patch.object(models, "shrink_pick", counted), with_budget(1):
+        reduced = []
+        try:
+            thin_sent = fb.encode_inputs([thin, flat_wide], wide_name, reduced)
+        except RuntimeError:
+            thin_sent = None
+    check(thin_sent is not None and sizes(thin_sent) == [((1, 100), "RGB"), ((100, 1), "RGB")]
+          and reduced == [{"index": 0, "from": [1, 150], "to": [1, 100]}, {"index": 1, "from": [150, 1], "to": [100, 1]}] and len(turns) <= 6,
+          f"KB6 한 변이 1px 인 긴 그림도 가드가 끝남(줄인 크기가 목표 화소를 지킴) {reduced} · {len(turns)}회")
+    check(sizes([fb._png_within(thin, 100)[0], fb._png_within(flat_wide, 100)[0]]) == [((1, 122), "RGB"), ((122, 1), "RGB")],
+          "KB6 가드 밖의 축소(입력 상한)는 그런 그림에서도 지금까지와 같은 크기")
 
     # ── Prepare(D685·D687·D689·D694·D695): 프로젝트 기본·패치별 설정으로 4K 항목을 골랐을 때 ──
     dp = _dp_package()
@@ -69423,11 +69464,35 @@ def kv1_b_unit():
             mw, report_warn, _ = prepared("pwarn", wide_name)
             _, report_base, _ = prepared("pwarn2k", base_name)
             _, report_one, one_jobs = prepared("pwarnmix", base_name, {"002_side": pmodels.gen_bundle(wide_name)})
-        check(report_warn.count("큰 입력부터 줄여 보냅니다") == 2 and "Seedream 5.5 · 4K 의 예산" in report_warn
+            with patch.object(pmodels, "INPUT_PIXELS", 1000):  # 이 크롭(1300×2000)이 「줄일 수 있는 큰 입력」이 되게
+                mb_, report_big, _ = prepared("pwarnbig", wide_name)
+        keep = "더 줄일 수 있는 큰 입력이 없어 그대로 보냅니다"
+        check(report_warn.count(keep) == 2 and "줄여 보냅니다" not in report_warn and "Seedream 5.5 · 4K 의 예산" in report_warn
               and [j["cell_key"] for j in mw["jobs"]] == [j["cell_key"] for j in m4["jobs"]],
-              "KB7 입력 어림이 예산을 넘으면 반영 보고에 패치마다 한 번 경고 · 작업·키는 그대로")
-        check("줄여 보냅니다" not in report_base and report_one.count("큰 입력부터 줄여 보냅니다") == 1 and "002_side" in report_one,
+              "KB7 입력 어림이 예산을 넘으면 반영 보고에 패치마다 한 번 경고(2048² 이하 입력뿐이면 그대로 보낸다고) · 작업·키는 그대로")
+        check(report_big.count("큰 입력부터 줄여 보냅니다") == 2 and keep not in report_big
+              and [j["cell_key"] for j in mb_["jobs"]] == [j["cell_key"] for j in m4["jobs"]],
+              "KB7 줄일 수 있는 입력이 있으면 줄여 보낸다고 알림 · 작업·키는 그대로")
+        check("의 예산" not in report_base and report_one.count(keep) == 1 and "002_side" in report_one,
               "KB7 경고는 4K 항목을 쓰는 패치에만")
+        # 교차 리뷰 3번: 이미 있는 입력 캐시 파일(inputs/<해시>.png)이 깨져 있으면 Prepare 는 그 파일을 다시 쓰지 않는다 —
+        # 어림하려고 그 파일을 열다가 반영 전체가 멈추면 안 된다(2K 항목은 원래 멈추지 않는다)
+        outcome = {}
+        for tag, name in (("pbad2k", base_name), ("pbad4k", wide_name)):
+            handle_bad, root_bad = _fx_project(dp, out, tag, rects, art)
+            pre.run(handle_bad, **_v2b_args(pl, name, variants="V1"))
+            made = store.load_manifest(root_bad)
+            keys = [j["cell_key"] for j in made["jobs"]]
+            sources = {c["source"] for c in made["crops"]}
+            cached = sorted({i["file"] for j in made["jobs"] for i in j["inputs"]} - sources)  # 작업의 입력 캐시만(크롭 소스는 그대로)
+            for rel in cached:
+                Path(root_bad, rel).write_bytes(b"not a png")
+            try:
+                pre.run(handle_bad, **_v2b_args(pl, name, variants="V1"))
+                outcome[name] = bool(cached) and [j["cell_key"] for j in store.load_manifest(root_bad)["jobs"]] == keys
+            except Exception as e:
+                outcome[name] = repr(e)[:120]
+        check(outcome == {base_name: True, wide_name: True}, f"KB7 입력 캐시 파일이 깨져 있어도 반영은 그대로(어림만 건너뜀) {outcome}")
     with _v2b_env(dp, out, server=False):
         check(wide_name not in pre.INPUT_TYPES()["required"]["model"][0] and list(pre.INPUT_TYPES()["required"]["model"][0]) == list(pl._MODELS),
               "KB7 로컬판 선택지는 지금의 넷 그대로")

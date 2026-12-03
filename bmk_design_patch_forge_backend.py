@@ -236,15 +236,20 @@ def blocked_reason(job: dict) -> str | None:
     return why or models.size_problem(model.name, job.get("size"), job.get("opts"))
 
 
-def _png_within(path, max_pixels: int):
-    """입력 파일(경로 또는 읽을 수 있는 버퍼) → RGB 로 바꾸고 화소 상한을 넘을 때만 줄인 PNG → (바이트, 보낸 크기 (w, h))."""
+def _png_within(path, max_pixels: int, strict: bool = False):
+    """입력 파일(경로 또는 읽을 수 있는 버퍼) → RGB 로 바꾸고 화소 상한을 넘을 때만 줄인 PNG → (바이트, 보낸 크기 (w, h)).
+    한 변이 1px 로 고정되는 아주 긴 그림은 줄인 뒤에도 상한을 넘을 수 있다(지금까지의 동작 — 기존 모델의 바이트를 지키려고 그대로 둔다).
+    strict 를 주면 그때 긴 변을 더 줄여 상한을 반드시 지킨다(입력 예산 가드가 쓴다 — 줄였는데 그대로면 가드가 끝나지 않는다)."""
     if hasattr(path, "seek"):
         path.seek(0)
     with Image.open(path) as source:
         im = source.convert("RGB")
     if im.width * im.height > max_pixels:
         scale = math.sqrt(max_pixels / (im.width * im.height))
-        im = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))), Image.Resampling.LANCZOS)
+        w, h = max(1, int(im.width * scale)), max(1, int(im.height * scale))
+        if strict and w * h > max_pixels:
+            w, h = (max(1, max_pixels // h), h) if w >= h else (w, max(1, max_pixels // w))
+        im = im.resize((w, h), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     im.save(buf, "PNG")
     return buf.getvalue(), im.size
@@ -268,7 +273,10 @@ def encode_inputs(input_paths: list[str], model: str | None = None, reduced: lis
         pick = models.shrink_pick(model, [(w * h, len(data)) for (w, h), data in zip(sizes, images)])
         if pick is None:
             break
-        images[pick], sizes[pick] = _png_within(input_paths[pick], models.shrink_target(sizes[pick][0] * sizes[pick][1]))
+        data, size = _png_within(input_paths[pick], models.shrink_target(sizes[pick][0] * sizes[pick][1]), strict=True)
+        if size[0] * size[1] >= sizes[pick][0] * sizes[pick][1]:
+            break  # 줄지 않았다 — 같은 입력을 같은 크기로 되풀이하지 않는다(strict 라 닿지 않는 길 · 안전띠)
+        images[pick], sizes[pick] = data, size
     if reduced is not None:
         reduced.extend({"index": i, "from": list(first[i]), "to": list(sizes[i])} for i in range(len(sizes)) if sizes[i] != first[i])
     return images
