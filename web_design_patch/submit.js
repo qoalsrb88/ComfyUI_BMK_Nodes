@@ -289,8 +289,9 @@ window.DPSubmit = (() => {
         const source = item.input, size = item.in;
         const post = source?.kind === "post";
         if (!source || !["orig", "post"].includes(source.kind) || (post && (typeof source.label !== "string" || !source.label.trim()))
-            || !Array.isArray(size) || size.length !== 2 || size.some(side => !Number.isInteger(side) || side < 1)) return null;
-        targets.push(`대상: ${item.crop} — 입력 ${post ? `후보정 결과(${source.label})` : "원본"} ${size[0]}×${size[1]}`);
+            || !Array.isArray(size) || size.length !== 2 || size.some(side => !Number.isInteger(side) || side < 1)
+            || !Number.isInteger(item.n) || item.n < 1) return null;
+        targets.push(`대상: ${item.crop} · 후보 #${item.n} — 입력 ${post ? `후보정 결과(${source.label})` : "원본"} ${size[0]}×${size[1]}`);
       }
       totals[item.state]++;
       keys.add(item.key);
@@ -357,7 +358,12 @@ window.DPSubmit = (() => {
       if (counts.new && !await ask(current.lines, [], "후보정 승인")) return failed("cancelled", "승인을 취소했습니다");
       const latest = await readPlan();
       if (!latest.ok) return latest;
+      // 해시·expect 가 같아도 승인 상자에 보인 유료 대상(이름·후보 번호·입력 출처·크기)이 달라졌으면 그 승인으로 보내지 않는다 —
+      // 바이트가 같은 다른 후보로 유료 대상이 옮겨 가거나 파생본을 잃어 입력이 원본으로 바뀐 경우.
+      // 사용량이 없는 줄(재사용·복구·건너뜀 건수)은 재조회한 값을 따른다(지금까지와 같다).
+      const shown = lines => lines.filter(line => line.startsWith("대상: ")).join("\n");
       if (latest.plan.hash !== hash || latest.plan.expect !== expect || latest.plan.counts.new !== counts.new
+          || shown(latest.lines) !== shown(current.lines)
           || window.DPEnv.backend !== "forge" || window.DPEnv.caps?.v2_postprocess !== true) {
         return failed("stale", "계획이 바뀌었습니다 — 다시 눌러 주세요");
       }

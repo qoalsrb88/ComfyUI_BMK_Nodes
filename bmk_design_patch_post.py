@@ -346,7 +346,9 @@ def _plan(root, args, catalog):
         # input = 이 계획이 실제로 넣을 그림의 출처(승인 상자가 보인다 — 화면이 안내한 것과 다르면 사람이 알아챌 수 있게).
         # 켜진 파생본을 읽을 수 있을 때만 post, 꺼졌거나 파일을 잃었으면 원본이다. 승인 해시·expect 의 재료가 아니다.
         source = {"kind": "post", "label": store.post_label(rec)} if src["post"] is not None and rec else {"kind": "orig"}
-        items.append({"key": key, "crop": f"{crop['name']} · {cand['tid']}", "state": state, "post_key": pk,
+        # n = 화면이 보이는 후보 번호(타깃 안 등록 순서 — board 의 state 와 같은 셈). 같은 타깃의 ★ 조각들을 승인 상자에서 구분한다.
+        number = [c["key"] for c in board._target_members(m, cand["crop_id"], cand["tid"])].index(key) + 1
+        items.append({"key": key, "crop": f"{crop['name']} · {cand['tid']}", "n": number, "state": state, "post_key": pk,
                       "attempt": attempt, "in": src["size"], "input": source,
                       "out": [s * opts.get("scale", 1) for s in src["size"]], "why": why})
         counts[state] += 1
