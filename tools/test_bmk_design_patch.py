@@ -66081,9 +66081,20 @@ def ux_v2c_dev_unit():
             row = by_id[model]
             check((row["name"], row["backend"], row["variant"], row["max_scale"]) == (name, backend, variant, limit)
                   and row["architecture"] == "upscale" and row["supported_modes"] == ["upscale"], "V2CD 업스케일 모델 " + model)
+        # 실제 목록의 꼴: 자체 서버 모델은 checkpoint 가 모델 파일 경로(id 와 다름), 외부 모델은 checkpoint 가 없다.
+        pid_file = dev._UPSCALE_FILES["pid_upscale"]
+        check(by_id["pid_upscale"]["checkpoint"] == pid_file != "pid_upscale" and by_id["magnific_v2"]["checkpoint"] is None,
+              "V2CD 업스케일 행의 checkpoint 꼴(파일 경로·없음)")
         old, new = post.fg.parse_catalog({"models": generation_rows}), post.fg.parse_catalog(catalog)
         check(all(dp.models.availability(n, old) == dp.models.availability(n, new) for n in dp.models.names(True))
               and all(m in new for m in post.MODELS), "V2CD 생성 모델별 available·사유·입력 상한 불변")
+        # id 키를 싣기 전의 규칙(checkpoint, 없으면 id)으로 만든 사전의 키·값이 그대로 남는다.
+        legacy = {r["checkpoint"] or r["id"]: r["max_input_images"]
+                  if type(r["max_input_images"]) is int and r["max_input_images"] > 0 else None for r in catalog["models"]}
+        check(pid_file in legacy and "pid_upscale" not in legacy and all(new[k] == v for k, v in legacy.items())
+              and set(new) - set(old) == {*post.MODELS, pid_file} and all(post._available(m, new) is None for m in post.MODELS)
+              and post._available("pid_upscale", legacy) is not None,
+              "V2CD 파일 경로 checkpoint 행도 id 로 찾음 — 기존 키·값 불변")
 
         async def final_job(tool, data):
             receipt = await client.submit_post(token, tool, data)
@@ -71192,8 +71203,16 @@ def forge_models_backend_unit():
         malformed = {"models": [None, [], {}, {"checkpoint": "", "id": "fallback", "max_input_images": True},
                                 {"checkpoint": "valid", "id": "unused", "max_input_images": 3},
                                 {"id": "negative", "max_input_images": -1}, {"id": "string", "max_input_images": "5"}]}
-        check(fb.parse_catalog(malformed) == {"fallback": None, "valid": 3, "negative": None, "string": None},
-              "FMB 잘못된 행·한도·checkpoint 우선")
+        check(fb.parse_catalog(malformed) == {"fallback": None, "valid": 3, "unused": 3, "negative": None, "string": None},
+              "FMB 잘못된 행·한도·checkpoint 우선(id 도 같은 한도로 찾음)")
+        # id 가 다른 행의 checkpoint 와 같으면 checkpoint 쪽 값이 남는다(행 순서와 무관). id 가 글자가 아니면 싣지 않는다.
+        clash = [{"checkpoint": "models/a.safetensors", "id": "shared", "max_input_images": 2},
+                 {"checkpoint": "shared", "id": "other", "max_input_images": 7},
+                 {"checkpoint": "models/b.safetensors", "id": 5, "max_input_images": 4},
+                 {"checkpoint": "models/c.safetensors", "id": " ", "max_input_images": 6}]
+        expected = {"models/a.safetensors": 2, "shared": 7, "other": 7, "models/b.safetensors": 4, "models/c.safetensors": 6}
+        check(fb.parse_catalog({"models": clash}) == expected == fb.parse_catalog({"models": clash[::-1]}),
+              "FMB id 키는 이미 있는 키를 바꾸지 않음")
         for invalid in (None, [], {}, {"models": None}):
             try:
                 fb.parse_catalog(invalid)

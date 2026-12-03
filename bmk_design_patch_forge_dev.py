@@ -50,6 +50,8 @@ _UPSCALE_MODELS = {
     "pid_upscale": ("PiD 1.5 업스케일", "comfyui", None, 4),
     "magnific_v2": ("Magnific Precision V2", "magnific", "v2", 16),
 }
+# 실제 목록처럼 자체 서버에서 도는 모델의 행은 checkpoint 에 모델 파일 경로를 싣는다(id 와 다르다). 요청은 id 로 온다.
+_UPSCALE_FILES = {"pid_upscale": "upscale/pid_upscale_dev.safetensors"}
 
 
 class _Validation(ValueError):
@@ -212,7 +214,7 @@ class FakeForge:
         listed = {row["id"] for row in result["models"]}
         result["models"].extend(
             dict(id=model, name=name, architecture="upscale", supported_modes=["upscale"], backend=backend,
-                 checkpoint=None, max_input_images=None, variant=variant, max_scale=limit)
+                 checkpoint=_UPSCALE_FILES.get(model), max_input_images=None, variant=variant, max_scale=limit)
             for model, (name, backend, variant, limit) in _UPSCALE_MODELS.items() if model not in listed)
         result["count"] = len(result["models"])
         return result
