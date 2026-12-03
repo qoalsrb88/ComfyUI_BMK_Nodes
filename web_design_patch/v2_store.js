@@ -43,6 +43,7 @@ window.DPV2Store = (() => {
     cropGenNeedsManualRetry: false,
     cropGenBusy: false,
     pipelineSettingsBusy: false,
+    lastExportIncludeBaseByRoot: new Map(), // root -> true | false (KV-1 묶음 A: 직전 내보내기의 베이스 포함 여부)
     plan: null,      // GET /pipeline/plan
     progress: null,  // GET /pipeline/progress
     seams: null,     // GET /seams
@@ -1199,6 +1200,8 @@ window.DPV2Store = (() => {
   }
 
   let maskSwitchAsking = false;
+  let maskOpenInFlight = null;
+  let maskOpenSeq = 0;
 
   function clearMaskFinalRetryTimer(ms) {
     if (!ms || !ms.finalRetryTimer) return;
@@ -1207,6 +1210,9 @@ window.DPV2Store = (() => {
   }
 
   function closeMaskSession() {
+    // BL-29: 로딩 중인 openMaskSession 이 닫기 이후 뒤늦게 도착해 세션을 되살리지 못하도록 세대를 무효화한다
+    maskOpenSeq += 1;
+    maskOpenInFlight = null;
     if (!state.mask) return;
     clearMaskFinalRetryTimer(state.mask);
     state.mask = null;
@@ -1800,6 +1806,78 @@ window.DPV2Store = (() => {
       toast(`${errorPrefix}: ${msg}`, "err");
       emit("selection");
       return { ok: false, status: err && err.status, error: msg };
+    } finally {
+      state.pipelineSettingsBusy = false;
+      emit("selection");
+    }
+  }
+
+  function getLastExportIncludeBase(root = state.root) {
+    if (!root || !state.lastExportIncludeBaseByRoot.has(root)) return null;
+    return state.lastExportIncludeBaseByRoot.get(root);
+  }
+
+  function setLastExportIncludeBase(root, val) {
+    if (!root) return;
+    if (val === null || val === undefined) state.lastExportIncludeBaseByRoot.delete(root);
+    else state.lastExportIncludeBaseByRoot.set(root, !!val);
+  }
+
+  // KV-1 묶음 A (STUDIO_KV1_SPEC §2.4 · D673~D675): 실행 설정 Export 절 저장(POST /pipeline/settings)
+  async function saveExportSettings(patchObj, opts = {}) {
+    const {
+      expectedPipeRev = null,
+      silent409 = false,
+      errorPrefix = "Export 설정 저장 실패",
+    } = opts || {};
+    if (!state.root) return { ok: false, error: "프로젝트가 열려 있지 않습니다." };
+    if (state.pipelineSettingsBusy || state.cropGenBusy || state.runFlowBusy || state.assistBusy || state.freeApplyBusy) {
+      const msg = "다른 설정 저장이나 작업이 진행 중입니다 — 끝난 뒤 다시 시도해 주세요.";
+      toast(msg);
+      return { ok: false, busy: true, error: msg };
+    }
+    state.pipelineSettingsBusy = true;
+    emit("selection");
+    try {
+      if (!state.P || !state.P.settings || !state.P.settings.export || state.P.error) {
+        try {
+          state.P = await Api.getPipeline(state.root);
+        } catch (err) {
+          const msg = (err && err.message) || "실행 설정을 불러오지 못했습니다.";
+          toast(`${errorPrefix}: ${msg}`, "err");
+          return { ok: false, error: msg };
+        }
+      }
+      if (!state.P || !state.P.settings || !state.P.settings.export || state.P.error) {
+        const msg = (state.P && state.P.error) || "실행 설정(Export)을 읽지 못했습니다.";
+        toast(`${errorPrefix}: ${msg}`, "err");
+        return { ok: false, error: msg };
+      }
+      const curPipeRev = Number.isInteger(state.P.rev) ? state.P.rev : 0;
+      const sendRev = Number.isInteger(expectedPipeRev) ? expectedPipeRev : curPipeRev;
+      const nextVals = Object.assign({}, state.P.settings.export, patchObj || {});
+      const res = await Api.savePipelineSettings(state.root, sendRev, "export", nextVals);
+      // 최신 rev·settings.export 동기화
+      try {
+        state.P = await Api.getPipeline(state.root);
+      } catch (_) {
+        state.P = Object.assign({}, state.P, {
+          rev: (res && Number.isInteger(res.rev)) ? res.rev : (sendRev + 1),
+          saved: true,
+          settings: Object.assign({}, state.P.settings, { export: nextVals }),
+        });
+      }
+      emit("selection");
+      return { ok: true, res, exportSettings: state.P && state.P.settings ? state.P.settings.export : nextVals };
+    } catch (err) {
+      const status = err && err.status;
+      const msg = (err && err.message) || "요청 실패";
+      if (status === 409) {
+        if (!silent409) toast(`${errorPrefix}: ${msg}`, "err");
+        return { ok: false, status: 409, conflict: true, error: msg };
+      }
+      toast(`${errorPrefix}: ${msg}`, "err");
+      return { ok: false, status, error: msg };
     } finally {
       state.pipelineSettingsBusy = false;
       emit("selection");
@@ -3013,6 +3091,17 @@ window.DPV2Store = (() => {
     }
     const forceReopen = !!(opts && opts.forceReopen);
     const onlyIfClean = !!(opts && opts.onlyIfClean);
+    const reqRoot = state.root;
+    // BL-29: 이미 같은 후보 세션이 열려 있거나 같은 후보의 일반 열기가 진행 중이면 중복 열기를 막아 미저장 획 덮어쓰기를 방지한다
+    if (!forceReopen && state.mask && state.mask.key === candKey) {
+      return state.mask;
+    }
+    if (!forceReopen && maskOpenInFlight
+        && maskOpenInFlight.key === candKey
+        && maskOpenInFlight.root === reqRoot
+        && !maskOpenInFlight.onlyIfClean) {
+      return maskOpenInFlight.promise;
+    }
     const startMask = state.mask;
     // #C13-7 · #C15-5: 다른 후보로 마스크를 열 때 앞 미저장 획이 있으면 저장 성공 또는 명시적 「버리기」 전까지 덮어쓰지 않는다
     if (!forceReopen && state.mask && state.mask.dirty && state.mask.key !== candKey) {
@@ -3040,77 +3129,101 @@ window.DPV2Store = (() => {
         maskSwitchAsking = false;
       }
     }
-    try {
-      const info = await Api.getMask(state.root, candKey);
-      const baseImg = await Api.fetchImageRgba(info.base.url);
-      const edImg = info.edit ? await Api.fetchImageRgba(info.edit.url) : null;
-      const w = info.rect[2] - info.rect[0];
-      const h = info.rect[3] - info.rect[1];
-      const toF32 = (img) => {
-        const out = new Float32Array(w * h);
-        for (let i = 0; i < out.length; i++) out[i] = img.data[i * 4] / 255;
-        return out;
-      };
-      const base = toF32(baseImg);
-      const cur = edImg ? toF32(edImg) : base.slice();
-      let layers = null;
-      if (info.layers) {
-        const [under, patch, over] = await Promise.all([
-          Api.fetchImageRgba(info.layers.under_url),
-          Api.fetchImageRgba(info.layers.patch_url),
-          Api.fetchImageRgba(info.layers.over_url),
-        ]);
-        layers = { box: info.layers.box, under: under.data, patch: patch.data, over: over.data };
-      }
-      // #C56 P0-①(b): 자동 재열기 중(그림 수신 사이) 사용자가 새 획을 그렸거나 세션이 바뀌었으면 덮어쓰지 않는다
-      if (onlyIfClean && (state.mask !== startMask || (state.mask && state.mask.dirty))) {
+    const mySeq = ++maskOpenSeq;
+    const runOpen = async () => {
+      try {
+        const info = await Api.getMask(reqRoot, candKey);
+        const baseImg = await Api.fetchImageRgba(info.base.url);
+        const edImg = info.edit ? await Api.fetchImageRgba(info.edit.url) : null;
+        const w = info.rect[2] - info.rect[0];
+        const h = info.rect[3] - info.rect[1];
+        const toF32 = (img) => {
+          const out = new Float32Array(w * h);
+          for (let i = 0; i < out.length; i++) out[i] = img.data[i * 4] / 255;
+          return out;
+        };
+        const base = toF32(baseImg);
+        const cur = edImg ? toF32(edImg) : base.slice();
+        let layers = null;
+        if (info.layers) {
+          const [under, patch, over] = await Promise.all([
+            Api.fetchImageRgba(info.layers.under_url),
+            Api.fetchImageRgba(info.layers.patch_url),
+            Api.fetchImageRgba(info.layers.over_url),
+          ]);
+          layers = { box: info.layers.box, under: under.data, patch: patch.data, over: over.data };
+        }
+        // BL-29 · #C56 P0-①(b): 그림 수신 중 세션이 닫혔거나 새 열기가 시작되었거나 프로젝트가 바뀌었으면 구 응답을 버린다
+        if (state.root !== reqRoot || mySeq !== maskOpenSeq) {
+          return null;
+        }
+        if (onlyIfClean && (state.mask !== startMask || (state.mask && state.mask.dirty))) {
+          return null;
+        }
+        if (!forceReopen && state.mask && state.mask.dirty) {
+          return null;
+        }
+        clearMaskFinalRetryTimer(state.mask);
+        state.mask = {
+          key: candKey,
+          info,
+          win: info.rect.slice(),
+          w, h,
+          base,
+          m: cur,
+          start: cur.slice(),
+          file: info.edit ? info.edit.file : "",
+          adjust: info.adjust || null,
+          stack: ("stack" in info) ? (info.stack ?? null) : null,
+          final: info.final || null,
+          finalSig: "",
+          finalPx: null,
+          finalStaleRetries: 0,
+          finalStaleExhausted: false,
+          finalStaleNotified: false,
+          finalFailedSig: "",
+          finalRetryTimer: null,
+          finalReqSeq: 0,
+          layers,
+          dirty: false,
+          editSeq: 0,
+          saving: false,
+          ops: [],
+          brushSize: 48,
+          brushHard: 0.65,
+          brushFlow: 1,
+        };
+        // #C11-3 · #C13-6② · #C15-6 · #C24-2: 서버 adjust 및 mask_stack 값을 해당 후보 key 에 동기화한다
+        applyMaskInfoToStackCache(info.crop_id, candKey, info);
+        if (Api.can("v2_mask_stack") && info.final) {
+          await loadMaskFinalToSession(state.mask, info.final);
+        }
+        emit("mask");
+        emit("mask-stack");
+        return state.mask;
+      } catch (err) {
+        if (state.root === reqRoot && mySeq === maskOpenSeq) {
+          toast(`마스크를 열 수 없습니다: ${err.message}`, "err");
+        }
         return null;
+      } finally {
+        if (maskOpenInFlight && maskOpenInFlight.seq === mySeq) {
+          maskOpenInFlight = null;
+        }
       }
-      clearMaskFinalRetryTimer(state.mask);
-      state.mask = {
-        key: candKey,
-        info,
-        win: info.rect.slice(),
-        w, h,
-        base,
-        m: cur,
-        start: cur.slice(),
-        file: info.edit ? info.edit.file : "",
-        adjust: info.adjust || null,
-        stack: ("stack" in info) ? (info.stack ?? null) : null,
-        final: info.final || null,
-        finalSig: "",
-        finalPx: null,
-        finalStaleRetries: 0,
-        finalStaleExhausted: false,
-        finalStaleNotified: false,
-        finalFailedSig: "",
-        finalRetryTimer: null,
-        finalReqSeq: 0,
-        layers,
-        dirty: false,
-        ops: [],
-        brushSize: 48,
-        brushHard: 0.65,
-        brushFlow: 1,
-      };
-      // #C11-3 · #C13-6② · #C15-6 · #C24-2: 서버 adjust 및 mask_stack 값을 해당 후보 key 에 동기화한다
-      applyMaskInfoToStackCache(info.crop_id, candKey, info);
-      if (Api.can("v2_mask_stack") && info.final) {
-        await loadMaskFinalToSession(state.mask, info.final);
-      }
-      emit("mask");
-      emit("mask-stack");
-      return state.mask;
-    } catch (err) {
-      toast(`마스크를 열 수 없습니다: ${err.message}`, "err");
-      return null;
-    }
+    };
+    const promise = runOpen();
+    maskOpenInFlight = { seq: mySeq, key: candKey, root: reqRoot, onlyIfClean, promise };
+    return promise;
   }
 
   async function saveMaskSession(targetMask = null) {
     const ms = targetMask || state.mask;
     if (!ms || !state.root) return null;
+    if (ms.saving) {
+      toast("마스크를 저장하는 중입니다…");
+      return { ok: false, busy: true };
+    }
     // #C07-5 · #C13-7: 현재 열린 세션 저장 시 활성 후보와 다르면 다른 후보에 잘못 저장하지 않되 미저장 획은 닫지 않고 보존한다
     if (!targetMask) {
       const activeCand = currentCandidate();
@@ -3120,8 +3233,14 @@ window.DPV2Store = (() => {
         return null;
       }
     }
+    // BL-25: 저장 시작 시점의 편집 세대(editSeq)와 버퍼 스냅샷을 고정해, 저장 중 추가로 그린 획이 "저장됨"으로 덮이지 않게 한다
+    const startEditSeq = ms.editSeq || 0;
+    const sentOpsLen = Array.isArray(ms.ops) ? ms.ops.length : 0;
+    const sentBuf = ms.m.slice();
     const px = new Uint8Array(ms.w * ms.h);
-    for (let i = 0; i < px.length; i++) px[i] = Math.max(0, Math.min(255, Math.round(ms.m[i] * 255)));
+    for (let i = 0; i < px.length; i++) px[i] = Math.max(0, Math.min(255, Math.round(sentBuf[i] * 255)));
+    ms.saving = true;
+    emit("mask");
     try {
       const opsText = (ms.ops && ms.ops.length ? ms.ops.join(" · ") : "붓 편집").slice(0, 200);
       const res = await Api.saveMaskPng(state.root, {
@@ -3159,14 +3278,23 @@ window.DPV2Store = (() => {
         toast(res.error || "다른 창에서 마스크가 변경되었습니다 — 최신 상태로 다시 열어주세요.", "err");
         return res;
       }
-      ms.dirty = false;
-      ms.start = ms.m.slice();
-      ms.ops = [];
+      ms.start = sentBuf;
       if (res && res.edit && res.edit.file) {
         ms.file = res.edit.file;
         if (ms.info) ms.info.edit = res.edit;
       }
-      toast("마스크를 저장했습니다.", "ok");
+      const editedDuringSave = (ms.editSeq || 0) !== startEditSeq;
+      if (editedDuringSave) {
+        // BL-25: 저장 요청 중 추가로 그린 획이 있으므로 서버 파일명만 최신화하고 dirty 상태를 유지한다
+        ms.dirty = true;
+        ms.ops = Array.isArray(ms.ops) ? ms.ops.slice(sentOpsLen) : [];
+        toast("이전 획을 저장했습니다 — 저장 중 추가로 그린 획은 아직 저장되지 않았습니다.");
+      } else {
+        ms.dirty = false;
+        ms.ops = [];
+        toast("마스크를 저장했습니다.", "ok");
+      }
+      emit("mask");
       await refreshAll(true);
       if (Api.can("v2_mask_stack")) {
         await loadMaskStack(ms.info && ms.info.crop_id, ms.key, true);
@@ -3175,6 +3303,9 @@ window.DPV2Store = (() => {
     } catch (err) {
       toast(`마스크 저장 실패: ${err.message}`, "err");
       return null;
+    } finally {
+      ms.saving = false;
+      emit("mask");
     }
   }
 
@@ -3606,7 +3737,7 @@ window.DPV2Store = (() => {
     selectPatch, selectAllPatches, getCommonOrMixed,
     pushHistory, undoHistory, redoHistory, jumpHistory,
     loadLayout, loadRefs, trackRefWrite, refreshAfterRefWrite, ensureFreshRefsAfterWrite, loadPipelineAndPlan, loadSeams, refreshAll,
-    applyCropGenResponse, invalidateCropGen, isCropGenUnavailable, loadCropGen, saveProjectPrepare, buildCropGenModelPatch, genEntryToPatch, buildGroupedChanges, updateCropGen, countCropGenOverrides, countCustomModelOverrides,
+    applyCropGenResponse, invalidateCropGen, isCropGenUnavailable, loadCropGen, saveProjectPrepare, getLastExportIncludeBase, setLastExportIncludeBase, saveExportSettings, buildCropGenModelPatch, genEntryToPatch, buildGroupedChanges, updateCropGen, countCropGenOverrides, countCustomModelOverrides,
     startPolling, stopPolling,
     addCrop, updateCrop, updateCropFresh, deleteCrop,
     openMaskSession, closeMaskSession, saveMaskSession, reloadMaskFinal,

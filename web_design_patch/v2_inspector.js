@@ -1162,8 +1162,10 @@ window.DPV2Inspector = (() => {
     const activeCand = Store.currentCandidate(patch);
     const canRetouch = !!(patch && activeCand);
     const selPatches = Store.selectedPatches();
-    const batchPostKeys = collectPostprocessKeys(patch, activeCand);
-    const hasBatchPost = !canRetouch && selPatches.length > 1 && batchPostKeys.length > 0;
+    // BL-32: 후보정(v2_postprocess)이 꺼져 있을 때는 다중 선택 일괄 후보정 분기를 타지 않아 빈 상태 안내(#retouch-empty)를 유지한다
+    const canPostprocess = Api.can("v2_postprocess");
+    const batchPostKeys = canPostprocess ? collectPostprocessKeys(patch, activeCand) : [];
+    const hasBatchPost = canPostprocess && !canRetouch && selPatches.length > 1 && batchPostKeys.length > 0;
     const rtEmpty = $("retouch-empty"), rtCont = $("retouch-content"), rtFiltersWrap = $("retouch-filters-wrap");
     if (rtEmpty) rtEmpty.classList.toggle("hidden", canRetouch || hasBatchPost);
     if (rtCont) rtCont.classList.toggle("hidden", !canRetouch && !hasBatchPost);
@@ -3469,6 +3471,7 @@ window.DPV2Inspector = (() => {
       if (!ms) return;
       ms.m.set(ms.base);
       ms.dirty = true;
+      ms.editSeq = (ms.editSeq || 0) + 1;
       Store.emit("mask");
       Store.toast("브러시 마스크를 초기 상태로 되돌렸습니다.");
     });

@@ -978,6 +978,7 @@ window.DPV2Canvas = (() => {
       }
     }
     ms.dirty = true;
+    ms.editSeq = (ms.editSeq || 0) + 1;
     renderMaskPreview();
   }
 
