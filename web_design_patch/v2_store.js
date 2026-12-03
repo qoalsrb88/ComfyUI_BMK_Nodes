@@ -476,6 +476,21 @@ window.DPV2Store = (() => {
     return patch.meta.filtersByCand[key];
   }
 
+  function markTransformDraftTouched(patch, cand, axes) {
+    const f = getCandidateFilters(patch, cand);
+    if (!f._touched) f._touched = {};
+    const list = Array.isArray(axes) ? axes : (axes ? [axes] : []);
+    for (const ax of list) {
+      if (ax) f._touched[ax] = true;
+    }
+    // BL-23: 브러시 세션이 열려 있을 때 변형 축을 처음 고친 시점의 adjust.at 을 초안에 고정해,
+    // 이후 재조회가 state.mask.adjust 를 갱신하더라도 다른 창의 변형을 충돌 없이 덮지 못하게 한다
+    if (f._adjustSeenAt === undefined && cand && cand.key && state.mask && state.mask.key === cand.key) {
+      f._adjustSeenAt = (state.mask.adjust && typeof state.mask.adjust.at === "string") ? state.mask.adjust.at : "";
+    }
+    return f;
+  }
+
   // #C11-3 · #C13-6② · #C15-6 · #C18-6② · #C24-5: 서버 adjust 응답을 해당 후보 key 의 변형 초안에 동기화한다
   // - #C24-5 (D614): adjust.blur 는 후보 이미지 블러이며 마스크 페더(mask/stack edge.feather)가 아니므로 f.feather 를 덮지 않는다
   function syncCandidateFiltersFromAdjust(cropId, candKey, adjust, forceOrSent = false) {
@@ -509,6 +524,7 @@ window.DPV2Store = (() => {
       f._touched = {};
       f._tfTouched = false;
       f._edgeTouched = false;
+      delete f._adjustSeenAt;
     } else if (isSentObj) {
       const nextTouched = Object.assign({}, t);
       if (canSyncDx) delete nextTouched.dx;
@@ -517,6 +533,9 @@ window.DPV2Store = (() => {
       if (canSyncScale) delete nextTouched.scale;
       if (canSyncDx && canSyncDy && canSyncRot && canSyncScale) f._tfTouched = false;
       f._touched = nextTouched;
+      if (!nextTouched.dx && !nextTouched.dy && !nextTouched.rot && !nextTouched.scale) {
+        delete f._adjustSeenAt;
+      }
     }
     return f;
   }
@@ -1250,8 +1269,13 @@ window.DPV2Store = (() => {
   }
 
   function syncMaskWithActiveCandidate(opts = {}) {
-    if (!state.mask) return;
     const cand = currentCandidate();
+    // BL-35: 아직 state.mask 가 생성되기 전(로딩 중)에 다른 후보로 바뀌거나 선택이 풀리면 진행 중 열기 요청을 무효화한다
+    if (maskOpenInFlight && (!cand || cand.key !== maskOpenInFlight.key)) {
+      maskOpenSeq += 1;
+      maskOpenInFlight = null;
+    }
+    if (!state.mask) return;
     if (cand && cand.key === state.mask.key) return;
     // #C13-7 · #C15-5: 미저장 획이 없으면 즉시 닫고, 있으면 명시적 「버리기」나 저장 성공 전까지 편집 판을 유지한다
     //                  Esc/닫기는 「계속 편집(cancel)」으로 처리해 획을 절대 버리지 않는다
@@ -1275,12 +1299,14 @@ window.DPV2Store = (() => {
         return;
       }
       const res = await saveMaskSession(pendingMask);
-      // 저장이 실제로 성공(dirty 해제)했을 때만 닫는다 — 409 거절·실패 시 편집 판과 획을 보존
+      // 저장이 실제로 성공(dirty 해제)했을 때만 닫는다 — 409 거절·실패·저장 중 추가 획 시 편집 판과 획을 보존하고 선택을 복원한다(BL-26)
       if (res && res.ok && !res.conflict && !pendingMask.dirty) {
         const latest = currentCandidate();
         if (state.mask === pendingMask && (!latest || latest.key !== pendingMask.key)) {
           closeMaskSession();
         }
+      } else if (state.mask === pendingMask && pendingMask.dirty) {
+        restoreSelectionToMask(pendingMask);
       }
     }).finally(() => {
       maskSwitchAsking = false;
@@ -1500,9 +1526,12 @@ window.DPV2Store = (() => {
       return true;
     } catch (err) {
       if (err && err.skippedStaleHistory) {
-        // #C43-5 보강: 상한 초과 등으로 영구 복원 불가능한 기록은 스택에서 제거해 다시 실행(Redo)이 막히지 않게 한다
-        state.history.splice(state.histIndex, 1);
-        state.histIndex -= 1;
+        // #C43-5 보강 · BL-08: 상한 초과·이미 바뀐 값 등으로 영구 복원 불가능한 기록을 indexOf 로 정확히 찾아 제거한다
+        const idx = state.history.indexOf(entry);
+        if (idx >= 0) {
+          state.history.splice(idx, 1);
+          if (idx <= state.histIndex) state.histIndex -= 1;
+        }
         toast(err.message);
       } else {
         toast(`실행 취소 실패: ${err.message}`, "err");
@@ -1536,8 +1565,12 @@ window.DPV2Store = (() => {
       return true;
     } catch (err) {
       if (err && err.skippedStaleHistory) {
-        // #C43-5 보강: 다시 실행에서 건너뛴 영구 불가 기록도 스택에서 제거해 이후 기록으로 계속 이동할 수 있게 한다
-        state.history.splice(state.histIndex + 1, 1);
+        // #C43-5 보강 · BL-08: 다시 실행에서 건너뛴 영구 불가 기록도 indexOf 로 정확히 찾아 제거한다
+        const idx = state.history.indexOf(entry);
+        if (idx >= 0) {
+          state.history.splice(idx, 1);
+          if (idx <= state.histIndex) state.histIndex -= 1;
+        }
         toast(err.message);
       } else {
         toast(`다시 실행 실패: ${err.message}`, "err");
@@ -1812,15 +1845,33 @@ window.DPV2Store = (() => {
     }
   }
 
+  // BL-36 ①: 서버 GET pipeline 의 derived.settings.export.include_base(마지막 Export 기록 기준)를 우선 사용한다
+  function getDerivedExportIncludeBase() {
+    const exp = state.P && state.P.derived && state.P.derived.settings && state.P.derived.settings.export;
+    return exp && typeof exp.include_base === "boolean" ? exp.include_base : null;
+  }
+
   function getLastExportIncludeBase(root = state.root) {
-    if (!root || !state.lastExportIncludeBaseByRoot.has(root)) return null;
+    if (!root) return null;
+    if (root === state.root) {
+      const derivedVal = getDerivedExportIncludeBase();
+      if (derivedVal !== null) return derivedVal;
+    }
+    if (!state.lastExportIncludeBaseByRoot.has(root)) return null;
     return state.lastExportIncludeBaseByRoot.get(root);
   }
 
   function setLastExportIncludeBase(root, val) {
     if (!root) return;
-    if (val === null || val === undefined) state.lastExportIncludeBaseByRoot.delete(root);
-    else state.lastExportIncludeBaseByRoot.set(root, !!val);
+    if (val === null || val === undefined) {
+      state.lastExportIncludeBaseByRoot.delete(root);
+      return;
+    }
+    const boolVal = !!val;
+    state.lastExportIncludeBaseByRoot.set(root, boolVal);
+    if (root === state.root && state.P && state.P.derived && state.P.derived.settings && state.P.derived.settings.export) {
+      state.P.derived.settings.export.include_base = boolVal;
+    }
   }
 
   // KV-1 묶음 A (STUDIO_KV1_SPEC §2.4 · D673~D675): 실행 설정 Export 절 저장(POST /pipeline/settings)
@@ -2307,9 +2358,12 @@ window.DPV2Store = (() => {
   }
 
   async function loadPipelineAndPlan() {
-    if (!state.root) return;
+    if (!state.root) return { ok: false, pipeOk: false };
+    let pipeOk = false;
     try {
-      state.P = await Api.getPipeline(state.root);
+      const p = await Api.getPipeline(state.root);
+      state.P = p;
+      pipeOk = !!(p && !p.error && p.settings);
     } catch (_) { /* 무시 */ }
     try {
       const patches = getPatches();
@@ -2321,6 +2375,7 @@ window.DPV2Store = (() => {
     try {
       state.progress = await Api.getProgress(state.root);
     } catch (_) { /* 무시 */ }
+    return { ok: pipeOk, pipeOk };
   }
 
   async function loadSeams() {
@@ -2937,8 +2992,12 @@ window.DPV2Store = (() => {
       if (Api.can("v2_mask_stack") && ("stack" in info)) {
         syncCandidateFiltersFromStack(resolvedCropId, candKey, entry.stack);
       }
-      if (info.adjust && typeof info.adjust === "object") {
-        syncCandidateFiltersFromAdjust(resolvedCropId, candKey, info.adjust, false);
+      if ("adjust" in info) {
+        // BL-27: 다른 창이 변형을 보정 없음(null)으로 지운 경우 미편집 축을 기본값으로 되돌린다
+        const adjObj = (info.adjust && typeof info.adjust === "object")
+          ? info.adjust
+          : { dx: 0, dy: 0, rot: 0, sx: 1, sy: 1, blur: 0 };
+        syncCandidateFiltersFromAdjust(resolvedCropId, candKey, adjObj, false);
       }
     }
     return entry;
@@ -2965,7 +3024,10 @@ window.DPV2Store = (() => {
         applyMaskInfoToStackCache(cropId, candKey, info);
         if (state.mask && state.mask.key === candKey) {
           state.mask.stack = entry.stack;
-          state.mask.adjust = info.adjust || state.mask.adjust;
+          // BL-27: info.adjust 가 null 이면 옛 adjust(at)를 남기지 않고 비운다
+          if ("adjust" in info) {
+            state.mask.adjust = info.adjust || null;
+          }
           if (Api.can("v2_mask_stack") && info.final && !(opts && opts.skipFinalLoad)) {
             loadMaskFinalToSession(state.mask, info.final);
           }
@@ -3092,6 +3154,7 @@ window.DPV2Store = (() => {
     const forceReopen = !!(opts && opts.forceReopen);
     const onlyIfClean = !!(opts && opts.onlyIfClean);
     const reqRoot = state.root;
+    const hadActiveCandAtStart = !!currentCandidate();
     // BL-29: 이미 같은 후보 세션이 열려 있거나 같은 후보의 일반 열기가 진행 중이면 중복 열기를 막아 미저장 획 덮어쓰기를 방지한다
     if (!forceReopen && state.mask && state.mask.key === candKey) {
       return state.mask;
@@ -3116,12 +3179,16 @@ window.DPV2Store = (() => {
         if (choice === "save") {
           const saved = await saveMaskSession(pendingMask);
           if (!saved || !saved.ok || saved.conflict || pendingMask.dirty) {
+            if (state.mask === pendingMask && pendingMask.dirty) {
+              restoreSelectionToMask(pendingMask);
+            }
             return null;
           }
           if (state.mask === pendingMask) closeMaskSession();
         } else if (choice === "discard") {
           if (state.mask === pendingMask) closeMaskSession();
         } else {
+          if (state.mask === pendingMask) restoreSelectionToMask(pendingMask);
           toast("마스크 편집을 유지합니다 — 저장하거나 [버리기]를 선택해 주세요.");
           return null;
         }
@@ -3158,6 +3225,18 @@ window.DPV2Store = (() => {
           return null;
         }
         if (onlyIfClean && (state.mask !== startMask || (state.mask && state.mask.dirty))) {
+          return null;
+        }
+        // BL-28 ①: [획을 버리고 다시 열기] 확인 직후 새 그림 수신 중 사용자가 더 그린 획을 덮어쓰지 않는다
+        if (opts && opts.expectMask && state.mask === opts.expectMask
+            && typeof opts.expectEditSeq === "number"
+            && (opts.expectMask.editSeq || 0) !== opts.expectEditSeq) {
+          return null;
+        }
+        // BL-35: 대입 직전 현재 활성 후보가 다른 후보로 바뀌었거나 선택이 풀렸으면 늦은 응답을 폐기한다
+        const activeCand = currentCandidate();
+        if ((activeCand && activeCand.key !== candKey)
+            || (!activeCand && (hadActiveCandAtStart || getPatches().length > 0))) {
           return null;
         }
         if (!forceReopen && state.mask && state.mask.dirty) {
@@ -3266,7 +3345,9 @@ window.DPV2Store = (() => {
                 maskRectConfirming = false;
               }
               if (reopenOk && state.mask === ms) {
-                await openMaskSession(ms.key, { forceReopen: true });
+                const confirmEditSeq = ms.editSeq || 0;
+                restoreSelectionToMask(ms);
+                await openMaskSession(ms.key, { forceReopen: true, expectMask: ms, expectEditSeq: confirmEditSeq });
               }
             }
             return res;
@@ -3728,7 +3809,7 @@ window.DPV2Store = (() => {
     state, subscribe, emit, toast,
     loadPrefs, savePrefs, applyPrefsToDom, activeTheme, activeAccentHex, initForgeThemeListener,
     getHomePrefs, saveHomePrefs, saveHistoryPanelPrefs, togglePinnedProject,
-    ensurePatchMeta, getCandidateFilters, syncCandidateFiltersFromAdjust, syncCandidateFiltersFromStack, isCandidatePicked, getMaskStackState, loadMaskStack, updateMaskStack,
+    ensurePatchMeta, getCandidateFilters, markTransformDraftTouched, syncCandidateFiltersFromAdjust, syncCandidateFiltersFromStack, isCandidatePicked, getMaskStackState, loadMaskStack, updateMaskStack,
     getPostprocessCand, loadPostprocess, setPostprocessState, runPostprocess, setPostBgPreviewMode, clearPostprocessFeedback,
     markFieldDirty, loadSpec, savePatchSpec, applyQuickSpecChange, awaitPendingQuickSpecs, applySpecResponse, invalidateAllSpecs, projectPrepareRaw, projectPrepare, buildPreparePayload,
     isPatchCheckedForRun, setPatchCheckedForRun, setAllCheckedForRun,
@@ -3737,7 +3818,7 @@ window.DPV2Store = (() => {
     selectPatch, selectAllPatches, getCommonOrMixed,
     pushHistory, undoHistory, redoHistory, jumpHistory,
     loadLayout, loadRefs, trackRefWrite, refreshAfterRefWrite, ensureFreshRefsAfterWrite, loadPipelineAndPlan, loadSeams, refreshAll,
-    applyCropGenResponse, invalidateCropGen, isCropGenUnavailable, loadCropGen, saveProjectPrepare, getLastExportIncludeBase, setLastExportIncludeBase, saveExportSettings, buildCropGenModelPatch, genEntryToPatch, buildGroupedChanges, updateCropGen, countCropGenOverrides, countCustomModelOverrides,
+    applyCropGenResponse, invalidateCropGen, isCropGenUnavailable, loadCropGen, saveProjectPrepare, getDerivedExportIncludeBase, getLastExportIncludeBase, setLastExportIncludeBase, saveExportSettings, buildCropGenModelPatch, genEntryToPatch, buildGroupedChanges, updateCropGen, countCropGenOverrides, countCustomModelOverrides,
     startPolling, stopPolling,
     addCrop, updateCrop, updateCropFresh, deleteCrop,
     openMaskSession, closeMaskSession, saveMaskSession, reloadMaskFinal,

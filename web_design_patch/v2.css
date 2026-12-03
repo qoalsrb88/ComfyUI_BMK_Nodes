@@ -2186,6 +2186,20 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
 .retouch-tool-row { display: flex; gap: 6px; flex-wrap: wrap; }
 .retouch-tool-row .mini-btn { flex: 1; }
+.retouch-legacy-blur {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  font-size: 11px;
+  color: var(--text);
+}
+.retouch-legacy-blur .mini-btn { flex: 0 0 auto; }
 .retouch-filters-wrap {
   display: flex;
   flex-direction: column;

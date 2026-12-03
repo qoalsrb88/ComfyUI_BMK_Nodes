@@ -1247,8 +1247,13 @@ window.DPV2Canvas = (() => {
         const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
         const deg = ((Math.atan2(pt.y - cy, pt.x - cx) - dg.startAngle) * 180) / Math.PI;
         dg.filters.rot = Math.max(-45, Math.min(45, Math.round((dg.origRot + deg) * 2) / 2));
-        if (!dg.filters._touched) dg.filters._touched = {};
-        dg.filters._touched.rot = true;
+        const curCand = Store.currentCandidate(dg.patch);
+        if (typeof Store.markTransformDraftTouched === "function") {
+          Store.markTransformDraftTouched(dg.patch, curCand, ["rot"]);
+        } else {
+          if (!dg.filters._touched) dg.filters._touched = {};
+          dg.filters._touched.rot = true;
+        }
         renderCandidateOverlay();
         Store.emit("filters");
         return;
