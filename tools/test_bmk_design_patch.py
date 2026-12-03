@@ -35531,10 +35531,10 @@ def paid_board_unit():
         for stage, name in (("run", "_run_sel"), ("draft", "_draft_sel")):
             orig, entered, go = getattr(board, name), threading.Event(), threading.Event()
 
-            def slow(*a):  # 유료 prompt 의 계획 계산을 멈춰 둠
+            def slow(*a, **kw):  # 유료 prompt 의 계획 계산을 멈춰 둠
                 entered.set()
                 go.wait(5)
-                return orig(*a)
+                return orig(*a, **kw)
 
             setattr(board, name, slow)
             try:
@@ -35646,9 +35646,9 @@ def paid_board_unit():
             stack.enter_context(board.run_active(r))
             return out
 
-        def sel_after_end(*a):  # 계산 전에 그 Run 이 끝남 — 재확인 때는 시작 수만 남음
+        def sel_after_end(*a, **kw):  # 계산 전에 그 Run 이 끝남 — 재확인 때는 시작 수만 남음
             stack.close()
-            return orig_sel(*a)
+            return orig_sel(*a, **kw)
 
         board._busy, board._run_sel = busy_then_start, sel_after_end
         try:
