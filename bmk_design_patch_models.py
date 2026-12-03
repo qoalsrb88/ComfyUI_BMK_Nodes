@@ -475,12 +475,26 @@ def input_budget_note(name, items) -> str | None:
     m = get(name)
     if m is None or m.input_budget is None:
         return None
-    total = sum(encoded_len(b if px <= m.max_input_pixels else b * m.max_input_pixels / px) for px, b in items)
+    total = _input_estimate(m, items)
     if total <= m.input_budget:
         return None
     tail = ("보낼 때 큰 입력부터 줄여 보냅니다." if any(px > INPUT_PIXELS for px, _ in items)
             else "더 줄일 수 있는 큰 입력이 없어 그대로 보냅니다.")
     return f"입력 그림의 합계가 약 {total / 1048576:.0f}MB 로 {m.label} 의 예산 {m.input_budget / 1048576:.0f}MB 를 넘습니다 — {tail}"
+
+
+def _input_estimate(m: Model, items) -> float:
+    """작업 하나의 입력을 보낼 때의 크기 어림(base64 글자 수) — 화소 상한을 넘는 입력은 바이트가 화소에 비례해 준다고 본다."""
+    return sum(encoded_len(b if px <= m.max_input_pixels else b * m.max_input_pixels / px) for px, b in items)
+
+
+def input_budget_shrinks(name, items) -> bool:
+    """승인 상자에 「큰 입력부터 줄여 보냅니다」로 셀 작업인가(KV-1 D689 후속). items = input_budget_note 와 같은 꼴.
+    input_budget_note 가 「보낼 때 큰 입력부터 줄여 보냅니다.」로 끝나는 경우와 같은 판정이다 — 어림이 예산을 넘고 줄일 수 있는
+    입력(INPUT_PIXELS 초과)이 하나라도 있을 때만 True. 예산이 없는 모델·예산 안·줄일 입력이 없는 경우는 False."""
+    m = get(name)
+    return bool(m is not None and m.input_budget is not None and _input_estimate(m, items) > m.input_budget
+                and any(px > INPUT_PIXELS for px, _ in items))
 
 
 # ══════════════════════════════════════════════════════════════════════

@@ -6119,8 +6119,29 @@ def _run_free(root: str, m: dict, run_cfg: dict, mock: bool | None = None) -> di
             "by_crop": rows, "running": is_running(root)}
 
 
-def _approval_groups(entries: list) -> list[dict]:
+def _input_shrinks(root: str, job: dict) -> bool | None:
+    """입력 예산이 있는 모델의 작업 하나 — 보낼 때 큰 입력부터 줄일 것으로 어림되는가(KV-1 D689 후속 — 승인 상자의 한 줄).
+    Prepare 의 반영 보고와 같은 어림이다: 작업의 입력 파일마다 (화소 수, 파일 크기)를 읽어 models.input_budget_shrinks 에 준다.
+    경로는 실행(runner)이 입력을 여는 것과 같게 푼다(store.resolve_path) — 어림은 실제로 보낼 파일을 본다.
+    어림일 뿐이라 실패해도 계획 계산을 막지 않는다: 작업의 입력 줄이 잘못됐거나 파일이 없으면 False(그 파일은 보낼 때 그 작업만
+    실패한다), 있는 파일을 읽지 못하면(잠김·쓰는 중·깨짐) None — 다음에는 읽힐 수 있어 부르는 쪽이 그 계획을 기억하지 않는다."""
+    try:
+        sized = []
+        for inp in job.get("inputs") or []:
+            path = store.resolve_path(root, inp["file"])
+            with Image.open(path) as im:
+                sized.append((im.width * im.height, os.path.getsize(path)))
+        return models.input_budget_shrinks(job["model"], sized)
+    except (KeyError, TypeError, ValueError, FileNotFoundError):
+        return False
+    except Exception:
+        return None
+
+
+def _approval_groups(entries: list, root: str, unread: list | None = None) -> list[dict]:
+    """승인 상자의 모델별 묶음. unread = 입력 파일을 읽지 못해 어림하지 못한 생성 조건(cell_key)을 받아 적을 목록(없으면 버린다)."""
     groups = {}
+    shrinks: dict[str, bool | None] = {}  # 생성 조건(cell_key)마다 한 번만 어림한다 — 같은 작업의 반복 호출은 입력이 같다
     for e in entries:
         job = e["job"]
         name, quality = job["model"], job["quality"]
@@ -6145,15 +6166,26 @@ def _approval_groups(entries: list) -> list[dict]:
             if (isinstance(size, (list, tuple)) and len(size) == 2 and all(type(side) is int and side > 0 for side in size)
                     and size[0] * size[1] > math.prod(group.get("max_size", (0, 0)))):
                 group["max_size"] = [size[0], size[1]]
+        if model and model.input_budget is not None:
+            # 입력 예산이 있는 모델(4K 창)만: 큰 입력부터 줄여 보낼 것으로 어림되는 호출 수 — 하나도 없으면 키를 싣지 않는다
+            ck = job.get("cell_key")
+            if ck not in shrinks:
+                shrinks[ck] = _input_shrinks(root, job)
+                if shrinks[ck] is None and unread is not None:
+                    unread.append(ck)
+            if shrinks[ck]:
+                group["input_shrink"] = group.get("input_shrink", 0) + 1
         crops.add(e["crop_id"])
     order = {name: i for i, name in enumerate(models.MODELS)}
     return sorted((dict(group, crops=len(crops)) for group, crops in groups.values()),
                   key=lambda g: order.get(g["model"], len(order)))
 
 
-def _run_sel(root: str, m: dict, run_cfg: dict, only: str, mock: bool | None = None) -> dict:
+def _run_sel(root: str, m: dict, run_cfg: dict, only: str, mock: bool | None = None, *, groups: bool = True,
+             unread: list | None = None) -> dict:
     """선택(only) Run 계획: hash(노드 Run 이 같은 only 로 대조할 실행 전 해시)·need·filtered·est_usd·credits·reasons. only 의 style
-    토큰은 뺀다(Run 위젯과 같은 문자열 — pl.strip_style)."""
+    토큰은 뺀다(Run 위젯과 같은 문자열 — pl.strip_style). groups=False 면 승인 상자용 묶음(서버 모드의 groups)을 만들지 않는다 —
+    해시·건수만 다시 확인하는 제출 검증용. unread = _approval_groups 의 같은 인자."""
     try:
         runner, _backend, plan, ap = _run_plans(root, m, run_cfg, pl.strip_style(only), mock)
     except Exception as e:  # _run_free 와 같은 이유
@@ -6169,7 +6201,7 @@ def _run_sel(root: str, m: dict, run_cfg: dict, only: str, mock: bool | None = N
     return {"hash": ap["pending_hash"], "need": len(ap["needs_approval"]), "filtered": plan["filtered"], "est_usd": [lo, hi],
             "credits": [round(lo * runner.CREDITS_PER_USD), round(hi * runner.CREDITS_PER_USD)],
             "reasons": [{"reason": r, "n": n} for r, n in reasons.items()] + blocked,
-            **({"groups": _approval_groups(ap["needs_approval"])} if server_mode() else {})}
+            **({"groups": _approval_groups(ap["needs_approval"], root, unread)} if groups and server_mode() else {})}
 
 
 def _draft_cfg(root: str, settings: dict, mock: bool | None = None) -> tuple[str, dict]:
@@ -6418,12 +6450,13 @@ def pipeline_plan(root: str, settings: dict | None = None, *, only_ids, style: b
         free = f if f is not None and (f["sig"], f["settings"]) == (sig, skey) and _plan_ok(f) else None
         sel = memo["sel"].get((sig, skey, only)) if only else None
     new_free, new_sel = free is None, bool(only) and sel is None
+    unread: list = []  # 입력 파일을 읽지 못해 승인 상자의 어림(input_shrink)을 못 한 생성 조건 — 있으면 이 선택 계획은 기억하지 않는다
     if new_free:
         free = {"sig": sig, "settings": skey, "computed_at": _now_text(), "run": _run_free(root, m, settings["run"], mock),
                 "draft": _draft_free(root, m, settings, mock)}
     if new_sel:
         sel = {"computed_at": _now_text(),
-               "run": None if "error" in free["run"] else _run_sel(root, m, settings["run"], only, mock),
+               "run": None if "error" in free["run"] else _run_sel(root, m, settings["run"], only, mock, unread=unread),
                "draft": None if "hash" not in free["draft"] or free["draft"]["hash"] is None
                else _draft_sel(root, m, settings, only, mock)}
     after, moved = _busy(root), tuple(a != b for a, b in zip(starts, _starts(root)))
@@ -6434,7 +6467,7 @@ def pipeline_plan(root: str, settings: dict | None = None, *, only_ids, style: b
             if new_free:
                 memo["free"] = free
                 memo["sel"] = {k: v for k, v in memo["sel"].items() if k[:2] == (sig, skey)}
-            if new_sel and _plan_ok(sel) and _plan_ok(free):  # free 오류로 비운 칸(None)을 기억하면 free 가 회복된 뒤에도 빈 선택 필드(hash "")
+            if new_sel and _plan_ok(sel) and _plan_ok(free) and not unread:  # free 오류로 비운 칸(None)을 기억하면 free 가 회복된 뒤에도 빈 선택 필드(hash "")
                 memo["sel"][(sig, skey, only)] = sel
                 while len(memo["sel"]) > _PLAN_SEL_MAX:
                     memo["sel"].pop(next(iter(memo["sel"])))
@@ -6539,7 +6572,8 @@ def pipeline_prompt(root: str, stage, approve=None, only=None, expect=None) -> d
         if not _PLAN_LOCK.acquire(timeout=_PROMPT_LOCK_WAIT):
             raise _Reject(409, f"계획 계산이 밀려 있습니다({_PROMPT_LOCK_WAIT:g}초) — 잠시 뒤 다시", reason="busy")
         try:
-            sel = _run_sel(root, m, settings["run"], only) if stage == "run" else _draft_sel(root, m, settings, only)
+            sel = (_run_sel(root, m, settings["run"], only, groups=False) if stage == "run"  # 해시·건수만 본다 — 묶음은 안 만든다
+                   else _draft_sel(root, m, settings, only))
         finally:
             _PLAN_LOCK.release()
         moved, (running, drafting) = [a != b for a, b in zip(starts, _starts(root))], _busy(root)
