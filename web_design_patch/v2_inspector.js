@@ -1263,6 +1263,20 @@ window.DPV2Inspector = (() => {
       setRange("rt-fade-right", f.fadeRight); setTxt("rt-fade-right-val", String(f.fadeRight));
       setNum("rt-dx", f.dx); setNum("rt-dy", f.dy);
       setNum("rt-scale", f.scale); setNum("rt-rot", f.rot);
+      // BL-20: 이전 버전 페더가 저장해 둔 adjust.blur(패치 전체 블러)가 남아 있을 때만 한 줄 안내와 [지우기] 버튼을 표시한다
+      const savedAdjust = (Store.state.mask && Store.state.mask.key === activeCand.key)
+        ? Store.state.mask.adjust
+        : (stackEntry ? stackEntry.adjust : null);
+      const legacyBlur = (savedAdjust && typeof savedAdjust.blur === "number" && savedAdjust.blur > 0)
+        ? savedAdjust.blur : 0;
+      const legacyBlurRow = $("rt-legacy-blur-row");
+      if (legacyBlurRow) {
+        legacyBlurRow.classList.toggle("hidden", legacyBlur <= 0);
+        if (legacyBlur > 0) {
+          const blurTxt = Number.isInteger(legacyBlur) ? String(legacyBlur) : String(Math.round(legacyBlur * 10) / 10);
+          setTxt("rt-legacy-blur-text", `후보 블러 ${blurTxt}px 적용 중`);
+        }
+      }
       setRange("rt-opacity", f.opacity); setTxt("rt-opacity-val", `${f.opacity}%`);
       setRange("rt-bright", f.bright); setTxt("rt-bright-val", f.bright > 0 ? `+${f.bright}` : String(f.bright));
       setRange("rt-sat", f.sat); setTxt("rt-sat-val", f.sat > 0 ? `+${f.sat}` : String(f.sat));
@@ -3468,7 +3482,9 @@ window.DPV2Inspector = (() => {
     const btnResetMask = $("btn-rt-reset-mask");
     if (btnResetMask) btnResetMask.addEventListener("click", () => {
       const ms = Store.state.mask;
-      if (!ms) return;
+      const activeCand = Store.currentCandidate();
+      // BL-35 · BL-26: 현재 선택된 후보와 열린 브러시 세션 키가 같을 때만 초기화한다(타 후보 버퍼 오초기화 방지)
+      if (!ms || !activeCand || ms.key !== activeCand.key) return;
       ms.m.set(ms.base);
       ms.dirty = true;
       ms.editSeq = (ms.editSeq || 0) + 1;
@@ -3496,9 +3512,10 @@ window.DPV2Inspector = (() => {
         if (!p || !cand) return;
         const f = Store.getCandidateFilters(p, cand);
         f[key] = Number(e.target.value);
-        if (!f._touched) f._touched = {};
         if (["dx", "dy", "scale", "rot"].includes(key)) {
-          f._touched[key] = true;
+          Store.markTransformDraftTouched(p, cand, [key]);
+        } else if (!f._touched) {
+          f._touched = {};
         }
         const valEl = $(`${id}-val`);
         if (valEl) {
@@ -3548,7 +3565,7 @@ window.DPV2Inspector = (() => {
       if (!p || !cand || !Store.isCandidatePicked(p, cand)) return;
       const f = Store.getCandidateFilters(p, cand);
       f.dx = 0; f.dy = 0; f.scale = 100; f.rot = 0;
-      f._touched = Object.assign({}, f._touched, { dx: true, dy: true, scale: true, rot: true });
+      Store.markTransformDraftTouched(p, cand, ["dx", "dy", "scale", "rot"]);
       Store.emit("filters");
       renderInspector();
     });
@@ -3564,14 +3581,16 @@ window.DPV2Inspector = (() => {
       const f = Store.getCandidateFilters(p, cand);
       try {
         let prev = null;
-        if (Store.state.mask && Store.state.mask.key === cand.key && Store.state.mask.adjust) {
-          prev = Store.state.mask.adjust;
+        if (Store.state.mask && Store.state.mask.key === cand.key) {
+          // BL-27: 열린 세션의 adjust 가 null 로 초기화된 경우에도 그대로 빈 값(seen="")으로 사용한다
+          prev = Store.state.mask.adjust || {};
         } else {
           const info = await Api.getMask(Store.state.root, cand.key);
           prev = (info && info.adjust) || {};
         }
         prev = prev || {};
-        const seen = prev.at || "";
+        // BL-23: 브러시 세션을 연 채 축을 처음 고친 시점의 adjust.at 을 seen 으로 써서 다른 창의 변형을 충돌 없이 덮지 않는다
+        const seen = typeof f._adjustSeenAt === "string" ? f._adjustSeenAt : (prev.at || "");
         // #C24-4 · #C24-5 (D614 · §10.3-4·5):
         //   ① 전체 페더는 mask/stack edge.feather 로 가므로 mask/adjust 의 blur 는 저장된 prev.blur 를 그대로 돌려보낸다.
         //   ② 변형 눈 끄기(transformEnabled=false)는 mask/stack off:["transform"] 으로 다루므로,
@@ -3616,8 +3635,12 @@ window.DPV2Inspector = (() => {
           : { blur: blurVal, dx: dxVal, dy: dyVal, rot: rotVal, sx: sxVal, sy: syVal };
         // #C15-6 · #C18-6②: 보낼 때의 값과 같은 축만 서버 응답값으로 맞추고 _touched 를 해제한다
         Store.syncCandidateFiltersFromAdjust(p.id, cand.key, appliedAdj, sentSnapshot);
-        if (Store.state.mask && Store.state.mask.key === cand.key && res && res.adjust) {
-          Store.state.mask.adjust = res.adjust;
+        const stackEntry = Store.getMaskStackState(cand.key);
+        if (stackEntry && res && ("adjust" in res)) {
+          stackEntry.adjust = res.adjust || null;
+        }
+        if (Store.state.mask && Store.state.mask.key === cand.key && res && ("adjust" in res)) {
+          Store.state.mask.adjust = res.adjust || null;
         }
         Store.emit("filters");
         renderInspector();
@@ -3630,6 +3653,76 @@ window.DPV2Inspector = (() => {
         }
       } catch (err) {
         Store.toast(`변형 적용 실패: ${err.message}`, "err");
+        if (err && err.status === 409) {
+          delete f._adjustSeenAt;
+          Store.loadMaskStack(p.id, cand.key, true).then(() => renderInspector()).catch(() => {});
+        }
+      }
+    });
+
+    // BL-20: 구 판 전체 페더가 저장해 둔 잔여 후보 블러(adjust.blur > 0)를 0으로 지운다(변형 값은 그대로 유지)
+    const btnClearBlur = $("btn-rt-clear-blur");
+    let clearBlurBusy = false;
+    if (btnClearBlur) btnClearBlur.addEventListener("click", async () => {
+      if (clearBlurBusy) return;
+      const p = Store.primaryPatch();
+      const cand = Store.currentCandidate(p);
+      if (!p || !cand || !Store.isCandidatePicked(p, cand)) return;
+      clearBlurBusy = true;
+      btnClearBlur.disabled = true;
+      try {
+        let prev = null;
+        if (Store.state.mask && Store.state.mask.key === cand.key) {
+          prev = Store.state.mask.adjust || {};
+        } else {
+          const info = await Api.getMask(Store.state.root, cand.key);
+          prev = (info && info.adjust) || {};
+        }
+        prev = prev || {};
+        const seen = prev.at || "";
+        const res = await Api.adjustMask(Store.state.root, {
+          key: cand.key,
+          op: "set",
+          seen,
+          blur: 0,
+          invert: !!prev.invert,
+          dx: typeof prev.dx === "number" ? prev.dx : 0,
+          dy: typeof prev.dy === "number" ? prev.dy : 0,
+          rot: typeof prev.rot === "number" ? prev.rot : 0,
+          sx: typeof prev.sx === "number" ? prev.sx : 1.0,
+          sy: typeof prev.sy === "number" ? prev.sy : 1.0,
+          flip_h: !!prev.flip_h,
+          flip_v: !!prev.flip_v,
+        });
+        const stackEntry = Store.getMaskStackState(cand.key);
+        if (stackEntry && res && ("adjust" in res)) {
+          stackEntry.adjust = res.adjust || null;
+        }
+        if (Store.state.mask && Store.state.mask.key === cand.key && res && ("adjust" in res)) {
+          Store.state.mask.adjust = res.adjust || null;
+        }
+        const f = Store.getCandidateFilters(p, cand);
+        if (typeof f._adjustSeenAt === "string" && res && res.adjust && typeof res.adjust.at === "string") {
+          f._adjustSeenAt = res.adjust.at;
+        }
+        Store.emit("filters");
+        renderInspector();
+        Store.toast("잔여 후보 블러를 0으로 지웠습니다.", "ok");
+        await Store.refreshAll(true);
+        if (Store.state.mask && Store.state.mask.key === cand.key && !Store.state.mask.dirty) {
+          await Store.openMaskSession(cand.key, { forceReopen: true, onlyIfClean: true });
+        } else {
+          await Store.loadMaskStack(p.id, cand.key, true);
+        }
+      } catch (err) {
+        Store.toast(`후보 블러 지우기 실패: ${err.message}`, "err");
+        if (err && err.status === 409) {
+          Store.loadMaskStack(p.id, cand.key, true).then(() => renderInspector()).catch(() => {});
+        }
+      } finally {
+        clearBlurBusy = false;
+        btnClearBlur.disabled = false;
+        renderInspector();
       }
     });
 

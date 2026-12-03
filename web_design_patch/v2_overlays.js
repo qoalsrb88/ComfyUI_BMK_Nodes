@@ -1708,7 +1708,9 @@ window.DPV2Overlays = (() => {
       const S = Store.state.S;
       const lastIncl = Store.getLastExportIncludeBase(Store.state.root);
       const noBaseBlocked = patchOnly || lastIncl === false;
-      const baseCanSaveForge = !!(S && S.canvas && !S.running && S.export_state !== "none");
+      // BL-36 ⑤: Export 기록이 없는 프로젝트(export_state === null && export_last === null)에서는 Forge 저장을 비활성화한다
+      const hasExport = !!(S && (S.export_last || (S.export_state && S.export_state !== "none")));
+      const baseCanSaveForge = !!(S && S.canvas && !S.running && hasExport);
       const canSaveForge = !busy && baseCanSaveForge && !noBaseBlocked;
 
       forgeHint.textContent = FORGE_NO_BASE_MSG;
@@ -1725,7 +1727,9 @@ window.DPV2Overlays = (() => {
           ? FORGE_NO_BASE_MSG
           : (baseCanSaveForge
             ? "합성 이미지를 Forge 내 자료에 저장"
-            : "생성 중이거나 내보낼 수 있는 합성 결과가 없을 때는 저장할 수 없습니다.");
+            : (!hasExport
+              ? "먼저 PSD 내보내기(Export)를 실행해 주세요."
+              : "생성 중이거나 내보낼 수 있는 합성 결과가 없을 때는 저장할 수 없습니다."));
       }
       // D679: Export 완료 표시(export_state)와 무관하게 설정을 바꾼 직후에도 내보내기 버튼을 누를 수 있게 유지한다
       const btnRun = $("btn-exp-run");
@@ -1753,11 +1757,16 @@ window.DPV2Overlays = (() => {
       if (res && (res.status === 409 || res.conflict)) {
         loadingPipeline = true;
         syncExportModalUI();
-        await Store.loadPipelineAndPlan();
+        const reloaded = await Store.loadPipelineAndPlan();
         loadingPipeline = false;
         if (modalClosed) return;
         patchOnly = readServerPatchOnly();
         syncExportModalUI();
+        // BL-36 ③: 409 뒤 최신 설정 재조회가 실패하면 "최신 설정을 불러왔습니다" 확인 상자를 띄우지 않는다
+        if (!reloaded || !reloaded.pipeOk) {
+          Store.toast("다른 창에서 실행 설정이 변경되었으나 최신 설정을 불러오지 못했습니다 — 잠시 뒤 다시 시도해 주세요.", "err");
+          return;
+        }
         if (allowRetry409) {
           confirming409 = true;
           syncExportModalUI();
@@ -1794,6 +1803,12 @@ window.DPV2Overlays = (() => {
         label: "Forge 자료함에 저장", cls: "btn-secondary",
         onClick: async () => {
           if (savingExportOpt || loadingPipeline) return;
+          const curS = Store.state.S;
+          const hasExp = !!(curS && (curS.export_last || (curS.export_state && curS.export_state !== "none")));
+          if (!hasExp) {
+            Store.toast("먼저 PSD 내보내기(Export)를 실행해 주세요.", "err");
+            return;
+          }
           if (patchOnly || Store.getLastExportIncludeBase(Store.state.root) === false) {
             Store.toast(FORGE_NO_BASE_MSG, "err");
             return;
@@ -1814,6 +1829,7 @@ window.DPV2Overlays = (() => {
             const reason = err && err.data && err.data.reason;
             if (err && err.status === 409 && reason === "no_base") {
               Store.setLastExportIncludeBase(reqRoot, false);
+              Store.loadPipelineAndPlan().catch(() => {});
             }
             Store.toast(`Forge 저장 실패: ${err.message}`, "err");
           }
@@ -1826,6 +1842,28 @@ window.DPV2Overlays = (() => {
       onClick: async () => {
         if (savingExportOpt || loadingPipeline) return;
         const reqRoot = Store.state.root;
+        // BL-36 ②: 모달이 열려 있는 사이 다른 창이 Export 설정(include_base)을 바꿨으면 먼저 화면에 반영하고 확인을 받는다
+        if (reqRoot && typeof Api.getPipeline === "function") {
+          loadingPipeline = true;
+          syncExportModalUI();
+          let freshPipe = null;
+          try {
+            freshPipe = await Api.getPipeline(reqRoot);
+          } catch (_) { /* 조회 실패 시 기존 경로 진행 */ }
+          loadingPipeline = false;
+          if (modalClosed) return;
+          if (freshPipe && !freshPipe.error && freshPipe.settings && freshPipe.settings.export) {
+            Store.state.P = freshPipe;
+            const freshPatchOnly = freshPipe.settings.export.include_base === false;
+            if (freshPatchOnly !== patchOnly) {
+              patchOnly = freshPatchOnly;
+              syncExportModalUI();
+              Store.toast("다른 창에서 내보내기 설정이 변경되어 최신 설정으로 갱신했습니다. 확인 뒤 다시 눌러 주세요.", "err");
+              return;
+            }
+          }
+          syncExportModalUI();
+        }
         const exportedIncludeBase = !patchOnly;
         const changedBeforeRun = exportOptChangedInModal;
         closeModal();
@@ -1866,11 +1904,16 @@ window.DPV2Overlays = (() => {
               && waited.record.outputs.dp_export.bmk_dp_export;
             const expInfo = Array.isArray(expOut) && expOut.length ? expOut[0] : null;
             await Store.refreshAll(true);
+            // BL-36 ①·②: Export 완료 뒤 서버 GET pipeline 의 derived.settings.export.include_base 로 실제 출력 기준을 동기화한다
+            await Store.loadPipelineAndPlan();
             if (expInfo && expInfo.outcome === "empty") {
               Store.toast("PSD를 쓰지 않았습니다 — 내보낼 후보(★ 채택)가 없습니다.", "err");
               return;
             }
-            Store.setLastExportIncludeBase(reqRoot, exportedIncludeBase);
+            const derivedIncl = typeof Store.getDerivedExportIncludeBase === "function"
+              ? Store.getDerivedExportIncludeBase() : null;
+            const actualIncludeBase = typeof derivedIncl === "boolean" ? derivedIncl : exportedIncludeBase;
+            Store.setLastExportIncludeBase(reqRoot, actualIncludeBase);
             if (dlUrl) {
               const a = document.createElement("a");
               a.href = dlUrl;
@@ -1878,7 +1921,7 @@ window.DPV2Overlays = (() => {
               a.click();
             }
             Store.toast(
-              exportedIncludeBase
+              actualIncludeBase
                 ? "PSD 내보내기를 완료했습니다."
                 : "패치만 PSD(…_patch.psd) 내보내기를 완료했습니다.",
               "ok"
@@ -1906,11 +1949,8 @@ window.DPV2Overlays = (() => {
     if (!opened) return;
     syncExportModalUI();
 
-    const curPipeRev = Store.state.P && Number.isInteger(Store.state.P.rev) ? Store.state.P.rev : null;
-    const statePipeRev = Store.state.S && Number.isInteger(Store.state.S.pipeline_rev) ? Store.state.S.pipeline_rev : null;
-    const needPipeRefresh = !Store.state.P || !Store.state.P.settings || !Store.state.P.settings.export
-      || !!Store.state.P.error || (statePipeRev !== null && curPipeRev !== statePipeRev);
-    if (needPipeRefresh && Store.state.root) {
+    // BL-36 ①·②: 다른 탭에서 Export 설정이나 마지막 Export 이력이 바뀌었을 수 있으므로 열 때마다 최신 pipeline 을 동기화한다
+    if (Store.state.root) {
       loadingPipeline = true;
       syncExportModalUI();
       Store.loadPipelineAndPlan().then(() => {
@@ -2284,7 +2324,7 @@ window.DPV2Overlays = (() => {
     const dispName = Data.projectDisplayName(proj);
     const ok = await Data.askDialogConfirm(
       `"${dispName}" 프로젝트를 보관할까요?\n목록에서 숨깁니다. 파일은 지워지지 않고 [보관함]에서 되돌릴 수 있습니다. 서버 용량은 그대로 차지합니다.`,
-      { title: "프로젝트 보관", ok: "보관", cancel: "취소" }
+      { title: "프로젝트 보관", ok: "보관", cancel: "취소", danger: true }
     );
     if (!ok) return;
     if (homeState.metaBusyKey || homeState.openingKey) return;
@@ -4212,12 +4252,16 @@ window.DPV2Overlays = (() => {
     const coToRt = $("co-to-retouch");
     if (coToRt) coToRt.addEventListener("click", () => {
       const p = compareTargetPatch(cmpState.candKey, cmpState.patchId);
+      if (p && p.id && Store.state.primaryId !== p.id) Store.selectPatch(p.id);
       if (p && p.target) Store.selectCandidate(p.target.key, cmpState.candKey);
       closeCompareOverlay();
       if (window.DPV2Inspector) window.DPV2Inspector.setActiveTab("retouch");
     });
     const coReedit = $("co-reedit");
     if (coReedit) coReedit.addEventListener("click", () => {
+      // BL-34 ①: 비교 중인 패치가 주 패치와 달라도 해당 패치를 먼저 선택한 뒤 지시 탭으로 이동한다
+      const p = compareTargetPatch(cmpState.candKey, cmpState.patchId);
+      if (p && p.id && Store.state.primaryId !== p.id) Store.selectPatch(p.id);
       closeCompareOverlay();
       if (window.DPV2Inspector) window.DPV2Inspector.setActiveTab("instruct");
       const inp = $("inp-instruction");

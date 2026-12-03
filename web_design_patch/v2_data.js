@@ -471,7 +471,7 @@ window.DPV2Data = (() => {
     const buttons = [];
     const handleKeys = (e) => {
       if (["Tab", "Enter", " ", "Spacebar", "Escape"].includes(e.key)) e.preventDefault();
-      if (e.type !== "keydown" || !finish) return;
+      if (e.type !== "keydown" || e.repeat || !finish) return;
       if (e.key === "Escape") {
         finish(cancelId);
         return;
