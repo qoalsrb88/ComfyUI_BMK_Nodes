@@ -476,6 +476,37 @@ window.DPV2Store = (() => {
     return patch.meta.filtersByCand[key];
   }
 
+  // BL-37 ②: 변형 초안의 seen 고정 시점에 그 판의 adjust 값(blur/invert/flip/미편집 축)을 함께 스냅샷해
+  // 늦은 GET mask 응답 역전으로 안 고친 축이 옛 값으로 실리는 일을 차단한다
+  function snapshotAdjustBase(adj) {
+    if (!adj || typeof adj !== "object") {
+      return {
+        at: "",
+        blur: 0,
+        invert: false,
+        dx: 0,
+        dy: 0,
+        rot: 0,
+        sx: 1.0,
+        sy: 1.0,
+        flip_h: false,
+        flip_v: false,
+      };
+    }
+    return {
+      at: typeof adj.at === "string" ? adj.at : "",
+      blur: typeof adj.blur === "number" ? adj.blur : 0,
+      invert: !!adj.invert,
+      dx: typeof adj.dx === "number" ? adj.dx : 0,
+      dy: typeof adj.dy === "number" ? adj.dy : 0,
+      rot: typeof adj.rot === "number" ? adj.rot : 0,
+      sx: typeof adj.sx === "number" ? adj.sx : 1.0,
+      sy: typeof adj.sy === "number" ? adj.sy : 1.0,
+      flip_h: !!adj.flip_h,
+      flip_v: !!adj.flip_v,
+    };
+  }
+
   function markTransformDraftTouched(patch, cand, axes) {
     const f = getCandidateFilters(patch, cand);
     if (!f._touched) f._touched = {};
@@ -483,10 +514,12 @@ window.DPV2Store = (() => {
     for (const ax of list) {
       if (ax) f._touched[ax] = true;
     }
-    // BL-23: 브러시 세션이 열려 있을 때 변형 축을 처음 고친 시점의 adjust.at 을 초안에 고정해,
-    // 이후 재조회가 state.mask.adjust 를 갱신하더라도 다른 창의 변형을 충돌 없이 덮지 못하게 한다
+    // BL-23 · BL-37 ②: 브러시 세션이 열려 있을 때 변형 축을 처음 고친 시점의 adjust.at 과 그 판의 기준 값(_adjustBase)을 함께 고정해,
+    // 이후 재조회나 늦은 GET mask 응답이 state.mask.adjust 를 덮더라도 다른 창의 변형을 덮거나 안 고친 축이 옛 값으로 실리지 않게 한다
     if (f._adjustSeenAt === undefined && cand && cand.key && state.mask && state.mask.key === cand.key) {
-      f._adjustSeenAt = (state.mask.adjust && typeof state.mask.adjust.at === "string") ? state.mask.adjust.at : "";
+      const base = snapshotAdjustBase(state.mask.adjust);
+      f._adjustSeenAt = base.at;
+      f._adjustBase = base;
     }
     return f;
   }
@@ -525,6 +558,7 @@ window.DPV2Store = (() => {
       f._tfTouched = false;
       f._edgeTouched = false;
       delete f._adjustSeenAt;
+      delete f._adjustBase;
     } else if (isSentObj) {
       const nextTouched = Object.assign({}, t);
       if (canSyncDx) delete nextTouched.dx;
@@ -535,6 +569,7 @@ window.DPV2Store = (() => {
       f._touched = nextTouched;
       if (!nextTouched.dx && !nextTouched.dy && !nextTouched.rot && !nextTouched.scale) {
         delete f._adjustSeenAt;
+        delete f._adjustBase;
       }
     }
     return f;
@@ -2851,7 +2886,39 @@ window.DPV2Store = (() => {
   }
 
   // ── 마스크 필터 스택 (#C24 1~7 · STUDIO_UX_V2C_SPEC §10.3) · 마스크 편집 세션 열기/저장 ──
-  const maskStackLoadInFlight = new Map();
+  const maskStackLoadInFlight = new Map(); // candKey -> { seq, root, promise }
+  let maskInfoSeqCounter = 0;
+  const appliedMaskInfoSeqByKey = new Map(); // candKey -> 마지막으로 반영된 조회·쓰기 세대
+
+  function nextMaskInfoSeq() {
+    maskInfoSeqCounter += 1;
+    return maskInfoSeqCounter;
+  }
+
+  function recordMaskInfoApplied(candKey, seq) {
+    if (!candKey) return 0;
+    const prev = appliedMaskInfoSeqByKey.get(candKey) || 0;
+    const next = (typeof seq === "number" && seq > prev) ? seq : nextMaskInfoSeq();
+    appliedMaskInfoSeqByKey.set(candKey, next);
+    return next;
+  }
+
+  function isStaleMaskInfoSeq(candKey, seq) {
+    if (!candKey || typeof seq !== "number") return false;
+    const applied = appliedMaskInfoSeqByKey.get(candKey) || 0;
+    return seq < applied;
+  }
+
+  // BL-37 ②: POST mask/adjust 성공 결과를 캐시·세션에 반영하고, 그 이전에 출발한 늦은 GET mask 응답이 옛 값으로 되돌리지 못하게 세대를 올린다
+  function applyMaskAdjustResult(candKey, adjust) {
+    if (!candKey) return;
+    recordMaskInfoApplied(candKey);
+    const stackEntry = ensureMaskStackEntry(candKey);
+    stackEntry.adjust = adjust || null;
+    if (state.mask && state.mask.key === candKey) {
+      state.mask.adjust = adjust || null;
+    }
+  }
 
   function ensureMaskStackEntry(candKey) {
     let e = state.maskStackByKey.get(candKey);
@@ -3003,24 +3070,32 @@ window.DPV2Store = (() => {
     return entry;
   }
 
-  // #C24-2: 후보정 탭에서 ★ 후보 선택·변경 시 GET mask?root=&key= 1회 조회(주기 호출 금지)
+  // #C24-2 · BL-37 ②: 후보정 탭에서 ★ 후보 선택·변경 시 GET mask?root=&key= 1회 조회(주기 호출 금지 · 늦은 응답 역전 폐기)
   async function loadMaskStack(cropId, candKey, force = false, opts = null) {
     if (!state.root || !candKey) return null;
+    const reqRoot = state.root;
     const entry = ensureMaskStackEntry(candKey);
     const curRev = state.S && state.S.rev !== undefined ? state.S.rev : null;
     if (!force && entry.loaded && !entry.error && entry.rev === curRev) {
       return entry;
     }
-    if (maskStackLoadInFlight.has(candKey)) {
-      return maskStackLoadInFlight.get(candKey);
+    const existing = maskStackLoadInFlight.get(candKey);
+    if (!force && existing && existing.root === reqRoot && !isStaleMaskInfoSeq(candKey, existing.seq)) {
+      return existing.promise;
     }
+    const mySeq = nextMaskInfoSeq();
     entry.loading = true;
     queueMicrotask(() => {
       if (entry.loading) emit("mask-stack");
     });
     const p = (async () => {
       try {
-        const info = await Api.getMask(state.root, candKey);
+        const info = await Api.getMask(reqRoot, candKey);
+        // BL-37 ②: 프로젝트가 바뀌었거나 이 요청보다 나중의 조회·쓰기가 이미 반영됐으면 늦은 GET mask 응답을 폐기한다
+        if (state.root !== reqRoot || isStaleMaskInfoSeq(candKey, mySeq)) {
+          return entry;
+        }
+        recordMaskInfoApplied(candKey, mySeq);
         applyMaskInfoToStackCache(cropId, candKey, info);
         if (state.mask && state.mask.key === candKey) {
           state.mask.stack = entry.stack;
@@ -3034,15 +3109,20 @@ window.DPV2Store = (() => {
         }
         return entry;
       } catch (err) {
-        entry.error = (err && err.message) || "마스크 설정을 읽지 못했습니다.";
+        if (state.root === reqRoot && !isStaleMaskInfoSeq(candKey, mySeq)) {
+          entry.error = (err && err.message) || "마스크 설정을 읽지 못했습니다.";
+        }
         return entry;
       } finally {
-        entry.loading = false;
-        maskStackLoadInFlight.delete(candKey);
-        emit("mask-stack");
+        const cur = maskStackLoadInFlight.get(candKey);
+        if (cur && cur.seq === mySeq) {
+          entry.loading = false;
+          maskStackLoadInFlight.delete(candKey);
+          emit("mask-stack");
+        }
       }
     })();
-    maskStackLoadInFlight.set(candKey, p);
+    maskStackLoadInFlight.set(candKey, { seq: mySeq, root: reqRoot, promise: p });
     return p;
   }
 
@@ -3092,6 +3172,7 @@ window.DPV2Store = (() => {
         toast(res.error || "마스크 필터 스택 기능이 아직 켜져 있지 않습니다.", "err");
         return { ok: false, unsupported: true };
       }
+      recordMaskInfoApplied(candKey);
       entry.stack = ("stack" in res) ? (res.stack ?? null) : entry.stack;
       entry.final = ("final" in res) ? (res.final ?? null) : entry.final;
       entry.rev = res.rev !== undefined ? res.rev : entry.rev;
@@ -3120,6 +3201,7 @@ window.DPV2Store = (() => {
       const reason = data && data.reason ? String(data.reason) : "";
       const msg = (data && data.error) || (err && err.message) || "마스크 필터 저장 실패";
       if (err && err.status === 409 && reason === "changed" && data && ("stack" in data)) {
+        recordMaskInfoApplied(candKey);
         entry.stack = data.stack ?? null;
         entry.loaded = true;
         entry.error = null;
@@ -3197,6 +3279,7 @@ window.DPV2Store = (() => {
       }
     }
     const mySeq = ++maskOpenSeq;
+    const myInfoSeq = nextMaskInfoSeq();
     const runOpen = async () => {
       try {
         const info = await Api.getMask(reqRoot, candKey);
@@ -3243,6 +3326,16 @@ window.DPV2Store = (() => {
           return null;
         }
         clearMaskFinalRetryTimer(state.mask);
+        // BL-37 ②: 그림 수신 중 더 최신의 loadMaskStack · POST mask/adjust · POST mask/stack 가 반영됐으면 옛 adjust/stack 으로 덮지 않는다
+        const staleInfo = isStaleMaskInfoSeq(candKey, myInfoSeq);
+        const prevEntry = state.maskStackByKey.get(candKey);
+        const resolvedAdjust = (staleInfo && prevEntry) ? prevEntry.adjust : (info.adjust || null);
+        const resolvedStack = (staleInfo && prevEntry && prevEntry.loaded)
+          ? prevEntry.stack
+          : (("stack" in info) ? (info.stack ?? null) : null);
+        const resolvedFinal = (staleInfo && prevEntry && prevEntry.loaded)
+          ? prevEntry.final
+          : (info.final || null);
         state.mask = {
           key: candKey,
           info,
@@ -3252,9 +3345,9 @@ window.DPV2Store = (() => {
           m: cur,
           start: cur.slice(),
           file: info.edit ? info.edit.file : "",
-          adjust: info.adjust || null,
-          stack: ("stack" in info) ? (info.stack ?? null) : null,
-          final: info.final || null,
+          adjust: resolvedAdjust,
+          stack: resolvedStack,
+          final: resolvedFinal,
           finalSig: "",
           finalPx: null,
           finalStaleRetries: 0,
@@ -3272,10 +3365,13 @@ window.DPV2Store = (() => {
           brushHard: 0.65,
           brushFlow: 1,
         };
-        // #C11-3 · #C13-6② · #C15-6 · #C24-2: 서버 adjust 및 mask_stack 값을 해당 후보 key 에 동기화한다
-        applyMaskInfoToStackCache(info.crop_id, candKey, info);
-        if (Api.can("v2_mask_stack") && info.final) {
-          await loadMaskFinalToSession(state.mask, info.final);
+        // #C11-3 · #C13-6② · #C15-6 · #C24-2 · BL-37 ②: 최신 응답일 때만 서버 adjust 및 mask_stack 값을 해당 후보 key 에 동기화한다
+        if (!staleInfo) {
+          recordMaskInfoApplied(candKey, myInfoSeq);
+          applyMaskInfoToStackCache(info.crop_id, candKey, info);
+        }
+        if (Api.can("v2_mask_stack") && resolvedFinal) {
+          await loadMaskFinalToSession(state.mask, resolvedFinal);
         }
         emit("mask");
         emit("mask-stack");
@@ -3809,7 +3905,7 @@ window.DPV2Store = (() => {
     state, subscribe, emit, toast,
     loadPrefs, savePrefs, applyPrefsToDom, activeTheme, activeAccentHex, initForgeThemeListener,
     getHomePrefs, saveHomePrefs, saveHistoryPanelPrefs, togglePinnedProject,
-    ensurePatchMeta, getCandidateFilters, markTransformDraftTouched, syncCandidateFiltersFromAdjust, syncCandidateFiltersFromStack, isCandidatePicked, getMaskStackState, loadMaskStack, updateMaskStack,
+    ensurePatchMeta, getCandidateFilters, snapshotAdjustBase, markTransformDraftTouched, syncCandidateFiltersFromAdjust, syncCandidateFiltersFromStack, isCandidatePicked, getMaskStackState, applyMaskAdjustResult, loadMaskStack, updateMaskStack,
     getPostprocessCand, loadPostprocess, setPostprocessState, runPostprocess, setPostBgPreviewMode, clearPostprocessFeedback,
     markFieldDirty, loadSpec, savePatchSpec, applyQuickSpecChange, awaitPendingQuickSpecs, applySpecResponse, invalidateAllSpecs, projectPrepareRaw, projectPrepare, buildPreparePayload,
     isPatchCheckedForRun, setPatchCheckedForRun, setAllCheckedForRun,
