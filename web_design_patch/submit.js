@@ -230,6 +230,11 @@ window.DPSubmit = (() => {
 
   // 서버가 묶음에 실은 한 줄(4K 창 모델의 사용량 안내 등). 글이 아니거나 비었거나 너무 길면 싣지 않는다.
   const groupNote = (g) => (typeof g?.note === "string" && g.note.trim() && g.note.length <= 80 ? g.note.trim() : "");
+  // 서버가 묶음에 실은 「큰 입력부터 줄여 보낼 것으로 어림한 잡 수」(입력 예산이 있는 모델 — 4K 창). 1 이상 그 묶음의 잡 수 이하인
+  // 정수만 센다 — 그 밖의 값은 없는 것으로 본다.
+  const groupShrink = (g) => (Number.isSafeInteger(g?.input_shrink) && g.input_shrink >= 1 && g.input_shrink <= g.need
+    ? g.input_shrink : 0);
+  const shrinkLine = (n) => `입력이 큰 잡 ${n}건은 큰 입력부터 줄여 보냅니다`;
 
   function approvalLines(run, prepare) {
     if (!Number.isSafeInteger(run?.need) || run.need < 0) return null;
@@ -248,6 +253,7 @@ window.DPSubmit = (() => {
       lines.push(`모델 ${modelText(g)}`, `잡 ${run.need}건 · 그림 ${g.images}장`);
       if (g.fan_out) lines.push("이 모델은 장마다 따로 생성합니다");
       if (groupNote(g)) lines.push(groupNote(g));
+      if (groupShrink(g)) lines.push(shrinkLine(groupShrink(g)));
     } else {
       const shown = groups.length > 6 ? 5 : groups.length;
       for (const g of groups.slice(0, shown)) {
@@ -258,6 +264,8 @@ window.DPSubmit = (() => {
       if (rest.length) lines.push(`그 밖 ${rest.length}종 — 잡 ${sum(rest, "need")}건 · 그림 ${sum(rest, "images")}장`);
       lines.push(`합계 잡 ${run.need}건 · 그림 ${sum(groups, "images")}장`);
       for (const note of new Set(groups.map(groupNote).filter(Boolean))) lines.push(note);  // 「그 밖」에 접힌 묶음의 줄도 보인다
+      const shrink = groups.reduce((total, g) => total + groupShrink(g), 0);  // 묶음이 여럿이어도 한 줄(접힌 묶음의 몫 포함)
+      if (shrink) lines.push(shrinkLine(shrink));
     }
     return lines;
   }

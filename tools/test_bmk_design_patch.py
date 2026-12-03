@@ -63952,6 +63952,34 @@ def ux_v2b_plan_unit():
               and set(kv[1]) == {"model", "quality", "need", "images", "fan_out", "crops"} and (kv[1]["need"], kv[1]["images"]) == (1, 1)
               and kv[2] == dict(kv[1], model=wide, need=3, images=4, crops=2, note=models.get(wide).usage_note, max_size=[3840, 2160]),
               f"KB9 계획 묶음 — 4K 항목만 안내 줄·가장 큰 요청 크기 {kv}")
+        # KV-1 D689 후속: 입력 예산이 있는 모델(4K 창)의 묶음만 — 큰 입력부터 줄여 보낼 것으로 어림되는 호출 수(input_shrink)
+        mb = 1024 * 1024
+        os.makedirs(os.path.join(root, "inputs"), exist_ok=True)
+
+        def sized_input(name, side, size):
+            target = os.path.join(root, "inputs", name)
+            Image.new("RGB", (side, side)).save(target)
+            with open(target, "r+b") as f:  # 파일 크기만 키운다(PNG 끝 뒤의 0) — 어림은 화소 수와 파일 크기만 본다
+                f.truncate(size)
+            return {"role": "ref", "file": f"inputs/{name}", "sha": name}
+
+        huge = [sized_input("h1.png", 3000, 21 * mb), sized_input("h2.png", 3000, 21 * mb)]  # 9MP × 2 — 어림 약 52MB · 줄일 수 있다
+        flat = [sized_input("f1.png", 2048, 21 * mb), sized_input("f2.png", 2048, 21 * mb)]  # 2048² × 2 — 예산은 넘지만 줄일 입력이 없다
+        gone = [{"role": "ref", "file": "inputs/none.png", "sha": "none"}]
+        ks = select([job(a, "k1", wide, 1, reps=2, inputs=huge), job(b, "k2", wide, 1, inputs=huge[:1]),
+                     job(a, "k3", wide, 1, inputs=flat), job(b, "k4", wide, 1, inputs=gone), job(a, "k5", wide, 1, inputs=[{"role": "ref"}]),
+                     job(b, "k6", wide, 1), job(a, "k7", "seedream-5.5", 1, inputs=huge)])["groups"]
+        check([g["model"] for g in ks] == ["seedream-5.5", wide] and "input_shrink" not in ks[0]
+              and set(ks[0]) == {"model", "quality", "need", "images", "fan_out", "crops"}
+              and (ks[1]["need"], ks[1]["input_shrink"]) == (7, 2) and set(ks[1]) == set(ks[0]) | {"note", "max_size", "input_shrink"},
+              f"KB10 계획 묶음 — 큰 입력부터 줄일 호출 수(예산 있는 모델만 · 반복 호출마다 · 읽지 못한 입력은 세지 않음) {ks}")
+        quiet = select([job(a, "k3", wide, 1, inputs=flat), job(b, "k2", wide, 1, inputs=huge[:1]), job(b, "k4", wide, 1, inputs=gone)])["groups"]
+        check(len(quiet) == 1 and "input_shrink" not in quiet[0] and quiet[0]["need"] == 3,
+              f"KB10 줄일 호출이 없으면 키를 싣지 않음 {quiet}")
+        check(board._input_shrinks(root, job(a, "k8", wide, 1, inputs=huge)) is True
+              and board._input_shrinks(root, job(a, "k9", wide, 1, inputs=[{"role": "ref", "file": "../outside.png", "sha": "x"}])) is False
+              and board._input_shrinks(root, dict(job(a, "k10", wide, 1, inputs=huge), model="no-such-model")) is False,
+              "KB10 어림은 프로젝트 밖 경로·모르는 모델에서 False(계획을 막지 않음)")
         with patch.object(board, "server_mode", return_value=False), patch.object(board, "_mock_active", return_value=True):
             select([first])
             spec = _pl_api()["routes"]["GET /pipeline/plan"]
@@ -64091,6 +64119,7 @@ const many = Array.from({length: 7}, (_, i) => ({ ...gpt, need: 1, images: i + 1
 const wideNote = "4K 는 사용량이 더 잡힐 수 있습니다";
 const wide = { model: "seedream-5.5-4k", quality: "standard", need: 2, images: 3, fan_out: true, note: wideNote, max_size: [3840, 2160] };
 const wideText = "Seedream 5.5 · 4K · 요청 크기 최대 3840×2160";
+const shrinkText = n => "입력이 큰 잡 " + n + "건은 큰 입력부터 줄여 보냅니다";
 const detail = g => g.model + " · 품질 " + g.quality + " — 잡 1건 · 그림 " + g.images + "장";
 for (const [name, groups, expected] of [
   ["단일·혼합 장 수", [gpt], [header(2), "모델 " + gptText, "잡 2건 · 그림 5장"]],
@@ -64105,7 +64134,15 @@ for (const [name, groups, expected] of [
     wideText + " — 잡 2건 · 그림 3장 · 장마다 따로 생성", "Seedream 5.5 · 4K · 요청 크기 최대 2048×2048 — 잡 1건 · 그림 1장 · 장마다 따로 생성",
     "합계 잡 5건 · 그림 9장", wideNote]],
   ["4K 가 접힌 묶음", [...many.slice(0, 6), wide], [header(8), ...many.slice(0,5).map(detail), "그 밖 2종 — 잡 3건 · 그림 9장",
-    "합계 잡 8건 · 그림 24장", wideNote]]
+    "합계 잡 8건 · 그림 24장", wideNote]],
+  // KV-1 D689 후속: 큰 입력부터 줄여 보낼 것으로 어림한 잡 수(input_shrink) — 안내 줄 뒤에 한 줄
+  ["4K 입력 축소 단일", [{ ...wide, input_shrink: 1 }], [header(2), "모델 " + wideText, "잡 2건 · 그림 3장", "이 모델은 장마다 따로 생성합니다",
+    wideNote, shrinkText(1)]],
+  ["4K 입력 축소 섞임", [gpt, { ...wide, input_shrink: 2 }, { ...wide, need: 1, images: 1, max_size: [2048, 2048], input_shrink: 1 }],
+    [header(5), gptText + " — 잡 2건 · 그림 5장", wideText + " — 잡 2건 · 그림 3장 · 장마다 따로 생성",
+     "Seedream 5.5 · 4K · 요청 크기 최대 2048×2048 — 잡 1건 · 그림 1장 · 장마다 따로 생성", "합계 잡 5건 · 그림 9장", wideNote, shrinkText(3)]],
+  ["4K 입력 축소가 접힌 묶음", [...many.slice(0, 6), { ...wide, input_shrink: 2 }], [header(8), ...many.slice(0,5).map(detail),
+    "그 밖 2종 — 잡 3건 · 그림 9장", "합계 잡 8건 · 그림 24장", wideNote, shrinkText(2)]]
 ]) await scenario(name, async () => {
   const s = setup(groups), paid = s.paid(); await sleep(1);
   const lines = s.lines(); s.click(true); assert((await paid).ok);
@@ -64131,6 +64168,18 @@ await scenario("4K 안내 줄·요청 크기의 잘못된 값은 싣지 않음",
   assert.equal(api.modelText({ ...gpt, max_size: [3840, 2160] }), gptText + " · 요청 크기 최대 3840×2160");
   assert.deepEqual(api.approvalLines({need: 2, groups: [{ ...wide, note: "  " + "가".repeat(76) + "  " }]}, null).at(-1), "가".repeat(76));
   return api.approvalLines({need: 4, groups: [wide, { ...wide, max_size: [2048, 2048] }]}, null).filter(line => line === wideNote).length === 1;
+});
+await scenario("입력 축소 잡 수의 잘못된 값은 싣지 않음", () => {
+  env();
+  const plain = [header(2), "모델 " + wideText, "잡 2건 · 그림 3장", "이 모델은 장마다 따로 생성합니다", wideNote];
+  for (const bad of [0, -1, 3, 1.5, "1", null, true, [1], NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.deepEqual([...api.approvalLines({need: 2, groups: [{ ...wide, input_shrink: bad }]}, null)], plain);
+    assert.deepEqual([...api.approvalLines({need: 4, groups: [gpt, { ...wide, input_shrink: bad }]}, null)].filter(l => l.startsWith("입력이 큰")), []);
+  }
+  assert.deepEqual([...api.approvalLines({need: 2, groups: [{ ...wide, input_shrink: 2 }]}, null)], [...plain, shrinkText(2)]);
+  // 안내 줄(note)이 없는 묶음에 실려도 그 줄은 나온다 · 예산이 없는 모델의 묶음은 서버가 싣지 않는다(실리면 같은 규칙으로 센다)
+  assert.deepEqual([...api.approvalLines({need: 2, groups: [{ ...wide, note: undefined, input_shrink: 1 }]}, null)], [...plain.slice(0, 4), shrinkText(1)]);
+  return api.approvalLines({need: 2}, { model: gpt.model, n: 2 }).every(l => !l.startsWith("입력이 큰"));
 });
 await scenario("승인 본문을 만들 수 없는 입력", () => {
   env();
@@ -69299,6 +69348,13 @@ def kv1_b_unit():
           and flat.endswith("더 줄일 수 있는 큰 입력이 없어 그대로 보냅니다.")
           and "큰 입력부터 줄여 보냅니다" in models.input_budget_note(wide_name, [(models.INPUT_PIXELS + 1, 30 * mb), (1000, 30 * mb)]),
           f"KB4 줄일 수 있는 입력이 없으면 그대로 보낸다고 알림: {flat}")
+    cases = [[(12_000_000, 30 * mb), (12_000_000, 30 * mb)], [(12_000_000, 30 * mb)], [(8_000_000, 31 * mb)], [],
+             [(models.INPUT_PIXELS, 30 * mb), (1000, 30 * mb)], [(models.INPUT_PIXELS + 1, 30 * mb), (1000, 30 * mb)]]
+    check([models.input_budget_shrinks(wide_name, items) for items in cases] == [True, False, True, False, False, True]
+          and all(models.input_budget_shrinks(wide_name, items)
+                  == str(models.input_budget_note(wide_name, items)).endswith("보낼 때 큰 입력부터 줄여 보냅니다.") for items in cases)
+          and not any(models.input_budget_shrinks(name, cases[0]) for name in [*models.MODELS, "no-such-model", None] if name != wide_name),
+          "KB4 승인 상자가 셀 작업 = 반영 보고가 「큰 입력부터 줄여 보냅니다」로 끝나는 작업(예산이 있는 모델만)")
 
     # ── 입력 인코딩(D688·D689) ──
     def legacy(paths):  # 07a6d7b 의 encode_inputs 본문 그대로
