@@ -158,7 +158,7 @@ def _record(m, key):
 
 def _source(root, m, cand, *, fingerprint=True):
     effective = store.cand_effective(m, cand, root)
-    src = {"file": effective["file"], "size": effective["size"]}
+    src = {"file": effective["file"], "size": effective["size"], "post": effective["post"]}
     try:
         path = _path(root, src["file"])
         with path.open("rb") as stream:
@@ -343,9 +343,12 @@ def _plan(root, args, catalog):
         if state == "new":
             pending.append(f"p:{pk}:a{attempt}")
         crop = crops[cand["crop_id"]]
+        # input = 이 계획이 실제로 넣을 그림의 출처(승인 상자가 보인다 — 화면이 안내한 것과 다르면 사람이 알아챌 수 있게).
+        # 켜진 파생본을 읽을 수 있을 때만 post, 꺼졌거나 파일을 잃었으면 원본이다. 승인 해시·expect 의 재료가 아니다.
+        source = {"kind": "post", "label": store.post_label(rec)} if src["post"] is not None and rec else {"kind": "orig"}
         items.append({"key": key, "crop": f"{crop['name']} · {cand['tid']}", "state": state, "post_key": pk,
-                      "attempt": attempt, "in": src["size"], "out": [s * opts.get("scale", 1) for s in src["size"]],
-                      "why": why})
+                      "attempt": attempt, "in": src["size"], "input": source,
+                      "out": [s * opts.get("scale", 1) for s in src["size"]], "why": why})
         counts[state] += 1
     mark = hashlib.sha256("".join(stamps[k] for k in sorted(keys)).encode()).hexdigest()[:12]
     approval = runner.pending_hash(["backend:forge", "root:" + store.root_key(root), *pending]) if pending else ""

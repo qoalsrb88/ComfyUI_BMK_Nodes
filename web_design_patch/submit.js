@@ -279,18 +279,26 @@ window.DPSubmit = (() => {
     if (tool === "upscale" ? !(Number.isFinite(opts?.scale) && opts.scale > 0)
         : !(Number.isFinite(opts?.mask_offset) && Number.isFinite(opts?.mask_blur))) return null;
     const totals = { new: 0, reuse: 0, recover: 0, blocked: 0 };
-    const keys = new Set();
+    const keys = new Set(), targets = [];
     for (const item of items) {
       if (!item || typeof item.state !== "string" || !Object.hasOwn(totals, item.state) || typeof item.key !== "string" || !item.key.trim()
           || keys.has(item.key) || typeof item.crop !== "string" || !item.crop.trim()
           || (item.state === "blocked" && (typeof item.why !== "string" || !item.why.trim()))) return null;
+      if (item.state === "new") {
+        // 사용량이 잡히는 그림마다 「무엇에 · 어떤 입력으로」를 보인다. 서버가 그 값을 주지 않으면 승인받지 않는다.
+        const source = item.input, size = item.in;
+        const post = source?.kind === "post";
+        if (!source || !["orig", "post"].includes(source.kind) || (post && (typeof source.label !== "string" || !source.label.trim()))
+            || !Array.isArray(size) || size.length !== 2 || size.some(side => !Number.isInteger(side) || side < 1)) return null;
+        targets.push(`대상: ${item.crop} — 입력 ${post ? `후보정 결과(${source.label})` : "원본"} ${size[0]}×${size[1]}`);
+      }
       totals[item.state]++;
       keys.add(item.key);
     }
     if (Object.keys(totals).some(state => counts[state] !== totals[state]) || (totals.new && !plan.hash.trim())) return null;
     const label = tool === "upscale" ? `업스케일 — ${model.name} · ×${opts.scale}` : `배경 제거 — ${model.name}`;
     const lines = [`Forge 로 후보정 ${counts.new}건을 요청합니다. 사내 사용량이 잡힙니다.`,
-      `${label} · 그림 ${counts.new}장` + (model.external ? " · 외부 유료 공급자" : "")];
+      `${label} · 그림 ${counts.new}장` + (model.external ? " · 외부 유료 공급자" : ""), ...targets];
     if (counts.reuse) lines.push(`이미 받은 결과 ${counts.reuse}건은 다시 요청하지 않습니다.`);
     if (counts.recover) lines.push(`결과만 다시 받기 ${counts.recover}건(추가 요청 없음)`);
     if (counts.blocked) lines.push(`할 수 없는 그림 ${counts.blocked}장은 건너뜁니다.`);
