@@ -1637,55 +1637,203 @@ window.DPV2Overlays = (() => {
   function openExportModal() {
     const patches = Store.getPatches();
     const picked = patches.filter((p) => p.anyPicked);
-    const tree = Data.el("div", { className: "psd-tree" },
-      Data.el("div", { className: "psd-row" }, Data.el("strong", { text: "03.수정" }), Data.el("span", { className: "psd-tag", text: `${picked.length}개 확정 패치 · 크롭 밖 무변형` })),
-    );
-    picked.forEach((p, idx) => {
-      tree.append(Data.el("div", { className: "psd-row indent-1" },
-        `${String(idx + 1).padStart(2, "0")}_${p.name}`,
-        Data.el("span", { className: "psd-tag star", text: "그룹 마스크 · Smart Object" }),
-      ));
-    });
-    tree.append(
-      Data.el("div", { className: "psd-row" }, Data.el("strong", { text: "02.영역가이드" }), Data.el("span", { className: "psd-tag", text: "숨김 · 재편집용" })),
-      Data.el("div", { className: "psd-row" }, Data.el("strong", { text: "00.원본_Base" }), Data.el("span", { className: "psd-tag", text: "원본 100% 보존" })),
+    const FORGE_NO_BASE_MSG = "베이스 없이 내보낸 PSD는 Forge 자료에 저장할 수 없습니다 — 베이스를 포함해 Export 한 뒤 저장해 주세요.";
+
+    const readServerPatchOnly = () => {
+      const exp = Store.state.P && Store.state.P.settings && !Store.state.P.error
+        ? Store.state.P.settings.export : null;
+      return !!(exp && exp.include_base === false);
+    };
+
+    let patchOnly = readServerPatchOnly();
+    let savingExportOpt = false;
+    let confirming409 = false;
+    let loadingPipeline = false;
+    let modalClosed = false;
+    let exportOptChangedInModal = false;
+
+    const chkPatchOnly = Data.el("input", { type: "checkbox", id: "exp-patch-only-chk" });
+    chkPatchOnly.checked = patchOnly;
+    const optHint = Data.el("div", { className: "export-opt-hint", id: "exp-patch-only-hint" });
+    const forgeHint = Data.el("div", { className: "export-warn-hint hidden", id: "exp-forge-save-hint" });
+    const optBox = Data.el("div", { className: "export-opt-box" },
+      Data.el("label", { className: "chk-inline" },
+        chkPatchOnly,
+        Data.el("strong", { text: "패치 레이어만 내보내기" }),
+        Data.el("span", { className: "psd-tag", text: "…_patch.psd" }),
+      ),
+      optHint,
+      forgeHint,
     );
 
-    const actions = [{ label: "닫기", cls: "btn-secondary", onClick: closeModal }];
-    if (Api.can("forge_save")) {
+    const tree = Data.el("div", { className: "psd-tree", id: "exp-psd-tree" });
+
+    const syncExportModalUI = () => {
+      if (modalClosed) return;
+      const busy = savingExportOpt || loadingPipeline || confirming409;
+      chkPatchOnly.checked = patchOnly;
+      chkPatchOnly.disabled = busy || !!(Store.state.S && Store.state.S.running);
+
+      optHint.textContent = loadingPipeline
+        ? "실행 설정을 불러오는 중입니다…"
+        : savingExportOpt
+          ? "내보내기 설정을 저장하는 중입니다…"
+          : patchOnly
+            ? "평탄화 베이스 없이 투명 캔버스에 03.수정(★ 채택 후보만) 그룹만 담아 …_patch.psd로 가볍게 내보냅니다."
+            : "원본 베이스(00.원본_Base)·영역가이드(02.영역가이드)·확정 패치(03.수정)를 모두 포함한 PSD로 내보냅니다.";
+
+      tree.replaceChildren();
+      tree.append(Data.el("div", { className: "psd-row" },
+        Data.el("strong", { text: "03.수정" }),
+        Data.el("span", {
+          className: "psd-tag",
+          text: patchOnly
+            ? `${picked.length}개 확정 패치 (★만) · 투명 캔버스`
+            : `${picked.length}개 확정 패치 · 크롭 밖 무변형`,
+        }),
+      ));
+      picked.forEach((p, idx) => {
+        tree.append(Data.el("div", { className: "psd-row indent-1" },
+          `${String(idx + 1).padStart(2, "0")}_${p.name}`,
+          Data.el("span", { className: "psd-tag star", text: "그룹 마스크 · Smart Object" }),
+        ));
+      });
+      if (!patchOnly) {
+        tree.append(
+          Data.el("div", { className: "psd-row" }, Data.el("strong", { text: "02.영역가이드" }), Data.el("span", { className: "psd-tag", text: "숨김 · 재편집용" })),
+          Data.el("div", { className: "psd-row" }, Data.el("strong", { text: "00.원본_Base" }), Data.el("span", { className: "psd-tag", text: "원본 100% 보존" })),
+        );
+      }
+
       const S = Store.state.S;
-      const canSaveForge = !!(S && S.canvas && !S.running && S.export_state !== "none");
+      const lastIncl = Store.getLastExportIncludeBase(Store.state.root);
+      const noBaseBlocked = patchOnly || lastIncl === false;
+      const baseCanSaveForge = !!(S && S.canvas && !S.running && S.export_state !== "none");
+      const canSaveForge = !busy && baseCanSaveForge && !noBaseBlocked;
+
+      forgeHint.textContent = FORGE_NO_BASE_MSG;
+      forgeHint.classList.toggle("hidden", !(Api.can("forge_save") && noBaseBlocked));
+
+      const btnClose = $("btn-exp-close");
+      if (btnClose) btnClose.disabled = savingExportOpt || confirming409;
+      const mClose = $("modal-close");
+      if (mClose) mClose.disabled = savingExportOpt || confirming409;
+      const btnForge = $("btn-exp-forge-save");
+      if (btnForge) {
+        btnForge.disabled = !canSaveForge;
+        btnForge.title = noBaseBlocked
+          ? FORGE_NO_BASE_MSG
+          : (baseCanSaveForge
+            ? "합성 이미지를 Forge 내 자료에 저장"
+            : "생성 중이거나 내보낼 수 있는 합성 결과가 없을 때는 저장할 수 없습니다.");
+      }
+      // D679: Export 완료 표시(export_state)와 무관하게 설정을 바꾼 직후에도 내보내기 버튼을 누를 수 있게 유지한다
+      const btnRun = $("btn-exp-run");
+      if (btnRun) btnRun.disabled = busy;
+    };
+
+    const applyPatchOnlyToggle = async (nextChecked, allowRetry409 = true) => {
+      if (savingExportOpt || loadingPipeline || confirming409 || modalClosed) return;
+      savingExportOpt = true;
+      syncExportModalUI();
+      // KV-1 D674: 켜면 include_base=false + include_crop_outlines=false + alternates="none",
+      // 끄면 include_base=true + include_crop_outlines=true (alternates 등 나머지 값은 유지)
+      const patchObj = nextChecked
+        ? { include_base: false, include_crop_outlines: false, alternates: "none" }
+        : { include_base: true, include_crop_outlines: true };
+      const res = await Store.saveExportSettings(patchObj, { silent409: true });
+      savingExportOpt = false;
+      if (modalClosed) return;
+      if (res && res.ok) {
+        patchOnly = readServerPatchOnly();
+        exportOptChangedInModal = true;
+        syncExportModalUI();
+        return;
+      }
+      if (res && (res.status === 409 || res.conflict)) {
+        loadingPipeline = true;
+        syncExportModalUI();
+        await Store.loadPipelineAndPlan();
+        loadingPipeline = false;
+        if (modalClosed) return;
+        patchOnly = readServerPatchOnly();
+        syncExportModalUI();
+        if (allowRetry409) {
+          confirming409 = true;
+          syncExportModalUI();
+          let retryOk = false;
+          try {
+            retryOk = await Data.askDialogConfirm(
+              `다른 창에서 실행 설정이 변경되어 저장하지 못했습니다.\n최신 설정을 불러왔습니다 — 「패치 레이어만 내보내기」를 ${nextChecked ? "켜기" : "끄기"}로 다시 적용할까요?`,
+              { ok: "다시 적용", cancel: "취소" }
+            );
+          } finally {
+            confirming409 = false;
+            syncExportModalUI();
+          }
+          if (retryOk && !modalClosed) {
+            await applyPatchOnlyToggle(nextChecked, false);
+          }
+        } else {
+          Store.toast(res.error || "다른 창에서 실행 설정이 다시 변경되었습니다 — 최신 설정으로 표시합니다.", "err");
+        }
+        return;
+      }
+      patchOnly = readServerPatchOnly();
+      syncExportModalUI();
+    };
+
+    chkPatchOnly.addEventListener("change", () => {
+      applyPatchOnlyToggle(!!chkPatchOnly.checked, true);
+    });
+
+    const actions = [{ id: "btn-exp-close", label: "닫기", cls: "btn-secondary", onClick: closeModal }];
+    if (Api.can("forge_save")) {
       actions.push({
+        id: "btn-exp-forge-save",
         label: "Forge 자료함에 저장", cls: "btn-secondary",
-        disabled: !canSaveForge,
-        title: canSaveForge ? "합성 이미지를 Forge 내 자료에 저장" : "생성 중이거나 내보낼 수 있는 합성 결과가 없을 때는 저장할 수 없습니다.",
         onClick: async () => {
+          if (savingExportOpt || loadingPipeline) return;
+          if (patchOnly || Store.getLastExportIncludeBase(Store.state.root) === false) {
+            Store.toast(FORGE_NO_BASE_MSG, "err");
+            return;
+          }
           // #C08-4: v1(forge_import.js saveButton)과 동일하게 저장 전 확인 상자를 띄운다
           const ok = await Data.askDialogConfirm(
             "합성 그림을 Forge 내 자료에 저장합니다. 계속할까요?",
             { ok: "저장", cancel: "취소" }
           );
           if (!ok) return;
+          const reqRoot = Store.state.root;
           closeModal();
           try {
-            const data = await Api.saveToForge(Store.state.root);
+            const data = await Api.saveToForge(reqRoot);
             const assetName = data && data.asset && data.asset.name ? `: ${data.asset.name}` : "";
             Store.toast((data && data.already ? "이미 저장한 그림입니다" : "Forge 내 자료에 저장했습니다") + assetName, "ok");
           } catch (err) {
+            const reason = err && err.data && err.data.reason;
+            if (err && err.status === 409 && reason === "no_base") {
+              Store.setLastExportIncludeBase(reqRoot, false);
+            }
             Store.toast(`Forge 저장 실패: ${err.message}`, "err");
           }
         },
       });
     }
     actions.push({
+      id: "btn-exp-run",
       label: "PSD 생성 · 내려받기", cls: "btn-primary",
       onClick: async () => {
+        if (savingExportOpt || loadingPipeline) return;
+        const reqRoot = Store.state.root;
+        const exportedIncludeBase = !patchOnly;
+        const changedBeforeRun = exportOptChangedInModal;
         closeModal();
-        const dlUrl = Api.exportDownloadUrl(Store.state.root);
+        const dlUrl = Api.exportDownloadUrl(reqRoot);
         try {
-          const res = await Api.submitStage("export", { root: Store.state.root });
+          const res = await Api.submitStage("export", { root: reqRoot });
           if (res && res.pendingIntegration) {
-            if (dlUrl && Store.state.S && Store.state.S.export_state === "same") {
+            if (!changedBeforeRun && dlUrl && Store.state.S && Store.state.S.export_state === "same") {
               const a = document.createElement("a");
               a.href = dlUrl;
               a.download = "";
@@ -1698,7 +1846,7 @@ window.DPV2Overlays = (() => {
           }
           if (res && res.ok) {
             Store.toast("PSD 파일을 생성하는 중입니다…");
-            const waited = await Api.waitJob(Store.state.root, res.prompt_id);
+            const waited = await Api.waitJob(reqRoot, res.prompt_id);
             // #C07-2: waited.done && waited.ok 일 때만 내려받기를 시작한다(옛 PSD 오다운로드 방지)
             if (!waited || !waited.done) {
               Store.toast(
@@ -1722,13 +1870,19 @@ window.DPV2Overlays = (() => {
               Store.toast("PSD를 쓰지 않았습니다 — 내보낼 후보(★ 채택)가 없습니다.", "err");
               return;
             }
+            Store.setLastExportIncludeBase(reqRoot, exportedIncludeBase);
             if (dlUrl) {
               const a = document.createElement("a");
               a.href = dlUrl;
               a.download = "";
               a.click();
             }
-            Store.toast("PSD 내보내기를 완료했습니다.", "ok");
+            Store.toast(
+              exportedIncludeBase
+                ? "PSD 내보내기를 완료했습니다."
+                : "패치만 PSD(…_patch.psd) 내보내기를 완료했습니다.",
+              "ok"
+            );
           } else if (res) {
             Store.toast(res.error || res.message || res.reason || "PSD 내보내기를 시작하지 못했습니다.", "err");
           }
@@ -1738,14 +1892,37 @@ window.DPV2Overlays = (() => {
       },
     });
 
-    openModal({
+    const opened = openModal({
       title: "PSD 내보내기 — 레이어 구성 미리보기",
       bodyNodes: [
+        optBox,
         Data.el("div", { className: "block-label", text: "출력될 포토샵 레이어 구조" }),
         tree,
       ],
       actions,
+      canClose: () => !savingExportOpt && !confirming409,
+      onClose: () => { modalClosed = true; },
     });
+    if (!opened) return;
+    syncExportModalUI();
+
+    const curPipeRev = Store.state.P && Number.isInteger(Store.state.P.rev) ? Store.state.P.rev : null;
+    const statePipeRev = Store.state.S && Number.isInteger(Store.state.S.pipeline_rev) ? Store.state.S.pipeline_rev : null;
+    const needPipeRefresh = !Store.state.P || !Store.state.P.settings || !Store.state.P.settings.export
+      || !!Store.state.P.error || (statePipeRev !== null && curPipeRev !== statePipeRev);
+    if (needPipeRefresh && Store.state.root) {
+      loadingPipeline = true;
+      syncExportModalUI();
+      Store.loadPipelineAndPlan().then(() => {
+        loadingPipeline = false;
+        if (modalClosed) return;
+        patchOnly = readServerPatchOnly();
+        syncExportModalUI();
+      }).catch(() => {
+        loadingPipeline = false;
+        if (!modalClosed) syncExportModalUI();
+      });
+    }
   }
 
   function openPresetsModal() {
