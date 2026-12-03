@@ -18153,6 +18153,7 @@ def refs_unit():
         _r1_png(L / "d1" / "d2" / "d3" / "d4" / "e.png", img512)
         _r1_png(L / "derived" / "z.png", img512)
         _r1_png(L / "Specs" / "z.png", img512)
+        _r1_png(L / "post" / "0123456789abcdef01234567" / "out.png", img512)  # 후보정 결과 원장 — 시트 후보가 아니다
         _r1_png(L / "refs" / "r.png", img512)
         _r1_png(L / "refs" / refs.HELD_DIR / "h.png", img512)
         _r1_png(L / "refs" / "sub" / "s.png", img512)
@@ -18175,6 +18176,9 @@ def refs_unit():
         a_ = next(g for g in got if g["path"] == "00_원본/a.png")
         check(b["kind"] == "psd" and b["size"] == [300, 300] and a_["kind"] == "image" and a_["size"] == [512, 512]
               and a_["bytes"] == os.path.getsize(L / "00_원본" / "a.png"), "list_sheets 항목 {path, size, kind, bytes}(PSD 헤더)")
+        check(not any(p_.casefold().startswith("post/") for p_ in paths)
+              and (L / "post" / "0123456789abcdef01234567" / "out.png").is_file(),
+              f"list_sheets: 후보정 결과 원장 폴더(post)의 그림은 시트 후보가 아님 {paths}")
         bare = store.new_manifest("list")
         check(sorted(g["path"] for g in refs.list_sheets(lroot, bare)) == sorted(paths + ["refs/r.png", "list_DP.psd"]),
               "refs_dir·source.psd 없으면 refs 바로 아래·루트 PSD 도 시트 후보(_보류 는 '_' 폴더라 여전히 빠짐)")
@@ -18186,7 +18190,8 @@ def refs_unit():
               "sheet_check: '_' 로 시작하는 파일은 통과 · source.psd 가 없으면 루트 PSD 도 통과")
         for rel in ("../x.png", "C:/x.png", "/x.png", "", 3):
             expect_raises(lambda rel=rel: refs.sheet_check(lroot, lm, rel), f"sheet_check 형식 거절 {rel!r} → ValueError")
-        for rel in ("derived/z.png", "specs/z.png", "refs/r.png", f"refs/{refs.HELD_DIR}/h.png", "d1/d2/d3/d4/e.png", "00_원본/small.png",
+        for rel in ("derived/z.png", "specs/z.png", "post/0123456789abcdef01234567/out.png", "refs/r.png", f"refs/{refs.HELD_DIR}/h.png",
+                    "d1/d2/d3/d4/e.png", "00_원본/small.png",
                     "00_원본/x.txt", "nope.png", "bad.png", "_prep_runs/r1/p.png", "00_원본/_옛것/o.png", "d1/.cache/k.png", "list_DP.psd",
                     "LIST_dp.PSD"):
             expect_raises(lambda rel=rel: refs.sheet_check(lroot, lm, rel), f"sheet_check 목록 밖 {rel!r} → FileNotFoundError",
@@ -64890,6 +64895,7 @@ def ux_v2c_post_unit():
     srv = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_server")
     forge = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_forge")
     bd, st, fb = post.board, post.store, post.fg
+    refs_mod = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_refs")
     fixture = json.loads((PKG / "tools/fixtures/post_api.json").read_text(encoding="utf-8"))
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     out = Path(mkdtemp(prefix="v2c_post_", dir=OUT_ROOT))
@@ -65023,6 +65029,9 @@ def ux_v2c_post_unit():
         first = record(root, a)
         check(first["on"] and first["file"] == f"post/{pk}/out.png" and first["size"] == [128, 128],
               "업스케일 머리와 실제 결과 크기")
+        check(first["file"].split("/")[0] in refs_mod.SHEET_EXCLUDE
+              and not any(row["path"].startswith("post/") for row in refs_mod.list_sheets(root, st.load_manifest(root))),
+              "후보정 결과 원장 폴더는 시트 후보 목록에서 빠짐(레퍼런스 패널의 원화 시트로 뜨지 않음)")
         chain = plan(root, [a])
         check(chain[1][a]["file"] == first["file"], "연쇄 입력은 현재 파생본")
         wire.processing = True

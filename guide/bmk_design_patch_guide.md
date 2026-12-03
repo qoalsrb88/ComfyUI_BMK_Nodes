@@ -481,7 +481,7 @@ Studio 에서 시트 이미지를 열어 부품을 오리고(사각형·SAM3·�
     빨간 `연결 무시 중`(R-dir)·`refs.json 오류`.
 - **시트 열기**: 목록은 **프로젝트 폴더 안**의 png·jpg·jpeg·webp·psd·psb 입니다(경로 입력·업로드 없음). 받은 시트는 매뉴얼대로
   `<프로젝트>\00_원본\` 에 두고 [새로고침]. 폴더 깊이 3까지, 짧은 변 256 이상, 200개까지. 안 보이는 것: 프로젝트 바로 아래 파이프라인 폴더
-  (`inputs cands derived masks vlm specs layout_history refs_history`), 어느 깊이든 이름이 `_`·`.` 로 시작하는 폴더(`_보류`·`_prep_runs`·
+  (`inputs cands derived masks vlm specs layout_history refs_history post`), 어느 깊이든 이름이 `_`·`.` 로 시작하는 폴더(`_보류`·`_prep_runs`·
   `.git`), refs_dir 바로 아래(레퍼런스 자체), 작업 PSD(Import 의 psd_path). 저장에 쓴 시트는 `최근` 칩으로 맨 위에 오고 그때 영역으로 열립니다.
 - **PSD 시트**: 보이는 레이어를 합성합니다(첫 열기만 "PSD 합성 중…", 뒤로는 캐시 `derived/sheets/` 4개). 블렌드·클리핑·fx·조정 레이어처럼
   수동 합성이 다르게 그리는 요소가 있으면 Photoshop 이 저장한 병합 이미지를 씁니다 — 보이는 가이드 그룹도 들어가니 숨기고 저장하세요(콘솔

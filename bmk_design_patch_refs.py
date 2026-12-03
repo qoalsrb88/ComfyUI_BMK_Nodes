@@ -175,7 +175,8 @@ DESC_MAX = 24
 TRIM_PAD = 8
 
 SHEET_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".psd", ".psb")
-SHEET_EXCLUDE = ("inputs", "cands", "derived", "masks", "vlm", "specs", "layout_history", "refs_history")
+# post = 후보정 결과 원장(post/<키>/out.*) — 받은 결과 그림이 시트 후보로 뜨지 않게 한다.
+SHEET_EXCLUDE = ("inputs", "cands", "derived", "masks", "vlm", "specs", "layout_history", "refs_history", "post")
 SHEET_MIN_SIDE = 256
 SHEET_MAX_DEPTH = 3       # 폴더 깊이(루트 바로 아래 파일 = 0, 00_원본/psd/x.psd = 2)
 SHEET_LIST_MAX = 200
