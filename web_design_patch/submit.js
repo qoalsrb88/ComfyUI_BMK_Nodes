@@ -264,7 +264,9 @@ window.DPSubmit = (() => {
       if (rest.length) lines.push(`그 밖 ${rest.length}종 — 잡 ${sum(rest, "need")}건 · 그림 ${sum(rest, "images")}장`);
       lines.push(`합계 잡 ${run.need}건 · 그림 ${sum(groups, "images")}장`);
       for (const note of new Set(groups.map(groupNote).filter(Boolean))) lines.push(note);  // 「그 밖」에 접힌 묶음의 줄도 보인다
-      const shrink = groups.reduce((total, g) => total + groupShrink(g), 0);  // 묶음이 여럿이어도 한 줄(접힌 묶음의 몫 포함)
+      // 묶음이 여럿이어도 한 줄(접힌 묶음의 몫 포함). 값을 실은 묶음 가운데 하나라도 잘못된 값이면 합계를 믿을 수 없어 줄을 뺀다.
+      const carried = groups.filter(g => g.input_shrink !== undefined);
+      const shrink = carried.every(groupShrink) ? carried.reduce((total, g) => total + groupShrink(g), 0) : 0;
       if (shrink) lines.push(shrinkLine(shrink));
     }
     return lines;

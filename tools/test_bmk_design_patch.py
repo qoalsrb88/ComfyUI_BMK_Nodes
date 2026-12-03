@@ -63971,7 +63971,7 @@ def ux_v2b_plan_unit():
                      job(b, "k6", wide, 1), job(a, "k7", "seedream-5.5", 1, inputs=huge)])["groups"]
         check([g["model"] for g in ks] == ["seedream-5.5", wide] and "input_shrink" not in ks[0]
               and set(ks[0]) == {"model", "quality", "need", "images", "fan_out", "crops"}
-              and (ks[1]["need"], ks[1]["input_shrink"]) == (7, 2) and set(ks[1]) == set(ks[0]) | {"note", "max_size", "input_shrink"},
+              and (ks[1]["need"], ks[1].get("input_shrink")) == (7, 2) and set(ks[1]) == set(ks[0]) | {"note", "max_size", "input_shrink"},
               f"KB10 계획 묶음 — 큰 입력부터 줄일 호출 수(예산 있는 모델만 · 반복 호출마다 · 읽지 못한 입력은 세지 않음) {ks}")
         quiet = select([job(a, "k3", wide, 1, inputs=flat), job(b, "k2", wide, 1, inputs=huge[:1]), job(b, "k4", wide, 1, inputs=gone)])["groups"]
         check(len(quiet) == 1 and "input_shrink" not in quiet[0] and quiet[0]["need"] == 3,
@@ -63980,6 +63980,41 @@ def ux_v2b_plan_unit():
               and board._input_shrinks(root, job(a, "k9", wide, 1, inputs=[{"role": "ref", "file": "../outside.png", "sha": "x"}])) is False
               and board._input_shrinks(root, dict(job(a, "k10", wide, 1, inputs=huge), model="no-such-model")) is False,
               "KB10 어림은 프로젝트 밖 경로·모르는 모델에서 False(계획을 막지 않음)")
+        # 교차 리뷰: 있는 입력을 읽지 못한 어림은 기억하지 않는다(다음 조회에서 다시 읽는다) · 제출 검증은 묶음을 만들지 않는다
+        with open(os.path.join(root, "inputs", "bad.png"), "wb") as f:
+            f.write(b"not a png")
+        broken = [{"role": "ref", "file": "inputs/bad.png", "sha": "bad"}]
+        check(board._input_shrinks(root, job(a, "k11", wide, 1, inputs=broken)) is None
+              and board._input_shrinks(root, job(a, "k12", wide, 1, inputs=gone)) is False
+              and board._input_shrinks(root, job(a, "k13", wide, 1, inputs=[{"role": "ref"}])) is False,
+              "KB10 있는 파일을 읽지 못하면 None(모름) · 없는 파일·잘못된 입력 줄은 False")
+        m["jobs"] = [job(a, "k1", wide, 1, inputs=huge)]
+        store.save_manifest(root, m)
+        real_open, locked = Image.open, [True]
+
+        def flaky(fp, *args, **kwargs):
+            if locked[0] and str(fp).endswith("h1.png"):
+                raise PermissionError(13, "locked")
+            return real_open(fp, *args, **kwargs)
+
+        with patch.object(board, "_mock_active", return_value=False), patch.object(board.Image, "open", side_effect=flaky):
+            unread = []
+            held = board._run_sel(root, store.load_manifest(root), run_cfg, a, mock=False, unread=unread)
+            plan_locked = board.pipeline_plan(root, only_ids=[a], style=False)["run"]
+            locked[0] = False
+            plan_open = board.pipeline_plan(root, only_ids=[a], style=False)["run"]
+            with patch.object(board, "_input_shrinks", side_effect=AssertionError("기억한 계획은 다시 어림하지 않는다")):
+                plan_memo = board.pipeline_plan(root, only_ids=[a], style=False)["run"]
+        check(len(unread) == 1 and "input_shrink" not in held["groups"][0] and "input_shrink" not in plan_locked["groups"][0]
+              and plan_locked["hash"] == plan_open["hash"] and plan_open["groups"][0].get("input_shrink") == 1
+              and plan_memo["groups"] == plan_open["groups"],
+              f"KB10 읽지 못한 어림은 기억하지 않음 — 같은 계획을 다시 받으면 줄이 나온다 {plan_locked.get('groups')} → {plan_open.get('groups')}")
+        with patch.object(board, "_input_shrinks", side_effect=AssertionError("제출 검증은 입력을 열지 않는다")):
+            bare = board._run_sel(root, store.load_manifest(root), run_cfg, a, mock=False, groups=False)
+        whole = board._run_sel(root, store.load_manifest(root), run_cfg, a, mock=False)
+        check("groups" not in bare and bare == {k: v for k, v in whole.items() if k != "groups"} and whole["groups"][0].get("input_shrink") == 1
+              and '_run_sel(root, m, settings["run"], only, groups=False)' in Path(board.__file__).read_text(encoding="utf-8"),
+              "KB10 제출 검증은 승인 묶음을 만들지 않음(해시·건수는 같다)")
         with patch.object(board, "server_mode", return_value=False), patch.object(board, "_mock_active", return_value=True):
             select([first])
             spec = _pl_api()["routes"]["GET /pipeline/plan"]
@@ -64177,6 +64212,11 @@ await scenario("입력 축소 잡 수의 잘못된 값은 싣지 않음", () => 
     assert.deepEqual([...api.approvalLines({need: 4, groups: [gpt, { ...wide, input_shrink: bad }]}, null)].filter(l => l.startsWith("입력이 큰")), []);
   }
   assert.deepEqual([...api.approvalLines({need: 2, groups: [{ ...wide, input_shrink: 2 }]}, null)], [...plain, shrinkText(2)]);
+  // 교차 리뷰: 값을 실은 묶음 가운데 하나라도 잘못되면 부분합을 합계처럼 보이지 않는다 — 줄을 뺀다(값이 없는 묶음은 0)
+  const tail = groups => [...api.approvalLines({need: groups.reduce((n, g) => n + g.need, 0), groups}, null)].filter(l => l.startsWith("입력이 큰"));
+  assert.deepEqual(tail([{ ...wide, input_shrink: 2 }, { ...wide, need: 1, images: 1, input_shrink: "1" }]), []);
+  assert.deepEqual(tail([{ ...wide, input_shrink: 2 }, { ...wide, need: 1, images: 1, input_shrink: 0 }]), []);
+  assert.deepEqual(tail([gpt, { ...wide, input_shrink: 2 }, { ...wide, need: 1, images: 1 }]), [shrinkText(2)]);
   // 안내 줄(note)이 없는 묶음에 실려도 그 줄은 나온다 · 예산이 없는 모델의 묶음은 서버가 싣지 않는다(실리면 같은 규칙으로 센다)
   assert.deepEqual([...api.approvalLines({need: 2, groups: [{ ...wide, note: undefined, input_shrink: 1 }]}, null)], [...plain.slice(0, 4), shrinkText(1)]);
   return api.approvalLines({need: 2}, { model: gpt.model, n: 2 }).every(l => !l.startsWith("입력이 큰"));
