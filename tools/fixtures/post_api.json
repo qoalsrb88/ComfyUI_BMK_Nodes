@@ -136,6 +136,7 @@
         {
           "key": "h_00000000c0a1",
           "crop": "001_alpha · A",
+          "n": 1,
           "state": "new",
           "post_key": "bbbbbbbbbbbbbbbbbbbbbbbb",
           "attempt": 1,
@@ -143,6 +144,9 @@
             64,
             64
           ],
+          "input": {
+            "kind": "orig"
+          },
           "out": [
             128,
             128

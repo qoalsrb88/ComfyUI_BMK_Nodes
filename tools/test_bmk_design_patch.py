@@ -65577,6 +65577,16 @@ def ux_v2c_post_unit():
                 ex = fixture["plan"]["response"]
                 check(preview.keys() == ex.keys() and preview["items"][0].keys() == ex["items"][0].keys()
                       and preview["model"] == ex["model"] and preview["counts"] == ex["counts"], "계획 정본")
+                check(preview["items"][0]["input"] == {"kind": "orig"} == ex["items"][0]["input"],
+                      "계획 항목의 입력 출처: 파생본이 없으면 원본")
+                doc = st.load_manifest(root)
+                numbers = {}
+                for cand_row in doc["candidates"]:  # 화면의 후보 번호 = 타깃 안 등록 순서(board state 의 n 과 같은 셈)
+                    slot = (cand_row["crop_id"], cand_row["tid"])
+                    numbers[cand_row["key"]] = sum(1 for k, v in numbers.items() if v[0] == slot) + 1
+                    numbers[cand_row["key"]] = (slot, numbers[cand_row["key"]])
+                check(all(item["n"] == numbers[item["key"]][1] and type(item["n"]) is int for item in preview["items"])
+                      and type(ex["items"][0]["n"]) is int, "계획 항목의 후보 번호 = 타깃 안 등록 순서")
                 for bad in (dict(expect=preview["expect"]), dict(expect="old", approve=preview["hash"]),
                             dict(expect=preview["expect"], approve="wrong")):
                     before = list(wire.calls)
@@ -65637,8 +65647,15 @@ def ux_v2c_post_unit():
                 image = await call(app, "img", query)
                 check(image.content_type == fixture["img"]["response"]["content_type"] and image.body == wire.results[
                       "job_" + wire.submits[-1]["request_id"]], "그림 실제 MIME·받은 바이트 그대로")
+                on_plan = plan(root, [a])[0]
                 changed = await call(app, "set", dict(root_query, key=a, seen=head["at"], op="off"))
                 check(changed.keys() == fixture["set"]["response"].keys() and not changed["post"]["on"], "set 응답 정본")
+                off_plan = plan(root, [a])[0]
+                check(on_plan["items"][0]["input"] == {"kind": "post", "label": head["label"]}
+                      and on_plan["items"][0]["input"]["label"].startswith("업스케일 · ")
+                      and off_plan["items"][0]["input"] == {"kind": "orig"}
+                      and on_plan["items"][0]["in"] != off_plan["items"][0]["in"],
+                      "계획 항목의 입력 출처: 켜진 파생본이면 그 라벨, 눈을 끄면 원본(입력 크기도 따라 바뀜)")
                 check((await call(app, "img", query, 409))["reason"] == "stale"
                       and (await call(app, "set", dict(root_query, key=a, seen=head["at"], op="on"), 409))["reason"] == "changed",
                       "오래된 img 서명과 seen")
@@ -65764,7 +65781,8 @@ function plan(tool = up, states = ["new"], external = tool === up) {
   const counts = { new: 0, reuse: 0, recover: 0, blocked: 0 };
   const items = states.map((state, i) => {
     counts[state]++;
-    return { key: "r_" + i, crop: "패치 " + i, state, why: state === "blocked" ? why : null };
+    return { key: "r_" + i, crop: "패치 " + i, n: i + 1, state, why: state === "blocked" ? why : null, in: [64 + i, 128],
+      input: i % 2 ? { kind: "post", label: "업스케일 · PiD 1.5 업스케일 ×2" } : { kind: "orig" } };
   });
   return { ok: true, tool, expect: "418:3fa9c1d2e4b7", hash: counts.new ? "a1b2c3d4e5f6" : "", counts, items,
     model: tool === up ? { id: "magnific_v2", name: "Magnific Precision V2", external } : { id: "RMBG-2.0", name: "RMBG 2.0", external },
@@ -65802,7 +65820,10 @@ await test("승인 문구 조합", () => {
     const states = ["new", "new", ...["reuse", "recover", "blocked"].filter((_, i) => mask & (1 << i))];
     const lines = ["Forge 로 후보정 2건을 요청합니다. 사내 사용량이 잡힙니다.",
       (tool === up ? "업스케일 — Magnific Precision V2 · ×2 · 그림 2장" : "배경 제거 — RMBG 2.0 · 그림 2장")
-        + (external ? " · 외부 유료 공급자" : "")];
+        + (external ? " · 외부 유료 공급자" : ""),
+      // 사용량이 잡히는 그림(new)만, 계획 순서대로 — 무엇에 · 어떤 입력으로
+      "대상: 패치 0 · 후보 #1 — 입력 원본 64×128",
+      "대상: 패치 1 · 후보 #2 — 입력 후보정 결과(업스케일 · PiD 1.5 업스케일 ×2) 65×128"];
     if (mask & 1) lines.push("이미 받은 결과 1건은 다시 요청하지 않습니다.");
     if (mask & 2) lines.push("결과만 다시 받기 1건(추가 요청 없음)");
     if (mask & 4) lines.push("할 수 없는 그림 1장은 건너뜁니다.");
@@ -65812,7 +65833,12 @@ await test("승인 문구 조합", () => {
 await test("깨진 계획은 승인·제출 불가", async () => {
   for (const breakPlan of [p => p.counts.new++, p => p.counts.reuse = 0.5, p => p.counts.blocked = -1,
     p => p.model.name = " ", p => delete p.model.external, p => p.opts.scale = 0, p => p.items[0].state = "other",
-    p => p.hash = "", p => p.expect = "", p => delete p.model.id]) {
+    p => p.hash = "", p => p.expect = "", p => delete p.model.id,
+    // 사용량이 잡히는 그림의 대상·입력을 보일 수 없는 계획(옛 서버 포함)
+    p => delete p.items[0].input, p => p.items[0].input = { kind: "other" }, p => p.items[0].input = { kind: "post" },
+    p => p.items[0].input = { kind: "post", label: " " }, p => delete p.items[0].in, p => p.items[0].in = [64],
+    p => p.items[0].in = [64, 0], p => p.items[0].in = ["64", 128], p => p.items[0].in = [64.5, 128],
+    p => delete p.items[0].n, p => p.items[0].n = 0, p => p.items[0].n = "1", p => p.items[0].n = 1.5]) {
     const p = plan(); breakPlan(p);
     const s = studio(p); assert.equal(s.api.postLines(p), null);
     assert.equal((await s.pay()).reason, "plan_error"); eq(s.opened, []); eq(s.runs(), []);
@@ -65836,6 +65862,22 @@ for (const tool of [up, bg]) await test(tool + " 신뢰 클릭·계획 재조회
   const query = { root, tool, keys: keys.join(","), ...(tool === up ? { model: "magnific_v2", scale: "2" } : { offset: "0", blur: "3" }) };
   for (const c of s.plans()) eq(c.query, query);
   eq(s.runs()[0].body, { root, tool, keys, ...options[tool], expect: p.expect, approve: p.hash });
+});
+// 해시·expect·유료 건수가 같아도 승인 상자에 보인 대상·입력이 재조회에서 달라졌으면 보내지 않는다
+for (const [name, change] of [
+  ["입력 출처가 원본으로 바뀜", p => p.items[1].input = { kind: "orig" }],
+  ["입력 크기가 바뀜", p => p.items[0].in = [32, 128]],
+  ["같은 타깃의 다른 후보로 바뀜", p => p.items[0].n = 7],
+  ["유료 대상이 다른 항목으로 옮겨 감", p => { p.items[0].state = "blocked"; p.items[0].why = why; p.items[2].state = "new";
+    p.counts = { new: 2, reuse: 0, recover: 0, blocked: 1 }; }],
+]) await test("승인 뒤 재조회: " + name + " → stale · 제출 0", async () => {
+  const p = plan(up, ["new", "new", "reuse"]), changed = structuredClone(p); change(changed);
+  assert.equal(changed.hash, p.hash); assert.equal(changed.expect, p.expect); assert.equal(changed.counts.new, p.counts.new);
+  assert.notDeepEqual(studio(changed).api.postLines(changed), null);
+  const s = studio(p, { second: reply(changed) }), paid = s.pay(); await flush();
+  s.click(true);
+  const result = await paid;
+  assert.equal(result.ok, false); assert.equal(result.reason, "stale"); eq(s.runs(), []); assert.equal(s.plans().length, 2);
 });
 for (const [tool, extra, query] of [
   [up, { model: "requested", scale: 4 }, { model: "requested", scale: "4" }],
