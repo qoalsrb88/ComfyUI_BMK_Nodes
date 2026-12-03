@@ -3579,20 +3579,26 @@ window.DPV2Inspector = (() => {
         return;
       }
       const f = Store.getCandidateFilters(p, cand);
+      const reqRoot = Store.state.root;
       try {
         let prev = null;
         if (Store.state.mask && Store.state.mask.key === cand.key) {
           // BL-27: 열린 세션의 adjust 가 null 로 초기화된 경우에도 그대로 빈 값(seen="")으로 사용한다
           prev = Store.state.mask.adjust || {};
         } else {
-          const info = await Api.getMask(Store.state.root, cand.key);
+          const info = await Api.getMask(reqRoot, cand.key);
           prev = (info && info.adjust) || {};
         }
         prev = prev || {};
-        // BL-23: 브러시 세션을 연 채 축을 처음 고친 시점의 adjust.at 을 seen 으로 써서 다른 창의 변형을 충돌 없이 덮지 않는다
-        const seen = typeof f._adjustSeenAt === "string" ? f._adjustSeenAt : (prev.at || "");
+        // BL-23 · BL-37 ②: 브러시 세션을 연 채 축을 처음 고친 시점의 adjust.at 과 그 판의 기준 값(_adjustBase)을 함께 써서,
+        // 다른 창의 변형을 충돌 없이 덮거나 늦은 GET mask 응답의 옛 값으로 안 고친 축을 덮는 일을 차단한다
+        const hasPinnedSeen = typeof f._adjustSeenAt === "string";
+        const seen = hasPinnedSeen ? f._adjustSeenAt : (prev.at || "");
+        const base = (hasPinnedSeen && f._adjustBase && typeof f._adjustBase === "object")
+          ? f._adjustBase
+          : prev;
         // #C24-4 · #C24-5 (D614 · §10.3-4·5):
-        //   ① 전체 페더는 mask/stack edge.feather 로 가므로 mask/adjust 의 blur 는 저장된 prev.blur 를 그대로 돌려보낸다.
+        //   ① 전체 페더는 mask/stack edge.feather 로 가므로 mask/adjust 의 blur 는 기준 판의 blur 를 그대로 돌려보낸다.
         //   ② 변형 눈 끄기(transformEnabled=false)는 mask/stack off:["transform"] 으로 다루므로,
         //      변형 저장 시 0 / 1.0 으로 값을 덮어쓰지 않고 사용자가 입력한 축(_touched)만 전송한다.
         const touched = f._touched || {};
@@ -3602,12 +3608,12 @@ window.DPV2Inspector = (() => {
         const scaleChanged = !!touched.scale;
         const scaleVal = Math.max(0.1, Math.min(4.0, (Number(f.scale) || 100) / 100));
 
-        const blurVal = typeof prev.blur === "number" ? prev.blur : 0;
-        const dxVal = dxChanged ? Number(f.dx || 0) : (typeof prev.dx === "number" ? prev.dx : 0);
-        const dyVal = dyChanged ? Number(f.dy || 0) : (typeof prev.dy === "number" ? prev.dy : 0);
-        const rotVal = rotChanged ? Number(f.rot || 0) : (typeof prev.rot === "number" ? prev.rot : 0);
-        const sxVal = scaleChanged ? scaleVal : (typeof prev.sx === "number" ? prev.sx : 1.0);
-        const syVal = scaleChanged ? scaleVal : (typeof prev.sy === "number" ? prev.sy : 1.0);
+        const blurVal = typeof base.blur === "number" ? base.blur : 0;
+        const dxVal = dxChanged ? Number(f.dx || 0) : (typeof base.dx === "number" ? base.dx : 0);
+        const dyVal = dyChanged ? Number(f.dy || 0) : (typeof base.dy === "number" ? base.dy : 0);
+        const rotVal = rotChanged ? Number(f.rot || 0) : (typeof base.rot === "number" ? base.rot : 0);
+        const sxVal = scaleChanged ? scaleVal : (typeof base.sx === "number" ? base.sx : 1.0);
+        const syVal = scaleChanged ? scaleVal : (typeof base.sy === "number" ? base.sy : 1.0);
         // #C18-6②: 서버 응답을 기다리는 사이 사용자가 만진 축은 응답으로 덮지 않도록 전송 직전 UI 값을 기록한다
         const sentSnapshot = {
           dx: f.dx,
@@ -3616,31 +3622,28 @@ window.DPV2Inspector = (() => {
           scale: f.scale,
         };
 
-        const res = await Api.adjustMask(Store.state.root, {
+        const res = await Api.adjustMask(reqRoot, {
           key: cand.key,
           op: "set",
           seen,
           blur: blurVal,
-          invert: !!prev.invert,
+          invert: !!base.invert,
           dx: dxVal,
           dy: dyVal,
           rot: rotVal,
           sx: sxVal,
           sy: syVal,
-          flip_h: !!prev.flip_h,
-          flip_v: !!prev.flip_v,
+          flip_h: !!base.flip_h,
+          flip_v: !!base.flip_v,
         });
+        if (Store.state.root !== reqRoot) return;
         const appliedAdj = (res && res.adjust && typeof res.adjust === "object")
           ? res.adjust
           : { blur: blurVal, dx: dxVal, dy: dyVal, rot: rotVal, sx: sxVal, sy: syVal };
         // #C15-6 · #C18-6②: 보낼 때의 값과 같은 축만 서버 응답값으로 맞추고 _touched 를 해제한다
         Store.syncCandidateFiltersFromAdjust(p.id, cand.key, appliedAdj, sentSnapshot);
-        const stackEntry = Store.getMaskStackState(cand.key);
-        if (stackEntry && res && ("adjust" in res)) {
-          stackEntry.adjust = res.adjust || null;
-        }
-        if (Store.state.mask && Store.state.mask.key === cand.key && res && ("adjust" in res)) {
-          Store.state.mask.adjust = res.adjust || null;
+        if (res && ("adjust" in res)) {
+          Store.applyMaskAdjustResult(cand.key, res.adjust || null);
         }
         Store.emit("filters");
         renderInspector();
@@ -3655,12 +3658,13 @@ window.DPV2Inspector = (() => {
         Store.toast(`변형 적용 실패: ${err.message}`, "err");
         if (err && err.status === 409) {
           delete f._adjustSeenAt;
+          delete f._adjustBase;
           Store.loadMaskStack(p.id, cand.key, true).then(() => renderInspector()).catch(() => {});
         }
       }
     });
 
-    // BL-20: 구 판 전체 페더가 저장해 둔 잔여 후보 블러(adjust.blur > 0)를 0으로 지운다(변형 값은 그대로 유지)
+    // BL-20 · BL-37 ①: 구 판 전체 페더가 저장해 둔 잔여 후보 블러(adjust.blur > 0)를 0으로 지운다(변형 값은 그대로 유지)
     const btnClearBlur = $("btn-rt-clear-blur");
     let clearBlurBusy = false;
     if (btnClearBlur) btnClearBlur.addEventListener("click", async () => {
@@ -3670,17 +3674,18 @@ window.DPV2Inspector = (() => {
       if (!p || !cand || !Store.isCandidatePicked(p, cand)) return;
       clearBlurBusy = true;
       btnClearBlur.disabled = true;
+      const reqRoot = Store.state.root;
       try {
         let prev = null;
         if (Store.state.mask && Store.state.mask.key === cand.key) {
           prev = Store.state.mask.adjust || {};
         } else {
-          const info = await Api.getMask(Store.state.root, cand.key);
+          const info = await Api.getMask(reqRoot, cand.key);
           prev = (info && info.adjust) || {};
         }
         prev = prev || {};
         const seen = prev.at || "";
-        const res = await Api.adjustMask(Store.state.root, {
+        const res = await Api.adjustMask(reqRoot, {
           key: cand.key,
           op: "set",
           seen,
@@ -3694,16 +3699,17 @@ window.DPV2Inspector = (() => {
           flip_h: !!prev.flip_h,
           flip_v: !!prev.flip_v,
         });
-        const stackEntry = Store.getMaskStackState(cand.key);
-        if (stackEntry && res && ("adjust" in res)) {
-          stackEntry.adjust = res.adjust || null;
-        }
-        if (Store.state.mask && Store.state.mask.key === cand.key && res && ("adjust" in res)) {
-          Store.state.mask.adjust = res.adjust || null;
+        if (Store.state.root !== reqRoot) return;
+        if (res && ("adjust" in res)) {
+          Store.applyMaskAdjustResult(cand.key, res.adjust || null);
         }
         const f = Store.getCandidateFilters(p, cand);
-        if (typeof f._adjustSeenAt === "string" && res && res.adjust && typeof res.adjust.at === "string") {
+        // BL-37 ①: 보낸 seen 이 초안에 고정해 둔 _adjustSeenAt 과 일치할 때만 새 at 과 기준 스냅샷을 갱신한다
+        // (다른 창이 변형을 저장해 seen !== _adjustSeenAt 이면 고정 seen 을 유지해 이어지는 변형 저장이 409 충돌을 감지하게 한다)
+        if (typeof f._adjustSeenAt === "string" && seen === f._adjustSeenAt
+            && res && res.adjust && typeof res.adjust.at === "string") {
           f._adjustSeenAt = res.adjust.at;
+          f._adjustBase = Store.snapshotAdjustBase(res.adjust);
         }
         Store.emit("filters");
         renderInspector();
