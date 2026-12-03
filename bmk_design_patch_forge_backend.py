@@ -4,7 +4,8 @@ async request(job, input_paths, call_id) · async download(url, ctx))을 Forge �
 로컬판(ComfyUI 안)은 이 모듈을 import 하지 않는다 — runner.make_backend 가 서버 모드 + forge 일 때만 늦게 부른다.
 유료 실행 함수(runner._billable 등)의 본문은 바꾸지 않는다. Forge 고유 기록은 원장 파일이 아니라 사이드카에 둔다:
 
-  cands/<cell_key>/r<rep>.forge.json   {"schema": "dp-forge/1", "requests": [{"id", "attempt", "state", "job_id"?, "time"}…],
+  cands/<cell_key>/r<rep>.forge.json   {"schema": "dp-forge/1", "requests": [{"id", "attempt", "state", "job_id"?, "time",
+                                         "inputs_reduced"?: [{"index", "from": [w, h], "to": [w, h]}…]}…],
                                          "job_id", "result_ids", "prompt_changed": [슬롯별 bool], "prompt_used": [슬롯별 글 또는 null]}
   cands/_forge.json                    {"schema": "dp-forge-project/1", "nonce": 12hex}   (프로젝트마다 한 번, 배타 생성)
 
@@ -235,18 +236,41 @@ def blocked_reason(job: dict) -> str | None:
     return why or models.size_problem(model.name, job.get("size"), job.get("opts"))
 
 
-def encode_inputs(input_paths: list[str]) -> list[bytes]:
-    """입력 파일 → PNG 바이트(순서 유지). RGB 변환 → 총 픽셀이 2048² 를 넘을 때만 축소. torch 를 쓰지 않는다."""
-    images = []
+def _png_within(path, max_pixels: int):
+    """입력 파일(경로 또는 읽을 수 있는 버퍼) → RGB 로 바꾸고 화소 상한을 넘을 때만 줄인 PNG → (바이트, 보낸 크기 (w, h))."""
+    if hasattr(path, "seek"):
+        path.seek(0)
+    with Image.open(path) as source:
+        im = source.convert("RGB")
+    if im.width * im.height > max_pixels:
+        scale = math.sqrt(max_pixels / (im.width * im.height))
+        im = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue(), im.size
+
+
+def encode_inputs(input_paths: list[str], model: str | None = None, reduced: list | None = None) -> list[bytes]:
+    """입력 파일 → PNG 바이트(순서 유지). RGB 변환 → 총 픽셀이 그 모델의 입력 상한(기본 2048²)을 넘을 때만 축소. torch 를 쓰지 않는다.
+
+    model 을 주지 않으면 상한은 runner.MAX_INPUT_PIXELS 다. 표의 입력 상한이 기본값이고 입력 예산이 없는 모델(KV-1 전의 모델 전부)은
+    model 을 주어도 바이트가 같다. 입력 예산이 있는 모델(models.input_budget)은 인코딩한 합계가 예산을 넘으면 큰 입력부터 한 단계씩
+    더 줄인다 — 고르는 순서와 바닥(2048²)은 models.shrink_pick·shrink_target 이 정한다. 예산 때문에 더 줄인 입력은 reduced(주었을 때)에
+    {"index", "from": [w, h], "to": [w, h]}(from = 입력 상한만 적용한 크기)로 적는다."""
+    cap = models.input_pixel_cap(model) if model is not None else runner.MAX_INPUT_PIXELS
+    images, sizes = [], []
     for path in input_paths:
-        with Image.open(path) as source:
-            im = source.convert("RGB")
-        if im.width * im.height > runner.MAX_INPUT_PIXELS:
-            scale = math.sqrt(runner.MAX_INPUT_PIXELS / (im.width * im.height))
-            im = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        im.save(buf, "PNG")
-        images.append(buf.getvalue())
+        data, size = _png_within(path, cap)
+        images.append(data)
+        sizes.append(size)
+    first = list(sizes)
+    while model is not None:
+        pick = models.shrink_pick(model, [(w * h, len(data)) for (w, h), data in zip(sizes, images)])
+        if pick is None:
+            break
+        images[pick], sizes[pick] = _png_within(input_paths[pick], models.shrink_target(sizes[pick][0] * sizes[pick][1]))
+    if reduced is not None:
+        reduced.extend({"index": i, "from": list(first[i]), "to": list(sizes[i])} for i in range(len(sizes)) if sizes[i] != first[i])
     return images
 
 
@@ -278,15 +302,15 @@ def build_request(job: dict, images: list[bytes], *, organization_id: str, reque
     return body
 
 
-def _encode_ideogram_inputs(input_paths, size):
+def _encode_ideogram_inputs(input_paths, size, model=None, reduced=None):
     if not input_paths:
-        return encode_inputs(input_paths)
+        return encode_inputs(input_paths, model, reduced)
     with Image.open(input_paths[0]) as source:
         target = source.convert("RGB").resize(tuple(size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     target.save(buf, "PNG")
     buf.seek(0)
-    return encode_inputs([buf, *input_paths[1:]])
+    return encode_inputs([buf, *input_paths[1:]], model, reduced)
 
 
 def _is_overload(exc):
@@ -534,8 +558,12 @@ class ForgeBackend:
                         "data": [{"slot": i, "kind": "url", "url": f"{URL_SCHEME}{job_id}/{i}"} for i in range(job["n"])]})
                 else:
                     phase = "encode"
-                    images = (await asyncio.to_thread(_encode_ideogram_inputs, input_paths, job["size"])
-                              if model.kind == "ideogram" else await asyncio.to_thread(encode_inputs, input_paths))
+                    reduced = []
+                    images = (await asyncio.to_thread(_encode_ideogram_inputs, input_paths, job["size"], job["model"], reduced)
+                              if model.kind == "ideogram"
+                              else await asyncio.to_thread(encode_inputs, input_paths, job["model"], reduced))
+                    if reduced:  # 입력 예산 때문에 더 줄여 보낸 입력(KV-1 D689) — 예산이 있는 모델에서만 생긴다
+                        last["inputs_reduced"] = reduced
                     body = build_request(job, images, organization_id=self._ctx["organization_id"], request_id=last["id"],
                                          prompt_autopilot=self._ctx["options"]["prompt_autopilot"])
                     phase, sent = "request", True

@@ -510,13 +510,14 @@
       "gpt-image-2.5-sunburst": "gpt_image_25_sunburst",
       "gpt-image-2.5-flare": "gpt_image_25_flare",
       "seedream-5.5": "seedream_5_5",
+      "seedream-5.5-4k": "seedream_5_5",
       "ideogram-4.5": "ideogram_4_5",
       "nano-banana-2.1": "gemini-nano-banana-2.1",
       "nano-banana-2": "gemini_flash2",
       "nano-banana-pro": "gemini3"
     },
     "limits": {
-      "_comment": "max_inputs = 입력 그림 상한(타깃 포함 — 서버 목록의 max_input_images 와 이 값 가운데 작은 쪽), max_n = 장 수 상한, fan_out = 서버가 장마다 공급자를 따로 부름, area = 요청 크기의 화소 수 창, max_ratio = 긴 변/짧은 변 상한. 장마다 따로 부르는 모델의 max_n 은 동시 호출 상한(8)을 넘지 않는다 — 서버 자체는 16장까지 받는다.",
+      "_comment": "max_inputs = 입력 그림 상한(타깃 포함 — 서버 목록의 max_input_images 와 이 값 가운데 작은 쪽), max_n = 장 수 상한, fan_out = 서버가 장마다 공급자를 따로 부름, area = 요청 크기의 화소 수 창, max_ratio = 긴 변/짧은 변 상한. 장마다 따로 부르는 모델의 max_n 은 동시 호출 상한(8)을 넘지 않는다 — 서버 자체는 16장까지 받는다. server_area = 서버 자체가 받는 화소 수 창(area 는 스튜디오가 그 모델 항목으로 요청하는 창 — 같은 서버 모델을 두 항목이 나눠 쓸 때 다르다). seedream-5.5-4k 는 seedream-5.5 와 같은 서버 모델의 4K 창이다(요청·오류 모양은 같고 image_size 만 크다).",
       "seedream-5.5": {
         "max_inputs": 10,
         "max_n": 8,
@@ -527,7 +528,27 @@
           4624220
         ],
         "max_ratio": 16,
-        "min_side": 512
+        "min_side": 512,
+        "server_area": [
+          921600,
+          8294400
+        ]
+      },
+      "seedream-5.5-4k": {
+        "max_inputs": 10,
+        "max_n": 8,
+        "fan_out": true,
+        "qualities": [],
+        "area": [
+          921600,
+          8294400
+        ],
+        "max_ratio": 16,
+        "min_side": 512,
+        "server_area": [
+          921600,
+          8294400
+        ]
       },
       "ideogram-4.5": {
         "max_inputs": 5,
@@ -689,6 +710,54 @@
           "checkpoint": "seedream_5_5",
           "prompt": "프롬프트 원문 그대로",
           "image_size": "2048x1536",
+          "num_outputs": 2,
+          "input_images": [
+            [
+              "data:image/png;base64,iVBORw0KGgo=",
+              "data:image/png;base64,iVBORw0KGgo="
+            ]
+          ],
+          "organization_id": "org1",
+          "request_id": "dp-0a1b2c3d4e5f-0123456789abcdef01234567_r1-a1",
+          "prompt_autopilot": false
+        },
+        "never": [
+          "mask_image",
+          "template_id",
+          "positive_prompt_prefix",
+          "positive_prompt_suffix",
+          "trigger_words",
+          "width",
+          "height",
+          "seed",
+          "aspect_ratio",
+          "input_image_references",
+          "quality",
+          "background",
+          "moderation",
+          "complexity",
+          "size",
+          "ideogram",
+          "watermark",
+          "guidance_scale",
+          "sequential_image_generation",
+          "max_images"
+        ],
+        "errors": {
+          "_comment": "서버가 재시도 가능한 실패(error_category 가 user 가 아님)로 돌려주지만 같은 요청을 다시 보내도 같은 결과인 문구 — 재시도하지 않는 실패로 본다.",
+          "input": [
+            "Seedream 크기는",
+            "Seedream 배경 옵션이 올바르지 않습니다",
+            "Seedream 이미지 생성·편집에는 프롬프트를 입력해 주세요"
+          ]
+        }
+      },
+      "seedream-5.5-4k": {
+        "_comment": "seedream-5.5 와 같은 서버 모델(checkpoint 가 같다)의 4K 창 — 요청 키·금지 키·오류 문구가 같고 image_size 만 8,294,400 화소까지 간다. 서버는 checkpoint 로만 구분하므로 이 항목의 요청도 seedream-5.5 의 규칙으로 처리된다.",
+        "request": {
+          "checkpoint": "seedream_5_5",
+          "prompt": "프롬프트 원문 그대로",
+          "image_size": "3840x2160",
           "num_outputs": 2,
           "input_images": [
             [

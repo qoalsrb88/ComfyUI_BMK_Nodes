@@ -2207,6 +2207,15 @@ class BMKDesignPatchPrepare:
                 else:
                     job.pop("opts", None)
                 crop_jobs.append(job)
+                if models.get(crop_model) is not None and models.get(crop_model).input_budget is not None:
+                    # KV-1 D689: 입력 예산이 있는 모델만 — 이 작업의 입력 파일 크기로 보낼 크기를 어림해 넘으면 반영 보고에 알린다
+                    sized = []
+                    for p in v["images"]:
+                        with Image.open(p) as im:
+                            sized.append((im.width * im.height, os.path.getsize(p)))
+                    note = models.input_budget_note(crop_model, sized)
+                    if note and note not in spec["warnings"]:
+                        spec["warnings"].append(note)
             jobs += crop_jobs
             for wmsg in spec["warnings"] + [f"스펙 점검: {p}" for p in probs]:
                 warn_lines.append(f"  {crop['id']} {crop['name']}: {wmsg}")

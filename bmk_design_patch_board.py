@@ -6134,10 +6134,17 @@ def _approval_groups(entries: list) -> list[dict]:
                 group["complexity"] = complexity
             if model and model.opts:
                 group["opts"] = {k: opts[k] for k in ("image_size", "thinking_level") if k in opts}
+            if model and model.usage_note:  # KV-1 D693: 승인 상자가 덧붙일 한 줄 — 이 줄이 있는 모델은 요청 크기(max_size)도 싣는다
+                group["note"] = model.usage_note
             groups[key] = (group, set())
         group, crops = groups[key]
         group["need"] += 1
         group["images"] += e["n"]
+        if model and model.usage_note:
+            size = job.get("size")
+            if (isinstance(size, (list, tuple)) and len(size) == 2 and all(type(side) is int and side > 0 for side in size)
+                    and size[0] * size[1] > math.prod(group.get("max_size", (0, 0)))):
+                group["max_size"] = [size[0], size[1]]
         crops.add(e["crop_id"])
     order = {name: i for i, name in enumerate(models.MODELS)}
     return sorted((dict(group, crops=len(crops)) for group, crops in groups.values()),
