@@ -84,16 +84,27 @@ def parse_catalog(data) -> dict:
     if not isinstance(data, dict) or not isinstance(data.get("models"), list):
         raise ForgeError("unreachable", kind="format")
     result = {}
+    by_id = []
     for row in data["models"]:
         if not isinstance(row, dict):
             continue
+        identifier = row.get("id")
+        if not isinstance(identifier, str) or not identifier.strip():
+            identifier = None
         checkpoint = row.get("checkpoint")
         if not isinstance(checkpoint, str) or not checkpoint.strip():
-            checkpoint = row.get("id")
-        if not isinstance(checkpoint, str) or not checkpoint.strip():
+            checkpoint = identifier
+        if checkpoint is None:
             continue
         limit = row.get("max_input_images")
-        result[checkpoint] = limit if type(limit) is int and limit > 0 else None
+        limit = limit if type(limit) is int and limit > 0 else None
+        result[checkpoint] = limit
+        if identifier is not None:
+            by_id.append((identifier, limit))
+    # 생성 서버는 요청의 checkpoint 를 모델 id 로도 찾는다 — 행의 checkpoint 가 파일 경로인 모델(업스케일 등)을
+    # id 로 부를 수 있게 id 도 키로 싣는다. 위에서 정해진 키와 값은 바꾸지 않는다(같은 이름이면 checkpoint 쪽이 남는다).
+    for identifier, limit in by_id:
+        result.setdefault(identifier, limit)
     return result
 
 

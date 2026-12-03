@@ -1061,7 +1061,7 @@
             "name": "PiD 1.5 업스케일",
             "architecture": "upscale",
             "backend": "comfyui",
-            "checkpoint": null,
+            "checkpoint": "upscale/pid_upscale_dev.safetensors",
             "max_input_images": null,
             "supported_modes": [
               "upscale"
