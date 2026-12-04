@@ -955,7 +955,7 @@ window.DPV2Canvas = (() => {
 
   function paintMaskAt(pt, isErase) {
     const ms = Store.state.mask;
-    if (!ms) return;
+    if (!ms || ms.reopening) return;
     const [wx1, wy1] = ms.win;
     const cx = pt.x - wx1, cy = pt.y - wy1;
     const rad = Math.max(2, ms.brushSize / 2);
@@ -1139,6 +1139,10 @@ window.DPV2Canvas = (() => {
             if (Store.state.mask && !Store.state.mask.dirty) Store.closeMaskSession();
             Store.toast("후보가 생성된 영역을 먼저 선택한 뒤 브러시를 사용해 주세요.");
           }
+          return;
+        }
+        if (Store.state.mask.reopening) {
+          Store.toast("변형에 맞춰 마스크 편집 창을 다시 여는 중입니다 — 잠시 후 다시 칠해 주세요.");
           return;
         }
         view.drag = { type: "mask" };

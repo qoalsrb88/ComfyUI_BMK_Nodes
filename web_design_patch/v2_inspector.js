@@ -1184,11 +1184,14 @@ window.DPV2Inspector = (() => {
       if (Store.state.rightTab === "retouch" && isPicked) {
         const msEntry = Store.getMaskStackState(activeCand.key);
         const curRev = Store.state.S && typeof Store.state.S.rev === "number" ? Store.state.S.rev : null;
-        // Codex #5: stack 만 저장해도 adjustRev 가 낡았으면(entry.rev = min(stackRev, adjustRev) < curRev) GET mask 를 다시 읽는다
+        // Codex #5 · BL-49 ③: stack 만 저장해도 adjustRev 가 낡았으면(entry.rev < curRev) GET mask 를 다시 읽되,
+        // 같은 S.rev 에서 서버가 계속 낮은 판 번호를 주는 비정상 상황에서도 자동 재조회를 최대 2회로 제한한다
+        const revLag = !!(msEntry && curRev !== null && (typeof msEntry.rev !== "number" || msEntry.rev < curRev));
+        const revLagCapped = !!(revLag && msEntry && msEntry.staleRevTarget === curRev && (msEntry.staleRevAttempts || 0) >= 2);
         const needsRefresh = !msEntry
           || (!msEntry.loaded && !msEntry.loading && !msEntry.error)
           || (msEntry.loaded && !msEntry.error && !msEntry.loading
-              && (!msEntry.adjustLoaded || (curRev !== null && (typeof msEntry.rev !== "number" || msEntry.rev < curRev))));
+              && (!msEntry.adjustLoaded || (revLag && !revLagCapped)));
         if (needsRefresh) {
           Store.loadMaskStack(patch.id, activeCand.key, false);
         }
@@ -1254,13 +1257,22 @@ window.DPV2Inspector = (() => {
       setFilterCardUI("transform", f.transformEnabled, f.transformEnabled ? "" : "꺼짐");
       setFilterCardUI("color", f.colorEnabled, f.colorEnabled ? `${f.opacity}%` : "꺼짐");
 
+      const hasMaskSession = !!(Store.state.mask && Store.state.mask.key === activeCand.key);
+      // BL-48: 첫 GET mask(adjust)가 아직 끝나지 않았고 열린 마스크 세션도 없으면 변형 입력·적용을 잠가 기준 없는 첫 저장 덮어쓰기를 차단한다
+      // (단, 조회 오류가 난 상태에서는 영구 잠김을 피하기 위해 열어 두고 적용 시점 2차 충돌 확인으로 보호한다)
+      const adjustInitPending = !!(Store.state.root && isPicked && !hasMaskSession
+        && !(stackEntry && (stackEntry.adjustLoaded || stackEntry.error)));
+
       document.querySelectorAll("#retouch-content .filter-card").forEach((card) => {
         const locked = !isPicked;
         card.classList.toggle("locked", locked);
         card.querySelectorAll("input, button, select").forEach((ctrl) => {
           const isStackCtrl = ctrl.hasAttribute("data-toggle-filter")
             || ["rt-feather", "rt-fade-top", "rt-fade-bottom", "rt-fade-left", "rt-fade-right", "rt-opacity"].includes(ctrl.id);
-          ctrl.disabled = locked || (canMaskStack && (stackBusy || stackLoading) && isStackCtrl);
+          const isTransformCtrl = ["rt-dx", "rt-dy", "rt-scale", "rt-rot", "btn-rt-apply-tf", "btn-rt-reset-tf"].includes(ctrl.id);
+          ctrl.disabled = locked
+            || (canMaskStack && (stackBusy || stackLoading) && isStackCtrl)
+            || (adjustInitPending && isTransformCtrl);
         });
       });
 
@@ -2439,9 +2451,9 @@ window.DPV2Inspector = (() => {
           crop_sig: p.meta.crop_sig,
           force: !!force,
         });
-        // #C26-2 · Codex #7: 호출 직전의 스펙 시그니처를 캡처해 응답 도중 모델·스펙이 바뀐 뒤 도착한 이전 실패가 새 모델 오류로 남지 않게 한다
+        // #C26-2 · Codex #7 · BL-50 ③: 호출 직전의 스펙 시그니처를 캡처하고, 기존 실패 사유는
+        // 성공·입력 변경이 확인될 때 지워 429·전송 오류 재시도 실패로 원인이 증발하지 않게 한다
         calledIds.add(p.id);
-        Store.clearPatchAssistError(p);
         let assistCallSig = Store.getSpecAssistErrorSig(p);
         let res;
         try {
@@ -2482,11 +2494,18 @@ window.DPV2Inspector = (() => {
             }
           }
           if (activeErr) {
+            const errMsg = (activeErr.data && activeErr.data.error) || activeErr.message || "프롬프트 작성 실패";
             if (activeErr.status === 409 && reason === "stale") {
+              // Codex #6: crop_sig 변경 등으로 409 stale 이 나면 이전 실패 사유를 정리한 뒤 최신 스펙을 다시 읽는다
+              Store.clearPatchAssistError(p);
               await Store.loadSpec(p.id, true);
               Store.toast(`${p.name}: 다른 곳에서 변경되어 최신 상태로 다시 읽었습니다 — 다시 눌러 주세요.`, "err");
             } else {
-              Store.toast(`${p.name}: ${activeErr.message}`, "err");
+              Store.toast(`${p.name}: ${errMsg}`, "err");
+              // BL-45 (#C76) · Codex #7 · BL-50 ③: 429·5xx·전송 오류·400 등 모든 작성 실패 사유를
+              // 호출 당시 시그니처가 유지될 때 인스펙터에 교체 기록해 토스트 소멸 뒤에도 원인을 확인할 수 있게 한다
+              Store.setPatchAssistError(p, errMsg, assistCallSig);
+              failedAssist.push({ id: p.id, name: p.name, detail: errMsg, reason: reason || "error" });
             }
             // D520 / §7.3 C1 / #C08-1② / #C18-3: 전송 오류·401·403·429·5xx·timeout·busy·no_backend·apply_needed 및
             // 자동 작성(!force) 중 모든 409 거절 시 남은 패치와 생성 흐름을 즉시 중단한다
@@ -2496,12 +2515,6 @@ window.DPV2Inspector = (() => {
                 || ["busy", "rate_limited", "no_backend", "no_session", "forge_auth", "no_access", "forge_unreachable", "apply_needed"].includes(reason)) {
               aborted = true;
               break;
-            }
-            // BL-45 (#C76) · Codex #7: 400 등 패치별 작성 거절도 호출 당시 시그니처가 유지될 때만 인스펙터에 사유를 남긴다
-            if (!(activeErr.status === 409 && reason === "stale")) {
-              const errMsg = (activeErr.data && activeErr.data.error) || activeErr.message || "프롬프트 작성 실패";
-              Store.setPatchAssistError(p, errMsg, assistCallSig);
-              failedAssist.push({ id: p.id, name: p.name, detail: errMsg, reason: reason || "error" });
             }
             continue;
           }
@@ -2532,10 +2545,19 @@ window.DPV2Inspector = (() => {
         } else if (res && res.status === "unsupported") {
           const det = $("raw-prompt-details");
           if (det) det.open = true;
-          const unsupDetail = (res.error && String(res.error).trim())
-            || "이 모델은 AI 프롬프트 작성을 지원하지 않습니다 — 원문 프롬프트에 직접 입력해 주세요.";
+          // BL-50 ②: error 가 비어 있으면 서버 reason(예: guidance_unavailable)을 사용자 문구로 변환해 모델 미지원과 구분한다
+          const unsupReason = res.reason ? String(res.reason).trim() : "";
+          let unsupFallback = "이 모델은 AI 프롬프트 작성을 지원하지 않습니다 — 원문 프롬프트에 직접 입력해 주세요.";
+          if (unsupReason === "guidance_unavailable") {
+            unsupFallback = "AI 프롬프트 작성 지침 서버를 현재 사용할 수 없습니다 — 잠시 후 다시 시도하거나 원문 프롬프트를 직접 입력해 주세요.";
+          } else if (unsupReason === "guidance") {
+            unsupFallback = "현재 작업 조건의 AI 프롬프트 지침을 준비할 수 없습니다 — 원문 프롬프트에 직접 입력해 주세요.";
+          } else if (unsupReason && unsupReason !== "model_not_supported" && unsupReason !== "unsupported") {
+            unsupFallback = `AI 프롬프트 작성을 사용할 수 없습니다 (${unsupReason}) — 원문 프롬프트에 직접 입력해 주세요.`;
+          }
+          const unsupDetail = (res.error && String(res.error).trim()) || unsupFallback;
           Store.setPatchAssistError(p, unsupDetail, assistCallSig);
-          failedAssist.push({ id: p.id, name: p.name, detail: unsupDetail, reason: res.reason || "unsupported" });
+          failedAssist.push({ id: p.id, name: p.name, detail: unsupDetail, reason: unsupReason || "unsupported" });
           Store.toast(`${p.name}: ${unsupDetail}`, "err");
         } else {
           const det = $("raw-prompt-details");
@@ -2865,19 +2887,28 @@ window.DPV2Inspector = (() => {
         return;
       }
 
-      // BL-45 (#C76) · Codex #6: 이번 클릭의 AI 프롬프트 작성이 실패해 선택 대상 전원이 여전히 blocked 상태이면,
-      // 이번 클릭에서 assist 를 부르지 않은 다른 대상이 그 사이 타 창에서 해소됐을 수 있으므로 먼저 강제 재조회한 뒤
-      // 여전히 전원 blocked 일 때만 조기 중단한다. (하나라도 실행 가능해지면 기존처럼 submitStage("run")으로 진행)
+      // BL-45 (#C76) · Codex #6 · BL-50 ①: 이번 클릭의 AI 프롬프트 작성이 실패해 선택 대상 전원이 여전히 blocked 상태이면,
+      // 실패한 패치까지 포함해 모든 선택 대상을 강제 재조회해(다른 창에서 원문을 저장해 풀었을 수 있음)
+      // 재조회 성공 결과로도 여전히 전원 blocked 일 때만 조기 중단한다.
       if (assistFailed.length > 0
           && targets.every((p) => p.meta.specState === "blocked" && !p.meta.needsApplyForSpec)) {
-        const failedIds = new Set(assistFailed.map((x) => x.id));
-        const uncalledTargets = targets.filter((p) => !failedIds.has(p.id));
-        if (uncalledTargets.length && Api.can("v2_spec_edit")) {
-          for (const up of uncalledTargets) {
-            await Store.loadSpec(up.id, true);
+        let allRefreshedOk = true;
+        if (Api.can("v2_spec_edit")) {
+          for (const tp of targets) {
+            await Store.loadSpec(tp.id, true);
+            if (!tp.meta._lastLoadOk) allRefreshedOk = false;
           }
         }
-        if (targets.every((p) => p.meta.specState === "blocked" && !p.meta.needsApplyForSpec)) {
+        const hasRunnable = targets.some((p) => p.meta._lastLoadOk && p.meta.specState !== "blocked" && !p.meta.needsApplyForSpec);
+        if (!hasRunnable) {
+          if (targets.some((p) => p.meta.needsApplyForSpec)) {
+            Store.toast("변경된 영역을 먼저 반영해야 합니다 — 반영 후 다시 시도해 주세요.", "err");
+            return;
+          }
+          if (!allRefreshedOk) {
+            Store.toast("최신 지시문 상태를 확인하지 못해 생성을 중단했습니다 — 잠시 후 다시 시도해 주세요.", "err");
+            return;
+          }
           if (assistFailed.length > 1) {
             const names = assistFailed.map((x) => x.name).join(", ");
             Store.toast(`AI 프롬프트 작성 실패로 생성을 중단했습니다 (${names}) — 각 영역의 실패 사유를 확인해 주세요.`, "err");
@@ -3625,7 +3656,9 @@ window.DPV2Inspector = (() => {
       renderInspector();
     });
     const btnApplyTf = $("btn-rt-apply-tf");
+    let applyTfBusy = false;
     if (btnApplyTf) btnApplyTf.addEventListener("click", async () => {
+      if (applyTfBusy) return;
       const p = Store.primaryPatch();
       const cand = Store.currentCandidate(p);
       if (!p || !cand) return;
@@ -3636,6 +3669,7 @@ window.DPV2Inspector = (() => {
       const f = Store.getCandidateFilters(p, cand);
       const reqRoot = Store.state.root;
       let sentSeen = null;
+      applyTfBusy = true;
       try {
         let prev = null;
         if (Store.state.mask && Store.state.mask.key === cand.key) {
@@ -3678,6 +3712,51 @@ window.DPV2Inspector = (() => {
         const rotVal = rotChanged ? Number(f.rot || 0) : (typeof base.rot === "number" ? base.rot : 0);
         const sxVal = scaleChanged ? scaleVal : (typeof base.sx === "number" ? base.sx : 1.0);
         const syVal = scaleChanged ? scaleVal : (typeof base.sy === "number" ? base.sy : 1.0);
+
+        // BL-48: 첫 GET mask 완료 전에 편집한 축(_unpinnedAxes)이 남아 있는 상태에서
+        // 서버에 이미 저장된 변형(prev.at)이 있고 해당 축이 서버 값과 다르면,
+        // 나중에 다른 축을 편집해 _adjustSeenAt 이 잡혔더라도 경고 없이 덮어쓰지 않고 공용 확인 상자로 묻는다
+        const unpinned = f._unpinnedAxes || null;
+        if (unpinned && prev && typeof prev.at === "string" && prev.at) {
+          const prevDx = typeof prev.dx === "number" ? prev.dx : 0;
+          const prevDy = typeof prev.dy === "number" ? prev.dy : 0;
+          const prevRot = typeof prev.rot === "number" ? prev.rot : 0;
+          const prevSx = typeof prev.sx === "number" ? prev.sx : 1.0;
+          const prevSy = typeof prev.sy === "number" ? prev.sy : 1.0;
+          const conflictAxes = [];
+          if (unpinned.dx && dxChanged && dxVal !== prevDx) conflictAxes.push(`X(서버 ${prevDx} → 입력 ${dxVal})`);
+          if (unpinned.dy && dyChanged && dyVal !== prevDy) conflictAxes.push(`Y(서버 ${prevDy} → 입력 ${dyVal})`);
+          if (unpinned.rot && rotChanged && rotVal !== prevRot) conflictAxes.push(`회전(서버 ${prevRot}° → 입력 ${rotVal}°)`);
+          if (unpinned.scale && scaleChanged && (Math.abs(sxVal - prevSx) > 0.001 || Math.abs(syVal - prevSy) > 0.001)) {
+            conflictAxes.push(`크기(서버 ${Math.round(prevSx * 100)}% → 입력 ${Math.round(sxVal * 100)}%)`);
+          }
+          if (conflictAxes.length > 0) {
+            // BL-48 · Codex #2: 닫기/Esc/타 대화상자 잠금 실패("cancel")와 명시적 "서버 값 받기"("reload")를 구분해,
+            // 확인 상자가 열리지 못했을 때 사용자의 변형 초안을 실수로 폐기하지 않는다
+            const choice = await Data.askDialogChoice(
+              `초기 변형 정보를 불러오기 전에 편집한 값이 있습니다.\n서버에 이미 저장된 변형과 다릅니다: ${conflictAxes.join(", ")}\n\n지금 입력한 값으로 덮어쓸까요?`,
+              [
+                { id: "apply", label: "입력값으로 덮어쓰기", danger: true },
+                { id: "reload", label: "서버 값 받기" },
+                { id: "cancel", label: "닫기(초안 유지)" },
+              ],
+              { title: "기존 서버 변형 덮어쓰기 확인", cancelId: "cancel", focusId: "cancel" }
+            );
+            if (Store.state.root !== reqRoot) return;
+            if (choice === "reload") {
+              Store.syncCandidateFiltersFromAdjust(p.id, cand.key, prev, true);
+              Store.loadMaskStack(p.id, cand.key, true).catch(() => {});
+              Store.emit("filters");
+              renderInspector();
+              Store.toast("서버의 최신 변형 값으로 맞췄습니다.", "ok");
+              return;
+            }
+            if (choice !== "apply") {
+              return;
+            }
+          }
+        }
+
         // #C18-6②: 서버 응답을 기다리는 사이 사용자가 만진 축은 응답으로 덮지 않도록 전송 직전 UI 값을 기록한다
         const sentSnapshot = {
           dx: f.dx,
@@ -3701,17 +3780,28 @@ window.DPV2Inspector = (() => {
           flip_v: !!base.flip_v,
         });
         if (Store.state.root !== reqRoot) return;
+        // Codex #1: _unpinnedAxes 전체 삭제 대신 아래 syncCandidateFiltersFromAdjust 가 전송 후 안 바뀐 축만 축별로 해제해
+        // 전송 대기 중 사용자가 새로 고친 축의 덮어쓰기 확인 보호를 유지한다
         const appliedAdj = (res && res.adjust && typeof res.adjust === "object")
           ? res.adjust
           : { blur: blurVal, dx: dxVal, dy: dyVal, rot: rotVal, sx: sxVal, sy: syVal };
-        // Codex #4: 이미 더 최신 rev 의 GET 응답이 반영됐다면 늦게 도착한 POST 응답으로 캐시·UI·_touched 를 덮지 않는다
+        // Codex #4 · BL-47: 캐시 판 번호 판정(applyMaskAdjustResult)과 저장 완료 축 해제(syncCandidateFiltersFromAdjust)를 분리한다.
+        // 이미 더 최신 GET 응답이 캐시에 반영돼 POST 응답을 버리더라도, 전송 뒤 안 바뀐 축의 _touched 는 해제하고 표시는 최신 캐시 값에 맞춘다.
         const appliedFresh = (res && ("adjust" in res))
           ? Store.applyMaskAdjustResult(cand.key, res.adjust || null, res.rev)
           : true;
-        if (appliedFresh) {
-          // #C15-6 · #C18-6②: 보낼 때의 값과 같은 축만 서버 응답값으로 맞추고 _touched 를 해제한다
-          Store.syncCandidateFiltersFromAdjust(p.id, cand.key, appliedAdj, sentSnapshot);
+        let syncAdj = appliedAdj;
+        if (!appliedFresh) {
+          const latestEntry = Store.getMaskStackState(cand.key);
+          const latestAdj = (Store.state.mask && Store.state.mask.key === cand.key)
+            ? Store.state.mask.adjust
+            : (latestEntry ? latestEntry.adjust : null);
+          syncAdj = (latestAdj && typeof latestAdj === "object")
+            ? latestAdj
+            : { dx: 0, dy: 0, rot: 0, sx: 1, sy: 1, blur: 0 };
         }
+        // #C15-6 · #C18-6② · BL-47: 보낼 때의 값과 같은 축만 저장 완료로 보고 _touched 를 해제하며 최신 값에 맞춘다
+        Store.syncCandidateFiltersFromAdjust(p.id, cand.key, syncAdj, sentSnapshot);
         Store.emit("filters");
         renderInspector();
         Store.toast("후보정 변형을 서버에 적용했습니다.", "ok");
@@ -3732,6 +3822,8 @@ window.DPV2Inspector = (() => {
           }
           Store.loadMaskStack(p.id, cand.key, true).then(() => renderInspector()).catch(() => {});
         }
+      } finally {
+        applyTfBusy = false;
       }
     });
 
