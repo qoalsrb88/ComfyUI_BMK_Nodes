@@ -516,21 +516,31 @@ window.DPV2Store = (() => {
     for (const ax of list) {
       if (ax) f._touched[ax] = true;
     }
-    // BL-23 · BL-37 ② · BL-42 ①: 변형 축을 처음 고친 시점에 화면이 보고 있던 adjust.at 과 기준 값(_adjustBase)을 함께 고정한다.
-    // 브러시 세션이 열려 있으면 state.mask.adjust 를, 세션이 없어도 해당 후보의 mask 캐시가 로드돼 있으면 entry.adjust 를 고정해
-    // 다른 창의 변형을 충돌 없이 덮거나 늦은 GET mask 응답의 옛 값으로 안 고친 축이 실리는 일을 차단한다
-    if (f._adjustSeenAt === undefined && cand && cand.key) {
-      if (state.mask && state.mask.key === cand.key) {
-        const base = snapshotAdjustBase(state.mask.adjust);
-        f._adjustSeenAt = base.at;
-        f._adjustBase = base;
-      } else {
-        const entry = state.maskStackByKey.get(cand.key);
-        if (entry && (entry.loaded || entry.adjustLoaded)) {
+    // BL-23 · BL-37 ② · BL-42 ① · BL-48: 변형 축을 처음 고친 시점에 화면이 보고 있던 adjust.at 과 기준 값(_adjustBase)을 함께 고정한다.
+    // 브러시 세션이 열려 있으면 state.mask.adjust 를, 세션이 없어도 해당 후보의 mask 캐시가 로드돼 있으면 entry.adjust 를 고정한다.
+    // 아직 첫 GET mask 가 끝나기 전이라면 축별 _unpinnedAxes 표지를 남겨(이후 캐시 로드 뒤 다른 축을 고쳐도 유지),
+    // 적용 시점에 서버 기존 값과 대조·확인 없이 덮어쓰지 못하게 차단한다.
+    const tfAxes = list.filter((ax) => ax === "dx" || ax === "dy" || ax === "rot" || ax === "scale");
+    if (cand && cand.key) {
+      const hasSession = !!(state.mask && state.mask.key === cand.key);
+      const entry = hasSession ? null : state.maskStackByKey.get(cand.key);
+      const hasLoadedCache = !!(entry && (entry.loaded || entry.adjustLoaded));
+      if (f._adjustSeenAt === undefined) {
+        if (hasSession) {
+          const base = snapshotAdjustBase(state.mask.adjust);
+          f._adjustSeenAt = base.at;
+          f._adjustBase = base;
+        } else if (hasLoadedCache) {
           const base = snapshotAdjustBase(entry.adjust);
           f._adjustSeenAt = base.at;
           f._adjustBase = base;
+        } else if (tfAxes.length > 0) {
+          if (!f._unpinnedAxes) f._unpinnedAxes = {};
+          for (const ax of tfAxes) f._unpinnedAxes[ax] = true;
         }
+      } else if (!hasSession && !hasLoadedCache && tfAxes.length > 0) {
+        if (!f._unpinnedAxes) f._unpinnedAxes = {};
+        for (const ax of tfAxes) f._unpinnedAxes[ax] = true;
       }
     }
     return f;
@@ -571,17 +581,28 @@ window.DPV2Store = (() => {
       f._edgeTouched = false;
       delete f._adjustSeenAt;
       delete f._adjustBase;
+      delete f._unpinnedAxes;
     } else if (isSentObj) {
       const nextTouched = Object.assign({}, t);
       if (canSyncDx) delete nextTouched.dx;
       if (canSyncDy) delete nextTouched.dy;
       if (canSyncRot) delete nextTouched.rot;
       if (canSyncScale) delete nextTouched.scale;
+      if (f._unpinnedAxes) {
+        if (canSyncDx) delete f._unpinnedAxes.dx;
+        if (canSyncDy) delete f._unpinnedAxes.dy;
+        if (canSyncRot) delete f._unpinnedAxes.rot;
+        if (canSyncScale) delete f._unpinnedAxes.scale;
+        if (!f._unpinnedAxes.dx && !f._unpinnedAxes.dy && !f._unpinnedAxes.rot && !f._unpinnedAxes.scale) {
+          delete f._unpinnedAxes;
+        }
+      }
       if (canSyncDx && canSyncDy && canSyncRot && canSyncScale) f._tfTouched = false;
       f._touched = nextTouched;
       if (!nextTouched.dx && !nextTouched.dy && !nextTouched.rot && !nextTouched.scale) {
         delete f._adjustSeenAt;
         delete f._adjustBase;
+        delete f._unpinnedAxes;
       }
     }
     return f;
@@ -624,7 +645,7 @@ window.DPV2Store = (() => {
 
   function specAssistErrorSig(m) {
     if (!m || typeof m !== "object") return "";
-    return `${m.specModel || ""}|${m.specInputHash || ""}|${m.seen || ""}|${m.specState || ""}`;
+    return `${m.specModel || ""}|${m.specInputHash || ""}|${m.seen || ""}|${m.crop_sig || ""}|${m.specState || ""}`;
   }
 
   function setPatchAssistError(patchOrId, message, expectedSig = null) {
@@ -705,6 +726,8 @@ window.DPV2Store = (() => {
 
     // 서버 메타(동시성 토큰·판정 상태·이미지 목록) 갱신
     m.specLoaded = true;
+    m._lastLoadOk = true;
+    m._lastLoadErr = null;
     m.needsApplyForSpec = false;
     // #C11-2 · #C18-2: 미저장 원문(rawDirty) 편집 중에는 editBaseSeen 을 보존해 다른 창의 레퍼런스 변경을 409 로 감지한다.
     //                  단 자기 부분 저장(!includedRaw)이 editBaseSeen 과 같은 seen 으로 통과했다면 레퍼런스가 그대로임이
@@ -2974,6 +2997,11 @@ window.DPV2Store = (() => {
     return null;
   }
 
+  function sameMaskRect(a, b) {
+    return Array.isArray(a) && Array.isArray(b) && a.length >= 4 && b.length >= 4
+      && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+  }
+
   function syncMaskEntryCombinedRev(entry) {
     if (!entry) return;
     const hasS = typeof entry.stackRev === "number" && Number.isFinite(entry.stackRev);
@@ -2984,6 +3012,8 @@ window.DPV2Store = (() => {
       entry.rev = entry.stackRev;
     } else if (hasA && !entry.loaded) {
       entry.rev = entry.adjustRev;
+    } else if (!hasS || !hasA) {
+      entry.rev = null;
     }
   }
 
@@ -3078,6 +3108,8 @@ window.DPV2Store = (() => {
         rev: null,
         stackRev: null,
         adjustRev: null,
+        staleRevTarget: null,
+        staleRevAttempts: 0,
       };
       state.maskStackByKey.set(candKey, e);
     }
@@ -3240,9 +3272,18 @@ window.DPV2Store = (() => {
     const reqRoot = state.root;
     const entry = ensureMaskStackEntry(candKey);
     const curRev = state.S && typeof state.S.rev === "number" ? state.S.rev : null;
-    if (!force && entry.loaded && entry.adjustLoaded && !entry.error
-        && (curRev === null || (typeof entry.rev === "number" && entry.rev >= curRev))) {
-      return entry;
+    if (force || entry.staleRevTarget !== curRev) {
+      entry.staleRevTarget = curRev;
+      entry.staleRevAttempts = 0;
+    }
+    if (!force && entry.loaded && entry.adjustLoaded && !entry.error) {
+      if (curRev === null || (typeof entry.rev === "number" && entry.rev >= curRev)) {
+        return entry;
+      }
+      // BL-49 ③: 같은 S.rev 에 대해 서버가 계속 낮은 판 번호를 주는 비정상 상황에서도 자동 재조회를 최대 2회로 제한한다
+      if (entry.staleRevTarget === curRev && (entry.staleRevAttempts || 0) >= 2) {
+        return entry;
+      }
     }
     const existing = maskStackLoadInFlight.get(candKey);
     if (!force && existing && existing.root === reqRoot
@@ -3263,7 +3304,26 @@ window.DPV2Store = (() => {
         // BL-42 ①② · Codex #2: stack 과 adjust 의 fresh 여부를 각 채널 세대·z.rev·unrevSeq 로 독립 판정한다
         const canApplyStack = canApplyMaskChannel(candKey, mySeq, infoRev, appliedMaskStackSeqByKey, appliedMaskStackRevByKey, appliedMaskStackUnrevSeqByKey, reqRoot);
         const canApplyAdjust = canApplyMaskChannel(candKey, mySeq, infoRev, appliedMaskAdjustSeqByKey, appliedMaskAdjustRevByKey, appliedMaskAdjustUnrevSeqByKey, reqRoot);
+        // BL-49 ③ · Codex #4: 요청 출발 시점의 S.rev(curRev)가 응답 시점의 최신 S.rev 와 같을 때만 그 판의 재시도 횟수를 올린다
+        // (이전 판에서 출발한 지연 GET 이 새 판의 재시도 상한을 소진하지 않도록 방어)
+        const updateStaleRevLagCounter = () => {
+          const latestCurRev = state.S && typeof state.S.rev === "number" ? state.S.rev : null;
+          if (latestCurRev !== null && entry.loaded && entry.adjustLoaded && !entry.error) {
+            if (typeof entry.rev === "number" && entry.rev >= latestCurRev) {
+              entry.staleRevTarget = latestCurRev;
+              entry.staleRevAttempts = 0;
+            } else if (curRev !== null && latestCurRev === curRev) {
+              if (entry.staleRevTarget === latestCurRev) {
+                entry.staleRevAttempts = (entry.staleRevAttempts || 0) + 1;
+              } else {
+                entry.staleRevTarget = latestCurRev;
+                entry.staleRevAttempts = 1;
+              }
+            }
+          }
+        };
         if (!canApplyStack && !canApplyAdjust) {
+          updateStaleRevLagCounter();
           return entry;
         }
         if (canApplyStack) {
@@ -3273,6 +3333,7 @@ window.DPV2Store = (() => {
           recordMaskChannelApplied(candKey, mySeq, infoRev, appliedMaskAdjustSeqByKey, appliedMaskAdjustRevByKey, appliedMaskAdjustUnrevSeqByKey, reqRoot);
         }
         applyMaskInfoToStackCache(cropId, candKey, info, { applyStack: canApplyStack, applyAdjust: canApplyAdjust });
+        updateStaleRevLagCounter();
         if (state.mask && state.mask.key === candKey) {
           if (canApplyStack) {
             state.mask.stack = entry.stack;
@@ -3281,7 +3342,14 @@ window.DPV2Store = (() => {
           if (canApplyAdjust && ("adjust" in info)) {
             state.mask.adjust = info.adjust || null;
           }
-          if (canApplyStack && Api.can("v2_mask_stack") && info.final && !(opts && opts.skipFinalLoad)) {
+          // BL-49 ① · Codex #3: 최신 GET mask 의 편집 창(rect)이 열린 깨끗한 세션의 win 과 달라졌으면
+          // 새 이미지 수신 중 옛 좌표에 획이 그려지지 않도록 reopening 표지를 세운 뒤 즉시 재열기한다
+          const rectChanged = Array.isArray(info.rect) && info.rect.length >= 4
+            && !sameMaskRect(state.mask.win, info.rect);
+          if (rectChanged && !state.mask.dirty) {
+            state.mask.reopening = true;
+            openMaskSession(candKey, { forceReopen: true, onlyIfClean: true });
+          } else if (canApplyStack && Api.can("v2_mask_stack") && info.final && !(opts && opts.skipFinalLoad)) {
             loadMaskFinalToSession(state.mask, info.final);
           }
         }
@@ -3324,6 +3392,8 @@ window.DPV2Store = (() => {
     state.maskStackBusy = true;
     emit("mask-stack");
     let prevStack = entry.stack;
+    const reqRoot = state.root;
+    let myPostSeq = 0;
     try {
       const curRev = state.S && typeof state.S.rev === "number" ? state.S.rev : null;
       const needsLoad = !entry.loaded || !!entry.error
@@ -3347,7 +3417,7 @@ window.DPV2Store = (() => {
 
       entry.saving = true;
       emit("mask-stack");
-      const reqRoot = state.root;
+      myPostSeq = nextMaskInfoSeq();
       const res = await Api.postMaskStack(reqRoot, Object.assign({ key: candKey, seen }, body));
       if (state.root !== reqRoot) return { ok: false, reason: "root_changed" };
       if (res && res.unsupported) {
@@ -3383,6 +3453,11 @@ window.DPV2Store = (() => {
             loadMaskFinalToSession(state.mask, entry.final);
           }
         }
+      } else if (state.mask && state.mask.key === candKey && !state.mask.dirty
+          && Array.isArray(entry.rect) && !sameMaskRect(state.mask.win, entry.rect)) {
+        // BL-49 ① · Codex #3: 더 새 GET 이 먼저 도착해 freshStack 이 거짓이어도 편집 창이 달라진 깨끗한 세션은 재열기한다
+        state.mask.reopening = true;
+        openMaskSession(candKey, { forceReopen: true, onlyIfClean: true });
       }
       emit("mask-stack");
       await refreshAll(true);
@@ -3392,13 +3467,33 @@ window.DPV2Store = (() => {
       const reason = data && data.reason ? String(data.reason) : "";
       const msg = (data && data.error) || (err && err.message) || "마스크 필터 저장 실패";
       if (err && err.status === 409 && reason === "changed" && data && ("stack" in data)) {
-        // BL-42 ① · Codex #2: rev 없는 409 changed 도 stack 채널 세대·unrevSeq 만 올려 이전 출발 GET 이 덮지 못하게 한다
-        recordMaskChannelApplied(candKey, null, extractMaskInfoRev(data), appliedMaskStackSeqByKey, appliedMaskStackRevByKey, appliedMaskStackUnrevSeqByKey, state.root);
-        entry.stack = data.stack ?? null;
-        entry.loaded = true;
-        entry.error = null;
-        syncCandidateFiltersFromStack(cropId, candKey, entry.stack);
-        if (state.mask && state.mask.key === candKey) state.mask.stack = entry.stack;
+        if (state.root !== reqRoot) return { ok: false, status: 409, reason: "root_changed", error: msg, data };
+        const errRev = extractMaskInfoRev(data);
+        // BL-42 ① · Codex #2 · BL-49 ②: POST 출발 이후 이미 더 최신 GET/POST 가 반영됐다면 늦은 409 의 옛 stack 으로 덮지 않고 강제 재조회한다
+        const freshConflict = canApplyMaskChannel(
+          candKey, myPostSeq || null, errRev,
+          appliedMaskStackSeqByKey, appliedMaskStackRevByKey, appliedMaskStackUnrevSeqByKey, reqRoot
+        );
+        if (freshConflict) {
+          recordMaskChannelApplied(
+            candKey, null, errRev,
+            appliedMaskStackSeqByKey, appliedMaskStackRevByKey, appliedMaskStackUnrevSeqByKey, reqRoot
+          );
+          entry.stack = data.stack ?? null;
+          entry.loaded = true;
+          entry.error = null;
+          if (errRev === null) {
+            // rev 없는 409 는 stackRev 를 무효화해 후속 갱신에서 최신 z.rev 를 다시 받게 한다
+            entry.stackRev = null;
+          } else {
+            entry.stackRev = typeof entry.stackRev === "number" ? Math.max(entry.stackRev, errRev) : errRev;
+          }
+          syncMaskEntryCombinedRev(entry);
+          syncCandidateFiltersFromStack(cropId, candKey, entry.stack);
+          if (state.mask && state.mask.key === candKey) state.mask.stack = entry.stack;
+        } else {
+          loadMaskStack(cropId, candKey, true).catch(() => {});
+        }
         toast(msg, "err");
         // 합성본·final 마스크도 최신 상태로 맞추기 위해 백그라운드 갱신한다
         refreshAll(true).catch(() => {});
@@ -3554,6 +3649,7 @@ window.DPV2Store = (() => {
           finalReqSeq: 0,
           layers,
           dirty: false,
+          reopening: false,
           editSeq: 0,
           saving: false,
           ops: [],
@@ -3585,6 +3681,9 @@ window.DPV2Store = (() => {
       } finally {
         if (maskOpenInFlight && maskOpenInFlight.seq === mySeq) {
           maskOpenInFlight = null;
+          if (startMask && state.mask === startMask && startMask.reopening) {
+            startMask.reopening = false;
+          }
         }
       }
     };
