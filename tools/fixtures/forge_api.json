@@ -512,12 +512,13 @@
       "seedream-5.5": "seedream_5_5",
       "seedream-5.5-4k": "seedream_5_5",
       "ideogram-4.5": "ideogram_4_5",
+      "ideogram-4.6": "ideogram_4_6",
       "nano-banana-2.1": "gemini-nano-banana-2.1",
       "nano-banana-2": "gemini_flash2",
       "nano-banana-pro": "gemini3"
     },
     "limits": {
-      "_comment": "max_inputs = 입력 그림 상한(타깃 포함 — 서버 목록의 max_input_images 와 이 값 가운데 작은 쪽), max_n = 장 수 상한, fan_out = 서버가 장마다 공급자를 따로 부름, area = 요청 크기의 화소 수 창, max_ratio = 긴 변/짧은 변 상한. 장마다 따로 부르는 모델의 max_n 은 동시 호출 상한(8)을 넘지 않는다 — 서버 자체는 16장까지 받는다. server_area = 서버 자체가 받는 화소 수 창(area 는 스튜디오가 그 모델 항목으로 요청하는 창 — 같은 서버 모델을 두 항목이 나눠 쓸 때 다르다). seedream-5.5-4k 는 seedream-5.5 와 같은 서버 모델의 4K 창이다(요청·오류 모양은 같고 image_size 만 크다).",
+      "_comment": "max_inputs = 입력 그림 상한(타깃 포함 — 서버 목록의 max_input_images 와 이 값 가운데 작은 쪽), max_n = 장 수 상한, fan_out = 서버가 장마다 공급자를 따로 부름, area = 요청 크기의 화소 수 창, max_ratio = 긴 변/짧은 변 상한. 장마다 따로 부르는 모델의 max_n 은 동시 호출 상한(8)을 넘지 않는다 — 서버 자체는 16장까지 받는다. server_area = 서버 자체가 받는 화소 수 창(area 는 스튜디오가 그 모델 항목으로 요청하는 창 — 같은 서버 모델을 두 항목이 나눠 쓸 때 다르다). seedream-5.5-4k 는 seedream-5.5 와 같은 서버 모델의 4K 창이다(요청·오류 모양은 같고 image_size 만 크다). ideogram-4.6 은 서버 모델이 따로다(checkpoint ideogram_4_6) — 요청 꼴은 ideogram-4.5 와 같고(크기 키 없이 첫 입력의 크기로 받는다) 창만 다르다: step = 변이 맞춰야 하는 배수, min_side·max_side = 변의 하한·상한. 가짜 서버는 이 창을 첫 입력의 크기에 댄다(스튜디오가 창 밖의 크기로 맞춰 보낸 요청을 잡으려는 것 — 실제 서버는 크기 키를 보낸 요청에만 이 검증을 한다).",
       "seedream-5.5": {
         "max_inputs": 10,
         "max_n": 8,
@@ -564,6 +565,25 @@
           1,
           4194304
         ]
+      },
+      "ideogram-4.6": {
+        "max_inputs": 5,
+        "max_n": 8,
+        "fan_out": false,
+        "qualities": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "default_quality": "high",
+        "area": [
+          65536,
+          16777216
+        ],
+        "max_ratio": 6,
+        "min_side": 256,
+        "max_side": 8192,
+        "step": 32
       },
       "gemini": {
         "_comment": "정해진 가로세로비로만 그리는 계열(나노바나나). ratios = 받는 비율, ratio_tolerance = 크롭의 비율이 목록의 비율과 이 안에서 맞을 때만 생성한다(맞지 않으면 제출하지 않는다), ratio_sizes = 1K 단계의 예상 출력 크기(2K·4K 는 2배·4배 — 실제 화소는 공급자가 정한다), image_sizes = 해상도 단계 → 배수.",
@@ -857,6 +877,63 @@
           ]
         }
       },
+      "ideogram-4.6": {
+        "_comment": "ideogram-4.5 와 같은 요청 꼴이다(크기 키 없음 · 첫 입력을 요청 크기로 맞춰 보낸다 · 중첩 ideogram 객체의 키도 같다) — checkpoint 만 다르다. 받는 창이 넓다: 최대 16,777,216 화소 · 변 256~8192 · 32 의 배수 · 긴 변 ≤ 짧은 변 × 6(limits 의 같은 이름 항목).",
+        "request": {
+          "checkpoint": "ideogram_4_6",
+          "prompt": "프롬프트 원문 그대로",
+          "ideogram": {
+            "operation": "auto",
+            "quality": "high",
+            "magic_prompt": "off"
+          },
+          "num_outputs": 2,
+          "input_images": [
+            [
+              "data:image/png;base64,iVBORw0KGgo=",
+              "data:image/png;base64,iVBORw0KGgo="
+            ]
+          ],
+          "organization_id": "org1",
+          "request_id": "dp-0a1b2c3d4e5f-0123456789abcdef01234567_r1-a1",
+          "prompt_autopilot": false
+        },
+        "ideogram_keys": [
+          "operation",
+          "quality",
+          "magic_prompt"
+        ],
+        "never": [
+          "mask_image",
+          "template_id",
+          "positive_prompt_prefix",
+          "positive_prompt_suffix",
+          "trigger_words",
+          "width",
+          "height",
+          "seed",
+          "aspect_ratio",
+          "input_image_references",
+          "quality",
+          "background",
+          "moderation",
+          "complexity",
+          "size",
+          "image_size",
+          "watermark"
+        ],
+        "errors": {
+          "_comment": "재시도하지 않는 실패로 보는 문구(위 Seedream 과 같은 뜻).",
+          "input": [
+            "Ideogram 프롬프트는 1~10000자여야 합니다",
+            "Ideogram은 원본 포함 입력 최대 5장",
+            "Ideogram 출력 수는 1~8장이어야 합니다",
+            "Ideogram이 입력을 거절했습니다",
+            "지원하지 않는 이미지 파일 형식입니다",
+            "입력 이미지를 읽을 수 없습니다"
+          ]
+        }
+      },
       "nano-banana-2.1": {
         "_comment": "크기를 고르지 않는다 — aspect_ratio(비율 목록의 값)와 image_size(1K·2K·4K)만 준다. 목록에 없는 aspect_ratio 는 서버가 말없이 버리고, 잘못된 image_size 는 말없이 1K 로 바꾼다 — 그런 값은 제출하지 않는다. 입력이 14장을 넘으면 서버가 말없이 앞의 14장만 쓴다 — 넘으면 제출하지 않는다. 서버는 num_outputs 만큼 공급자를 따로 부르고, 일부만 성공해도 completed 다. 결과는 PNG, prompt_used 는 오지 않는다. thinking_level 은 minimal · medium · high 만 받는다(다른 값이면 실패).",
         "request": {
@@ -1078,6 +1155,18 @@
             ]
           },
           {
+            "id": "ideogram_4_6",
+            "name": "Ideogram 4.6",
+            "architecture": "ideogram_api",
+            "backend": "ideogram_api",
+            "checkpoint": "ideogram_4_6",
+            "max_input_images": 5,
+            "supported_modes": [
+              "generation",
+              "editing"
+            ]
+          },
+          {
             "id": "gemini-nano-banana-2.1",
             "name": "Gemini Nano Banana 2.1",
             "architecture": "gemini",
@@ -1156,7 +1245,7 @@
         "architecture_groups": [],
         "default_negative_prompt": "",
         "default_positive_prompt": "",
-        "count": 12
+        "count": 13
       }
     },
     "job": {
@@ -1277,6 +1366,7 @@
           "gpt_image_25_flare": "gpt_image_25",
           "seedream_5_5": "seedream_5_5",
           "ideogram_4_5": "ideogram_4_5",
+          "ideogram_4_6": "ideogram_4_6",
           "gemini-nano-banana-2.1": "gemini-nano-banana-2.1",
           "gemini_flash2": "gemini_flash2",
           "gemini3": "gemini3"

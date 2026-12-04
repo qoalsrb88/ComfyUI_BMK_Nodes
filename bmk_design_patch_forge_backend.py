@@ -261,7 +261,8 @@ def encode_inputs(input_paths: list[str], model: str | None = None, reduced: lis
     model 을 주지 않으면 상한은 runner.MAX_INPUT_PIXELS 다. 표의 입력 상한이 기본값이고 입력 예산이 없는 모델(KV-1 전의 모델 전부)은
     model 을 주어도 바이트가 같다. 입력 예산이 있는 모델(models.input_budget)은 인코딩한 합계가 예산을 넘으면 큰 입력부터 한 단계씩
     더 줄인다 — 고르는 순서와 바닥(2048²)은 models.shrink_pick·shrink_target 이 정한다. 예산 때문에 더 줄인 입력은 reduced(주었을 때)에
-    {"index", "from": [w, h], "to": [w, h]}(from = 입력 상한만 적용한 크기)로 적는다."""
+    {"index", "from": [w, h], "to": [w, h]}(from = 입력 상한만 적용한 크기)로 적는다.
+    첫 입력을 요청 크기로 맞춰 보내는 모델(models.first_input_sized)은 예산을 넘어도 첫 입력을 줄이지 않는다(shrink_pick 이 고르지 않는다)."""
     cap = models.input_pixel_cap(model) if model is not None else runner.MAX_INPUT_PIXELS
     images, sizes = [], []
     for path in input_paths:
@@ -311,6 +312,8 @@ def build_request(job: dict, images: list[bytes], *, organization_id: str, reque
 
 
 def _encode_ideogram_inputs(input_paths, size, model=None, reduced=None):
+    """Ideogram 계열의 입력 — 첫 입력(타깃 크롭)을 요청 크기로 맞춘 뒤 encode_inputs 로 넘긴다(크기 키를 보내지 않고 이 그림의
+    크기로 받을 크기를 정한다). 요청 크기는 그 모델의 입력 상한 이하라(표가 그렇게 맞춰져 있다) 첫 입력은 다시 줄지 않는다."""
     if not input_paths:
         return encode_inputs(input_paths, model, reduced)
     with Image.open(input_paths[0]) as source:

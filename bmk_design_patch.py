@@ -2214,7 +2214,7 @@ class BMKDesignPatchPrepare:
                         for p in v["images"]:
                             with Image.open(p) as im:
                                 sized.append((im.width * im.height, os.path.getsize(p)))
-                        note = models.input_budget_note(crop_model, sized)
+                        note = models.input_budget_note(crop_model, sized, (W, H))
                     except Exception:  # 어림일 뿐이다 — 입력 파일을 읽지 못해도 반영은 그대로 간다(그 파일은 보낼 때 그 작업만 실패한다)
                         note = None
                     if note and note not in spec["warnings"]:
