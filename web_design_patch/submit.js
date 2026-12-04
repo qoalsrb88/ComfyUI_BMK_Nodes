@@ -130,9 +130,10 @@ window.DPSubmit = (() => {
     return { data, status: response.status };
   }
 
-  async function plan(root, only) {
+  // retry("failed") = 고른 영역의 실패한 요청을 이번 한 번만 다시 보내는 계획(실행 설정은 바뀌지 않는다). 고른 영역(only)이 있을 때만 싣는다.
+  async function plan(root, only, retry) {
     if (!server()) return null;
-    const path = "pipeline/plan", query = only ? { root, only } : { root };
+    const path = "pipeline/plan", query = only ? (retry ? { root, only, retry } : { root, only }) : { root };
     // 계획 잠금은 서버 전체에 하나라 다른 요청과 겹치면 202 busy 다 — 0.5초 간격으로 여섯 번까지 읽고, 끝내 바쁘면 그 본문({busy})을 돌려준다.
     let result = await read(path, query);
     for (let i = 0; i < 5 && result.status === 202 && result.data?.busy; i++) {
@@ -236,8 +237,16 @@ window.DPSubmit = (() => {
     ? g.input_shrink : 0);
   const shrinkLine = (n) => `입력이 큰 잡 ${n}건은 큰 입력부터 줄여 보냅니다`;
 
+  // 서버가 계획에 실은 「승인 대상 가운데 앞서 실패한 요청을 다시 보내는 건수」. 값이 실렸는데 0 이상 need 이하의 정수가 아니면 null.
+  function retryCount(run) {
+    if (run.retries === undefined) return 0;
+    return Number.isSafeInteger(run.retries) && run.retries >= 0 && run.retries <= run.need ? run.retries : null;
+  }
+
   function approvalLines(run, prepare) {
     if (!Number.isSafeInteger(run?.need) || run.need < 0) return null;
+    const retries = retryCount(run);
+    if (retries === null) return null;
     let groups = run.groups;
     if (Array.isArray(groups)) {
       if (groups.some(g => !Number.isSafeInteger(g?.need) || g.need < 1 || !Number.isSafeInteger(g.images) || g.images < g.need
@@ -248,6 +257,7 @@ window.DPSubmit = (() => {
       groups = [{ ...prepare, images: run.need * prepare.n, fan_out: modelInfo(prepare.model)?.fan_out }];
     }
     const lines = [`Forge 로 생성 ${run.need}건을 요청합니다. 사내 사용량이 잡힙니다.`];
+    if (retries) lines.push(`이 가운데 재시도 ${retries}건 — 앞서 실패한 요청을 다시 보냅니다`);
     if (groups.length === 1) {
       const g = groups[0];
       lines.push(`모델 ${modelText(g)}`, `잡 ${run.need}건 · 그림 ${g.images}장`);
@@ -401,7 +411,9 @@ window.DPSubmit = (() => {
     if (stage !== "run") return failed("unsupported", "지원하지 않는 유료 작업입니다");
     const backend = window.DPEnv.backend;
     if (!["forge", "mock"].includes(backend)) return failed("no_backend", "서버 모드 생성 백엔드가 아직 연결되지 않았습니다");
-    const { root, only } = options || {};
+    const { root, only, retry } = options || {};
+    // 재시도 제출: 고른 영역의 실패한 요청을 이번 한 번만 다시 보낸다 — 계획·승인 뒤 재확인·제출에 같은 값을 싣는다.
+    if (retry !== undefined && retry !== "failed") return failed("plan_error", "지원하지 않는 재시도 값입니다");
     const ids = new Set(typeof only === "string" ? only.split(",").map((id) => id.trim()).filter(Boolean) : []);
     if (!ids.size) return failed("no_selection", "승인할 크롭을 선택하세요");
     if (paying) return failed("busy", "앞선 제출을 처리하는 중입니다");
@@ -422,7 +434,7 @@ window.DPSubmit = (() => {
       if (!sigOf(pipe)) return unread();  // 판 없이(깨진 설정 파일 등) 반영·생성을 내면 서버가 그 사이의 설정 변경을 가려낼 수 없다
       // 실행 설정이 마지막 반영과 다름(모델·장 수 같은 Prepare 설정, 가져오기 설정) — 계획의 apply_pending 에는 없지만 서버는 생성을 막는다.
       const drifted = (pipe?.drift || []).some((d) => d.section === "prepare" || d.kind === "import");
-      let current = await plan(root, fresh ? [...ids].filter((id) => known.has(id)).join(",") : only);
+      let current = await plan(root, fresh ? [...ids].filter((id) => known.has(id)).join(",") : only, retry);
       let bad = trouble(current);
       if (bad) return bad;
       if (current.apply_pending?.length || fresh || drifted) {
@@ -433,7 +445,7 @@ window.DPSubmit = (() => {
         summary = applied.summary;
         pipe = (await read("pipeline", { root })).data;  // 반영으로 매니페스트가 바뀌었다 — 승인 상자의 모델·장 수와 제출 표지는 이 판으로
         if (!sigOf(pipe)) return { ...unread(), summary };
-        current = await plan(root, only);
+        current = await plan(root, only, retry);
         bad = trouble(current);
         if (bad) return { ...bad, summary };
         if (current.apply_pending?.length) return { ...failed("apply_needed", "반영이 필요합니다"), pending: current.apply_pending, summary };
@@ -441,6 +453,8 @@ window.DPSubmit = (() => {
       // 반영으로 풀리지 않는 설정 쪽 사유(확인하지 않은 실행 설정 등)가 남아 있으면 승인받지 않는다(v1 의 승인 보류와 같은 조건).
       if (notes(current).length) return { ...failed("settings_pending", notes(current).join(" · ")), summary };
       const run = current.run;
+      // 서버가 재시도 계획이라고 밝히지 않으면(재시도를 모르는 서버 등) 평소 계획을 재시도로 승인받지 않는다.
+      if (retry && run.retry !== retry) return { ...failed("plan_error", "서버가 재시도 계획을 주지 않았습니다 — 새로 고친 뒤 다시 눌러 주세요"), summary };
       const grouped = Array.isArray(run.groups);
       let lines = grouped ? approvalLines(run) : null;
       if (grouped && !lines) {
@@ -451,7 +465,7 @@ window.DPSubmit = (() => {
       if (typeof hash !== "string" || !hash) {
         const info = blockedInfo(run);
         return { ...(info ? failed("blocked", `승인할 것이 없습니다 — 막힌 작업 ${info.n}건` + (info.why ? `: ${info.why}` : ""))
-          : failed("nothing_to_approve", "승인할 것이 없습니다")), summary };
+          : failed("nothing_to_approve", retry ? "다시 보낼 실패 요청이 없습니다" : "승인할 것이 없습니다")), summary };
       }
       if (run.backend && run.backend !== backend) return failed("no_backend", "생성 백엔드 설정이 바뀌었습니다 — 계획을 다시 확인해 주세요");
       if (backend === "mock") {
@@ -464,18 +478,19 @@ window.DPSubmit = (() => {
       const warnings = backend === "forge" && run.pre ? [`다시 생성(사전 승인) ${run.pre}건도 함께 실행(선택과 무관) — 사내 사용량이 잡힙니다.`] : [];
       if (skipped) warnings.push(skipped);
       if (!await ask(lines, warnings)) return { ...failed("cancelled", "승인을 취소했습니다"), summary };
-      const latest = await plan(root, only);
+      const latest = await plan(root, only, retry);
       bad = trouble(latest);
       if (bad) return { ...bad, summary };  // 계획을 다시 받지 못함(바쁨·실행 중·오류) — '계획이 바뀜'과 구분해 알린다
       // 상자가 알린 「함께 실행되는 사전 승인 건수」와 「막혀서 빠지는 작업」도 그대로여야 한다 — 그 사이 막힘이 풀린 사전 승인분은
       // 승인 해시에 들지 않은 채 실행되므로, 달라졌으면 다시 보이고 승인받는다.
       if (latest.run.hash !== hash || latest.apply_pending?.length || notes(latest).length || window.DPEnv.backend !== backend
-          || (latest.run.backend && latest.run.backend !== backend)
+          || (latest.run.backend && latest.run.backend !== backend) || latest.run.retry !== run.retry
+          || latest.run.retries !== run.retries
           || (latest.run.pre || 0) !== (run.pre || 0) || blockedNote(latest.run) !== skipped) {
         return { ...failed("stale", "계획이 바뀌었습니다 — 다시 눌러 주세요"), summary };
       }
       // 승인 상자가 보인 설정(pipe)과 같은 판일 때만 서버가 받는다 — 그 사이 모델·장 수가 바뀌었으면 409(stale_settings).
-      return { ...await post({ root, stage, approve: hash, only, expect: sigOf(pipe) }), summary };
+      return { ...await post({ root, stage, approve: hash, only, expect: sigOf(pipe), ...(retry ? { retry } : {}) }), summary };
     } catch (e) { return { ...failed("plan_error", e?.message || String(e)), summary }; }
     finally { paying = false; }
   }

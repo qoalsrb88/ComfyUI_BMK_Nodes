@@ -61547,6 +61547,56 @@ await test("대기 시간 초과·응답이 지연되는 조회", async () => {
     await s.advance(6000); assert.equal(s.reads(), typeof response === "function" ? 1 : 2);
   }
 });
+// BL-46: 1회성 재시도 — 계획·승인 뒤 재확인·제출에 retry 를 싣고, 승인 상자 첫 줄 아래에 재시도 건수를 알린다
+const retryPlan = { ...base, run: { ...base.run, retry: "failed", retries: 1 } };
+const retryPaid = (s, o = {}) => s.api.submitPaid("run", { root, only, retry: "failed", ...o });
+await test("재시도 제출: 질의·승인 줄·요청 본문", async () => {
+  const s = studio({ plans: [retryPlan] }), result = retryPaid(s); await flush();
+  eq(s.elements("P").map(p => p.textContent).slice(0, 3), ["Forge 로 생성 2건을 요청합니다. 사내 사용량이 잡힙니다.",
+    "이 가운데 재시도 1건 — 앞서 실패한 요청을 다시 보냅니다", "모델 " + s.api.modelText(prepare)]);
+  s.click(true); const r = await result; assert(r.ok);
+  eq(s.calls.filter(c => c.path === "pipeline/plan").map(c => c.query), [{ root, only, retry: "failed" }, { root, only, retry: "failed" }]);
+  eq(s.calls.at(-1).body, { root, stage: "run", approve: hash, only, expect: "1:1", retry: "failed" });
+});
+await test("재시도 제출: 반영 뒤의 계획에도 retry · 반영 요청에는 싣지 않음", async () => {
+  const s = studio({ plans: [{ ...retryPlan, apply_pending: ["변경"] }, retryPlan] }), result = retryPaid(s); await flush();
+  eq(s.actions, ["plan", "apply", "plan"]); s.click(true); assert((await result).ok);
+  eq(s.calls.filter(c => c.path === "pipeline/plan").map(c => c.query.retry), ["failed", "failed", "failed"]);
+  eq(s.calls.filter(c => c.path === "jobs/prompt").map(c => c.body),
+    [{ root, stage: "apply", expect: "1:1" }, { root, stage: "run", approve: hash, only, expect: "1:1", retry: "failed" }]);
+});
+await test("재시도 제출: 평소 계획을 준 서버·잘못된 값·다시 보낼 것 없음", async () => {
+  const old = studio({ plans: [base] }), refused = await retryPaid(old);
+  assert.equal(refused.reason, "plan_error"); assert(/재시도 계획/.test(refused.error)); assert(!old.api.asking()); assert(!old.calls.some(c => c.body));
+  for (const retry of ["all", true, "", null, 1]) {
+    const s = studio(), r = await retryPaid(s, { retry });
+    assert.equal(r.reason, "plan_error"); eq(s.calls, []); assert(!s.api.asking());
+  }
+  const none = studio({ plans: [{ ...base, run: { hash: "", need: 0, retry: "failed", retries: 0 } }] });
+  eq(await retryPaid(none), { ok: false, reason: "nothing_to_approve", error: "다시 보낼 실패 요청이 없습니다" });
+  const plainNone = studio({ plans: [{ ...base, run: { hash: "", need: 0 } }] });
+  assert.equal((await plainNone.paid()).error, "승인할 것이 없습니다");
+});
+await test("재시도 제출: 승인 사이 재시도 건수·계획 종류가 바뀌면 stale", async () => {
+  for (const second of [{ ...retryPlan, run: { ...retryPlan.run, retries: 2 } }, base]) {
+    const s = studio({ plans: [retryPlan, second] }), result = retryPaid(s); await flush();
+    s.click(true); assert.equal((await result).reason, "stale"); assert(!s.actions.includes("run"));
+  }
+});
+await test("승인 줄: 재시도 건수(0 이면 줄 없음 · 잘못된 값은 읽지 못함 · 묶음 꼴에서도 둘째 줄)", () => {
+  const s = studio(), line = n => `이 가운데 재시도 ${n}건 — 앞서 실패한 요청을 다시 보냅니다`;
+  eq(s.api.approvalLines({ need: 2, retries: 0 }, prepare), plain(s.api.approvalLines({ need: 2 }, prepare)));
+  assert(!s.api.approvalLines({ need: 2 }, prepare).some(text => text.includes("재시도")));
+  eq(s.api.approvalLines({ need: 2, retries: 2 }, prepare)[1], line(2));
+  for (const retries of [3, -1, 1.5, "1", null, true]) assert.equal(s.api.approvalLines({ need: 2, retries }, prepare), null);
+  const group = (need, quality) => ({ model: model.name, quality, need, images: need, fan_out: true });
+  const rows = s.api.approvalLines({ need: 3, retries: 1, groups: [group(1, "a"), group(2, "b")] });
+  assert.equal(rows[1], line(1)); assert.equal(rows.at(-1), "합계 잡 3건 · 그림 3장");
+});
+await test("계획 질의: 고른 영역이 없으면 retry 를 싣지 않는다", async () => {
+  const s = studio(); await s.api.plan(root, "", "failed"); await s.api.plan(root, only, "failed"); await s.api.plan(root, only);
+  eq(s.calls.map(c => c.query), [{ root }, { root, only, retry: "failed" }, { root, only }]);
+});
 console.log(JSON.stringify(results));
 '''
     script = out / "submit.mjs"
@@ -64520,6 +64570,250 @@ console.log(JSON.stringify(out)); process.exit(0);
 #
 # ── 갈래 D(통합 뒤) ─────────────────────────────────────────────────────
 #
+def bl45_bl46_unit():
+    """BL-45 서버 ①②(작성기 입력의 한글 타깃 이름 · 출력 규칙 — STUDIO_BL45_BL46_SPEC D792–D796) · BL-46(계획의 실패 까닭 failures ·
+    1회성 재시도 retry=failed · 승인 대상의 재시도 건수 retries — D797–D806). 서버 모드 응답에만 있고 로컬판 응답 정본은 그대로다.
+    승인 상자의 줄·질의·요청 본문(submit.js)은 ux_v2a_submit_unit. 실제 생성 서버는 부르지 않는다. --quick 포함."""
+    section("BL-45 · BL-46 — 한글 타깃 이름 · 실패 까닭 · 1회성 재시도 (bl45_bl46_unit)")
+    import types
+    from unittest.mock import AsyncMock, patch
+    from aiohttp.test_utils import make_mocked_request
+    import bmk_design_patch_assist as assist
+    import bmk_design_patch_board as board
+    import bmk_design_patch_jobs as jb
+    import bmk_design_patch_pipeline as pl
+    import bmk_design_patch_runner as runner
+
+    # ── BL-45 ①② ──────────────────────────────────────────────
+    lines = assist._target_lines
+    check(lines({"targets": [{"label": "panel"}]}) == ["Targets in this crop: panel"] and lines({}) == [] and lines({"targets": [{}]}) == [],
+          "BL45 한글이 없는 이름만 있으면 보내는 줄은 예전과 같다")
+    mixed = lines({"targets": [{"label": "머리 장식"}, {"name_en": "ribbon", "label": "리본"}, {"label": "belt"}, {"label": "허리\n끈"}]})
+    check(mixed == ["Targets in this crop: ribbon, belt", assist._KOREAN_TARGETS + "머리 장식, 허리 끈"]
+          and lines({"targets": [{"label": "장갑"}]}) == [assist._KOREAN_TARGETS + "장갑"]
+          and "translate them into English" in assist._KOREAN_TARGETS and "never copy the Korean text" in assist._KOREAN_TARGETS,
+          f"BL45 한글 이름은 옮겨 쓸 작업용 이름 줄에 따로 · 영문 이름이 있으면 그것을 쓴다 {mixed}")
+    contract = assist.OUTPUT_CONTRACT
+    check("Translate Korean names of characters, objects, parts and target labels into English" in contract
+          and "Never put a translated name or a target label inside quotes" in contract
+          and "Preserve names, numbers and literal text" not in contract and len(contract.splitlines()) == 5,
+          "BL45 출력 규칙 — 이름은 옮기고 그림에 넣을 글자만 따옴표 안에 원문 그대로")
+
+    def body(text, instruction="리본을 빨갛게"):
+        try:
+            assist._output(json.dumps({"body_en": text, "summary_ko": "리본을 빨갛게 바꿉니다."}), 1, "tok-secret", instruction)
+            return None
+        except ValueError as e:
+            return str(e)
+
+    check(body("Change the ribbon in @image1 to red.") is None and "한글" in (body("Change the 리본 in @image1 to red.") or "")
+          and "한글" in (body('Change the "리본 장식" in @image1 to red.') or "")
+          and body('Write "리본을 빨갛게" on the sign in @image1.') is None,
+          "BL45 본문 검증은 그대로 — 따옴표 밖 한글·지시문에 없는 따옴표 안 한글은 받지 않는다")
+
+    # ── BL-46 ────────────────────────────────────────────────
+    out = OUT_ROOT / "bl45_bl46"
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    VLM_OUT.mkdir(parents=True, exist_ok=True)
+    env_mock = os.environ.pop(runner.MOCK_ENV, None)
+    try:
+        root, refs_dir, m = _vlm_project("bl45_bl46", [("001_머리 | A: 리본", (128, 128), {}), ("002_장갑", (96, 96), {}),
+                                                         ("003_치마금속장식", (128, 96), {})], refs=[("001_머리.png", (64, 64))])
+        psd = Path(root).parent.parent / "art_DP.psd"
+        psd.write_bytes(b"psd")
+        ids = [c["id"] for c in m["crops"]]
+        early, twice, fresh, done = _pl_job(ids[0], "V0_early"), _pl_job(ids[0], reps=2), _pl_job(ids[1], reps=2), _pl_job(ids[2])
+
+        def edit(mm):
+            mm["source"].update(psd=psd.as_posix(), fingerprint=store.file_fingerprint(str(psd)), crop_group="auto",
+                                clean_plate_layer="auto", base_layer="auto", crop_pixels_group="auto",
+                                refs_dir=Path(refs_dir).as_posix(), glossary="")
+            mm["jobs"] = [twice, fresh, done, early]  # early 는 작업 순서로는 맨 뒤 — 실패 줄의 순서가 작업 순서를 따르는지 본다
+
+        store.update_manifest(root, edit)
+
+        def ledger(job, name, obj):
+            target = Path(root, "cands", job["cell_key"], name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+
+        leak = f"요청 실패 — {root}\\cands\\x.png 를 읽지 못함"
+        ledger(twice, "r0.req.json", {"attempt": 2})
+        ledger(twice, "r0.failed.json", {"error": "Forge 502 — 생성 서버가 응답하지 않습니다", "status": 502, "retryable": True,
+                                         "maybe_billed": True, "phase": "poll", "time": "2026-12-04 18:20:31"})
+        ledger(twice, "r1.failed.json", {"error": "  ", "retryable": False})         # 문구 없음 · 요청 기록 없음
+        ledger(early, "r0.req.json", {"attempt": "x"})
+        ledger(early, "r0.failed.json", {"error": leak, "status": "500", "retryable": True, "time": 7})
+        ledger(fresh, "r0.resp.json", {"ok": True})                                    # 응답은 받고 내려받기만 실패 — 복구 대상(실패 줄 아님)
+        ledger(fresh, "r0.failed.json", {"error": "내려받기 실패", "retryable": True})
+        ledger(done, "r0.done.json", {"call_id": runner.call_id_for(done["cell_key"], 0)})
+        ledger(done, "r1.inflight.json", {})                                           # 끊긴 호출(orphaned) — 실패 줄 아님
+        store.update_manifest(root, lambda mm: mm.update(prepare_inputs=store.prepare_inputs_fp(root, mm)))
+        for sec in pl.SECTIONS:
+            cur = pl.current(root, deep=True)
+            pl.update(root, cur["rev"], sec, cur["settings"][sec])
+        off, on = {"retry_failed": False, "retry_orphans": False}, {"retry_failed": True, "retry_orphans": False}
+        scope = _fj_scope(Path(root).parent.parent)
+        both = [ids[0], ids[1]]
+        only = ",".join(sorted(both))
+
+        def snapshot():
+            return {str(f.relative_to(root)): f.read_bytes() for f in Path(root).rglob("*") if f.is_file()}
+
+        def rejected(fn):
+            try:
+                fn()
+            except board._Reject as e:
+                return e.status, e.extra.get("reason"), e.extra.get("hash")
+            return None
+
+        token = board.set_scope(scope)
+        try:
+            with patch.object(board, "server_mode", return_value=True), patch.object(runner, "forge_enabled", return_value=True):
+                m = store.load_manifest(root)
+                free = board._run_free(root, m, off, mock=False)
+                rows = free["by_crop"]
+                want = [{"call_id": runner.call_id_for(twice["cell_key"], 0), "error": "Forge 502 — 생성 서버가 응답하지 않습니다",
+                         "status": 502, "at": "2026-12-04 18:20:31", "attempt": 2, "maybe_billed": True, "retryable": True},
+                        {"call_id": runner.call_id_for(twice["cell_key"], 1), "error": "실패한 까닭이 기록되지 않았습니다",
+                         "status": None, "at": None, "attempt": 1, "maybe_billed": False, "retryable": False}]
+                last = rows[ids[0]]["failures"][-1] if rows[ids[0]].get("failures") else {}
+                check(rows[ids[0]]["failures"][:2] == want and len(rows[ids[0]]["failures"]) == 3 and rows[ids[0]]["failed"] == 3
+                      and last.get("call_id") == runner.call_id_for(early["cell_key"], 0)
+                      and (last.get("status"), last.get("at"), last.get("attempt")) == (None, None, 1),
+                      f"BL46 실패 까닭 — 한 줄의 꼴 · 작업 순서·호출 번호 순 · 잘못된 값은 null·1 {rows[ids[0]].get('failures')}")
+                check(scope["home"] not in last.get("error", scope["home"]) and last.get("error") == board.public_error(leak)
+                      and last["error"] != leak,
+                      f"BL46 실패 문구는 가린 꼴로만(계정 폴더 경로 없음) {last.get('error')!r}")
+                check(rows[ids[1]]["failures"] == [] and rows[ids[2]]["failures"] == [] and rows[ids[1]]["free"] == 1
+                      and rows[ids[2]]["orphaned"] == 1 and all(isinstance(r.get("failures"), list) for r in rows.values()),
+                      "BL46 내려받기만 실패(복구 대상)·끊긴 호출은 실패 줄이 아니다 · 모든 크롭에 failures 배열")
+                kept = board._run_free(root, m, on, mock=False)["by_crop"]
+                check(kept[ids[0]]["failures"] == rows[ids[0]]["failures"] and kept[ids[0]]["failed"] == 0 and kept[ids[0]]["need"] == 3,
+                      "BL46 저장 설정으로 재시도가 켜져 승인 대기로 옮겨 가도 실패 줄은 남는다")
+                with patch.object(board, "server_mode", return_value=False):
+                    local_rows = board._run_free(root, m, off, mock=False)["by_crop"]
+                    local_sel = board._run_sel(root, m, on, only, mock=False)
+                check(not any("failures" in r for r in local_rows.values()) and "retries" not in local_sel and "groups" not in local_sel,
+                      "BL46 로컬판 응답에는 failures·retries 가 없다")
+
+                plain, again = board._run_sel(root, m, off, only, mock=False), board._run_sel(root, m, on, only, mock=False)
+                lone = board._run_sel(root, m, off, ids[0], mock=False)
+                node = runner.split_approval(runner.plan_calls(m, root, retry_failed=True, retry_orphans=False, only=only), "",
+                                             backend=runner.BACKEND_FORGE)
+                check((plain["need"], plain["retries"]) == (1, 0) and (again["need"], again["retries"]) == (4, 3)
+                      and re.fullmatch(r"[0-9a-f]{12}", again["hash"] or "") and again["hash"] != plain["hash"]
+                      and again["hash"] == node["pending_hash"] and (lone["need"], lone["hash"], lone["retries"]) == (0, "", 0)
+                      and sum(g["need"] for g in again["groups"]) == 4,
+                      f"BL46 재시도 건수 retries · 재시도 계획의 승인 해시는 평소와 다르고 Run 노드의 실행 전 해시와 같다 {plain} {again}")
+                check(board._retry_cfg(off, True) == on and off["retry_failed"] is False and board._retry_cfg(off, False) is off,
+                      "BL46 이 요청의 설정 사본만 켠다(넘긴 설정은 그대로)")
+
+                before = snapshot()
+                with patch.object(board, "_mock_active", return_value=False):
+                    normal = board.pipeline_plan(root, only_ids=both, style=False)
+                    retry = board.pipeline_plan(root, only_ids=both, style=False, retry=True)
+                    retry2 = board.pipeline_plan(root, only_ids=both, style=False, retry=True)
+                    normal2 = board.pipeline_plan(root, only_ids=both, style=False)
+                check("retry" not in normal["run"] and "|t:" not in normal["sig"] and normal["run"]["hash"] == plain["hash"]
+                      and normal["run"]["retries"] == 0 and len(normal["run"]["by_crop"][ids[0]]["failures"]) == 3,
+                      f"BL46 평소 계획 — retry 표지 없음 · retries 0 · by_crop 의 failures {normal['run'].get('retry')} {normal['sig']}")
+                check(retry["run"]["retry"] == "failed" and retry["sig"] == normal["sig"] + "|t:failed" and retry["run"]["hash"] == again["hash"]
+                      and (retry["run"]["need"], retry["run"]["retries"]) == (4, 3)
+                      and retry["run"]["by_crop"] == normal["run"]["by_crop"] and retry["draft"] == normal["draft"],
+                      "BL46 재시도 계획 — run.retry·sig 꼬리·해시·건수 · by_crop·Draft 는 평소 계획 그대로")
+                check(retry2["run"] == retry["run"] and retry2["computed_at"] == retry["computed_at"] and normal2["run"] == normal["run"]
+                      and normal2["sig"] == normal["sig"], "BL46 계획 기억은 재시도 유무로 따로 — 서로 덮지 않는다")
+                check(rejected(lambda: board.pipeline_plan(root, only_ids=[], style=False, retry=True)) == (400, None, None),
+                      "BL46 고른 영역 없는 재시도 계획 400")
+
+                def prompt(approve, retry=None, stage="run", sel=only):
+                    return board.pipeline_prompt(root, stage, approve, sel, None, retry)
+
+                sent, usual = prompt(again["hash"], "failed"), prompt(plain["hash"])
+                run_inputs = lambda t: next(n["inputs"] for n in t["prompt"].values() if n["class_type"] == pl.CLASS["run"])  # noqa: E731
+                check(run_inputs(sent)["retry_failed"] is True and run_inputs(sent)["approve"] == again["hash"] == sent["hash"]
+                      and run_inputs(sent)["retry_orphans"] is False and run_inputs(usual)["retry_failed"] is False
+                      and {k: v for k, v in run_inputs(sent).items() if k not in ("retry_failed", "approve")}
+                      == {k: v for k, v in run_inputs(usual).items() if k not in ("retry_failed", "approve")},
+                      "BL46 재시도 제출의 템플릿 — Run 입력 retry_failed 만 켜지고 그 밖은 평소와 같다")
+                check(rejected(lambda: prompt(plain["hash"], "failed")) == (409, "stale", again["hash"])
+                      and rejected(lambda: prompt(again["hash"])) == (409, "stale", plain["hash"])
+                      and rejected(lambda: prompt(again["hash"], "")) == (409, "stale", plain["hash"]),
+                      "BL46 계획과 제출의 retry 가 다르면 stale(지금 해시)")
+                check(rejected(lambda: prompt(again["hash"], "all")) == (400, None, None)
+                      and rejected(lambda: prompt(again["hash"], True)) == (400, None, None)
+                      and rejected(lambda: prompt("", "failed", "apply", "")) == (400, None, None)
+                      and rejected(lambda: prompt("", "failed", "reroll", "")) == (400, None, None)
+                      and rejected(lambda: prompt(again["hash"], "failed", "draft")) == (400, None, None),
+                      "BL46 retry 는 \"failed\" 만 · 생성(run)에만")
+                with patch.object(board, "server_mode", return_value=False):
+                    local_reject = rejected(lambda: prompt(again["hash"], "failed"))
+                    local_param = rejected(lambda: board._retry_param("failed", only=both))
+                check(local_reject == (400, None, None) == local_param, "BL46 로컬판에서는 retry 를 받지 않는다(400)")
+                check(board._retry_param(None) is False and board._retry_param("") is False and board._retry_param("failed", only=both) is True
+                      and rejected(lambda: board._retry_param("failed", only=[])) == (400, None, None)
+                      and rejected(lambda: board._retry_param("FAILED", only=both)) == (400, None, None),
+                      "BL46 요청 인자 판정")
+                after = snapshot()
+                changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+                check(not changed and pl.current(root, deep=True)["settings"]["run"]["retry_failed"] is False,
+                      f"BL46 재시도 계획·제출 검증은 실행 설정·매니페스트·원장을 쓰지 않는다 {changed}")
+
+                async def routes():
+                    def get(query):
+                        return board.pipeline_plan_handler(make_mocked_request("GET", "/bmk/design_patch/pipeline/plan?" + query))
+
+                    with patch.object(board, "_root_param", return_value=root), patch.object(board, "_mock_active", return_value=False):
+                        ok = await get(f"root=k&only={only}&retry=failed")
+                        usual_plan = await get(f"root=k&only={only}")
+                        bad = [await get(f"root=k&only={only}&retry=all"), await get("root=k&retry=failed"),
+                               await get("root=k&only=,&retry=failed")]
+                        with patch.object(board, "server_mode", return_value=False):
+                            bad.append(await get(f"root=k&only={only}&retry=failed"))
+                    data = json.loads(ok.text)
+                    check(ok.status == 200 and data["run"]["retry"] == "failed" and data["run"]["hash"] == again["hash"]
+                          and "retry" not in json.loads(usual_plan.text)["run"] and [r.status for r in bad] == [400, 400, 400, 400],
+                          f"BL46 계획 라우트의 retry 질의 {ok.status} {[r.status for r in bad]}")
+
+                    seen, sent_args = [], []
+                    service = types.SimpleNamespace(_forge=types.SimpleNamespace(ensure_access=AsyncMock()),
+                                                    submit=lambda *args: seen.append(args) or {"prompt_id": "j_" + "1" * 16, "number": 1})
+                    route = jb.routes(service)[0][2]
+
+                    def template(*args):
+                        sent_args.append(args)
+                        return {"prompt": {}}
+
+                    async def submit(body):
+                        request = make_mocked_request("POST", jb.API + "/jobs/prompt", headers={"Content-Type": "application/json"})
+                        request.read = AsyncMock(return_value=json.dumps(body).encode())
+                        response = await route(request)
+                        return response.status
+                    base_body = {"root": "k", "stage": "run", "approve": again["hash"], "only": only}
+                    with patch.dict(os.environ, {runner.MOCK_ENV: "1"}), patch.object(board, "_root_param", return_value=root), \
+                            patch.object(board, "pipeline_prompt", side_effect=template):
+                        codes = [await submit(dict(base_body, retry="failed")), await submit(base_body),
+                                 await submit(dict(base_body, retry=True)), await submit(dict(base_body, retry_failed="1"))]
+                    check(codes == [200, 200, 400, 400] and [a[-1] for a in sent_args] == ["failed", None] and len(seen) == 2
+                          and all(a[:5] == (root, "run", again["hash"], only, None) for a in sent_args),
+                          f"BL46 제출 라우트 — retry 를 그대로 넘기고 글이 아닌 값·모르는 키는 400 {codes} {sent_args}")
+                asyncio.run(routes())
+
+            with patch.object(board, "_mock_active", return_value=True):
+                spec = _pl_api()["routes"]["GET /pipeline/plan"]
+                local = board.pipeline_plan(root, only_ids=both, style=False)["run"]
+                diff = _pl_shape(spec["ok"]["run"], local, spec, "run")
+                check(not diff and "retry" not in local and "retries" not in local and "failures" not in local["by_crop"][ids[0]],
+                      f"BL46 로컬판 계획 응답은 정본 그대로 {diff}")
+        finally:
+            board.reset_scope(token)
+    finally:
+        if env_mock is not None:
+            os.environ[runner.MOCK_ENV] = env_mock
+
+
 def ux_v2b_dev_unit():
     """UX v2-B 갈래 D — 가짜 Forge 를 상대로 모델이 섞인 실행(D550 · 명세 ❓7). --quick 포함."""
     section("UX v2-B — 가짜 Forge 의 섞인 모델 실행 (ux_v2b_dev_unit)")
@@ -79908,7 +80202,7 @@ async def _fj_routes(jobs, out, api, *, http=False):
         with patch.object(jobs.board, "pipeline_prompt", side_effect=pipeline) as build, \
                 patch.object(jobs.backend, "mock_enabled", return_value=True):
             check(await call("POST", "prompt", {"root": key, "stage": "apply"}) == (200, accepted), "FJ21 작업 접수 계약")
-            build.assert_called_with(root, "apply", None, None, None)
+            build.assert_called_with(root, "apply", None, None, None, None)  # 끝 = retry(BL-46 — 싣지 않으면 None)
             count = build.call_count
             check((await call("POST", "prompt", {"root": key, "stage": "apply", "prompt": {}}))[0] == 400
                   and build.call_count == count, "FJ22 클라이언트 프롬프트·모르는 키 거절")
@@ -81381,6 +81675,8 @@ if __name__ == "__main__":
         ux_v2b_plan_unit()
     if want("ux_v2b_dev_unit"):
         ux_v2b_dev_unit()
+    if want("bl45_bl46_unit"):
+        bl45_bl46_unit()
     if want("ux_v2c_invariant_unit"):
         ux_v2c_invariant_unit()
     if want("ux_v2c_core_unit"):

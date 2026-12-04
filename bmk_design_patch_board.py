@@ -6087,6 +6087,43 @@ def _run_plans(root: str, m: dict, run_cfg: dict, only: str = "", mock: bool | N
     return runner, backend, plan, runner.split_approval(plan, "", backend=backend)
 
 
+RETRY_FAILED = "failed"                  # 요청 인자 retry 의 하나뿐인 값(BL-46 D801) — 그 요청 한 번만 실패한 호출을 다시 보낸다
+_NO_FAILURE_TEXT = "실패한 까닭이 기록되지 않았습니다"
+
+
+def _retry_param(retry, *, stage: str | None = None, only=True) -> bool:
+    """요청 인자 retry(BL-46 D801·D804) → 이 요청 한 번만 실패한 호출을 다시 보낼지. 없거나 빈 값 = 아니오, "failed" = 예,
+    그 밖은 400. 서버 모드에만 있다(로컬판은 Run 위젯·실행 설정) · 생성(run)에만 · 고른 영역(only)이 있을 때만 — 빈 only 는
+    승인 해시를 만들지 않는다. 실행 설정 파일은 읽지도 쓰지도 않는다."""
+    if retry is None or retry == "":
+        return False
+    if retry != RETRY_FAILED:
+        raise _Reject(400, f"retry 는 {RETRY_FAILED!r} 만 받습니다: {retry!r}")
+    if not server_mode():
+        raise _Reject(400, "retry 는 서버 모드에서만 씁니다 — 로컬판은 실행 설정의 retry_failed")
+    if stage is not None and stage != "run":
+        raise _Reject(400, f"retry 는 생성(run)에만 씁니다: {stage!r}")
+    if not only:
+        raise _Reject(400, "retry 는 only(고른 크롭 명시 목록)와 함께 씁니다")
+    return True
+
+
+def _retry_cfg(run_cfg: dict, retry: bool) -> dict:
+    """이 요청의 Run 설정: retry 면 저장된 값의 사본에 retry_failed 만 켠다(저장된 설정은 그대로)."""
+    return {**run_cfg, "retry_failed": True} if retry else run_cfg
+
+
+def _failure_row(e: dict) -> dict:
+    """계획의 실패 호출 하나 → 응답의 실패 줄(BL-46 D798). 문구는 원장의 실패 문구를 가린 꼴(public_error)로만 싣는다."""
+    info = e.get("info") or {}
+    text, status, at, attempt = (info.get(k) for k in ("error", "status", "failed_at", "attempt"))
+    return {"call_id": e["call_id"],
+            "error": public_error(text.strip()) if isinstance(text, str) and text.strip() else _NO_FAILURE_TEXT,
+            "status": status if type(status) is int else None, "at": at if isinstance(at, str) else None,
+            "attempt": attempt if type(attempt) is int and attempt >= 1 else 1,
+            "maybe_billed": bool(info.get("maybe_billed")), "retryable": bool(info.get("retryable"))}
+
+
 def _run_free(root: str, m: dict, run_cfg: dict, mock: bool | None = None) -> dict:
     """only 없는 Run 계획: by_crop(크롭별 승인 필요·발사 불가·사전 승인·복구·완료·실패·orphaned·실행 중·예상 USD — 옛 셀은 _stale)·pre·free·
     est_usd_pre(재굴림은 approve·only 와 무관하게 Run 실행 때 함께 과금)·running + 비운 선택 필드(hash "" 등). 실패하면 {error}
@@ -6114,6 +6151,15 @@ def _run_free(root: str, m: dict, run_cfg: dict, mock: bool | None = None) -> di
             row(e)[1][key] += 1
     for k, entries in need.items():
         rows[k]["est_usd"] = list(runner.estimate_calls(entries))
+    if server_mode():
+        # BL-46 D797–D800: 지금 생성 조건에서 실패 상태인 호출의 까닭(서버 모드 응답에만 — 로컬판의 응답 정본은 그대로). 저장 설정으로
+        # 재시도가 켜져 그 호출이 승인 대기(pending)로 옮겨 가 있어도 싣는다. 순서 = 작업 순서 · 호출 번호.
+        order = {job.get("cell_key"): i for i, job in enumerate(m.get("jobs") or []) if isinstance(job, dict)}
+        failed = [*plan["failed"], *(e for e in plan["pending"] if e.get("kind") == "retry_failed")]
+        for e in sorted(failed, key=lambda e: (order.get(e["cell_key"], len(order)), e["rep"])):
+            row(e)[1].setdefault("failures", []).append(_failure_row(e))
+        for r in rows.values():
+            r.setdefault("failures", [])
     return {"hash": "", "backend": backend, "need": 0, "pre": len(ap["preapproved"]), "free": len(ap["free"]), "filtered": 0,
             "est_usd": [0.0, 0.0], "est_usd_pre": list(runner.estimate_calls(ap["preapproved"])), "credits": [0, 0], "reasons": [],
             "by_crop": rows, "running": is_running(root)}
@@ -6186,7 +6232,8 @@ def _run_sel(root: str, m: dict, run_cfg: dict, only: str, mock: bool | None = N
              unread: list | None = None) -> dict:
     """선택(only) Run 계획: hash(노드 Run 이 같은 only 로 대조할 실행 전 해시)·need·filtered·est_usd·credits·reasons. only 의 style
     토큰은 뺀다(Run 위젯과 같은 문자열 — pl.strip_style). groups=False 면 승인 상자용 묶음(서버 모드의 groups)을 만들지 않는다 —
-    해시·건수만 다시 확인하는 제출 검증용. unread = _approval_groups 의 같은 인자."""
+    해시·건수만 다시 확인하는 제출 검증용. unread = _approval_groups 의 같은 인자. 서버 모드에는 retries(need 가운데 실패 재시도
+    건수 — run_cfg 의 retry_failed 가 켜져 있을 때만 0 보다 큼)도 싣는다."""
     try:
         runner, _backend, plan, ap = _run_plans(root, m, run_cfg, pl.strip_style(only), mock)
     except Exception as e:  # _run_free 와 같은 이유
@@ -6202,6 +6249,8 @@ def _run_sel(root: str, m: dict, run_cfg: dict, only: str, mock: bool | None = N
     return {"hash": ap["pending_hash"], "need": len(ap["needs_approval"]), "filtered": plan["filtered"], "est_usd": [lo, hi],
             "credits": [round(lo * runner.CREDITS_PER_USD), round(hi * runner.CREDITS_PER_USD)],
             "reasons": [{"reason": r, "n": n} for r, n in reasons.items()] + blocked,
+            # BL-46 D805: 승인 대상 가운데 앞서 실패한 요청을 다시 보내는 건수(서버 모드 — 승인 상자의 「재시도 n건」 줄)
+            **({"retries": sum(1 for e in ap["needs_approval"] if e.get("kind") == "retry_failed")} if server_mode() else {}),
             **({"groups": _approval_groups(ap["needs_approval"], root, unread)} if groups and server_mode() else {})}
 
 
@@ -6405,7 +6454,7 @@ def _plan_ok(plan: dict) -> bool:
     return not any("error" in (plan[k] or {}) for k in ("run", "draft"))
 
 
-def pipeline_plan(root: str, settings: dict | None = None, *, only_ids, style: bool, confirm=()) -> dict:
+def pipeline_plan(root: str, settings: dict | None = None, *, only_ids, style: bool, confirm=(), retry: bool = False) -> dict:
     """GET /pipeline/plan 본문(STUDIO_S3_SPEC §2.4 — aiohttp 없음, 라우트는 asyncio.to_thread). settings 가 None 이면(라우트) 서명을
     잡은 뒤 pl.current(root, m, deep=True)(설정 패널과 같은 값)와 그 confirm(notes 의 '설정 미확인')을 읽는다 — 그 사이 저장된
     설정·스펙은 다음 서명에서 달라져 다시 계산된다(설정을 먼저 읽으면 옛 설정으로 계산한 결과가 새 서명으로 기억됨). 넘기면(노드 대조
@@ -6430,7 +6479,12 @@ def pipeline_plan(root: str, settings: dict | None = None, *, only_ids, style: b
     only 없는 계획은 state 의 plan_v·draft_chip 이 쓴다(plan_v 는 파일 서명만 본다). 파일은 apply=full 일 때
     화풍 입력 vlm/img(내용 주소)만 쓸 수 있다. 매니페스트는 한 번 읽고 manifest_lock 은 쥐지 않는다.
     mock 스위치도 한 번 읽어 서명·네 계산(run·draft × free·선택)에 같이 넘긴다 — 계산마다 다시 읽으면 계산 중 _MOCK_API 가 바뀔 때
-    'backend mock + 실제 백엔드 해시' 계획이 mock 서명으로 기억돼 Studio 가 그 해시를 '[MOCK]' 페이지 상자로 승인할 수 있음(r1-07)."""
+    'backend mock + 실제 백엔드 해시' 계획이 mock 서명으로 기억돼 Studio 가 그 해시를 '[MOCK]' 페이지 상자로 승인할 수 있음(r1-07).
+    retry(BL-46 D801 — 라우트가 _retry_param 으로 검증한 값) = 선택 Run 계획만 retry_failed 를 켠 설정 사본으로 계산한다: 고른 영역의
+    실패한 호출이 승인 대상에 들어가 해시가 평소 계획과 다르다. only 없는 계획(by_crop·failures)·Draft 계획·저장된 설정은 그대로다.
+    기억은 retry 별로 따로, 응답 run.retry = "failed"·sig 꼬리 "|t:failed" 로 평소 계획과 가른다."""
+    if retry and not only_ids:
+        raise _Reject(400, "retry 는 only(고른 크롭 명시 목록)와 함께 씁니다")
     m = store.load_manifest(root)
     starts, busy = _starts(root), _busy(root)
     mock = _mock_active(root)
@@ -6449,7 +6503,7 @@ def pipeline_plan(root: str, settings: dict | None = None, *, only_ids, style: b
         memo = _PLAN_MEMO.setdefault(rk, {"free": None, "sel": {}})
         f = memo["free"]
         free = f if f is not None and (f["sig"], f["settings"]) == (sig, skey) and _plan_ok(f) else None
-        sel = memo["sel"].get((sig, skey, only)) if only else None
+        sel = memo["sel"].get((sig, skey, only, retry)) if only else None
     new_free, new_sel = free is None, bool(only) and sel is None
     unread: list = []  # 입력 파일을 읽지 못해 승인 상자의 어림(input_shrink)을 못 한 생성 조건 — 있으면 이 선택 계획은 기억하지 않는다
     if new_free:
@@ -6457,7 +6511,8 @@ def pipeline_plan(root: str, settings: dict | None = None, *, only_ids, style: b
                 "draft": _draft_free(root, m, settings, mock)}
     if new_sel:
         sel = {"computed_at": _now_text(),
-               "run": None if "error" in free["run"] else _run_sel(root, m, settings["run"], only, mock, unread=unread),
+               "run": None if "error" in free["run"]
+               else _run_sel(root, m, _retry_cfg(settings["run"], retry), only, mock, unread=unread),
                "draft": None if "hash" not in free["draft"] or free["draft"]["hash"] is None
                else _draft_sel(root, m, settings, only, mock)}
     after, moved = _busy(root), tuple(a != b for a, b in zip(starts, _starts(root)))
@@ -6469,7 +6524,7 @@ def pipeline_plan(root: str, settings: dict | None = None, *, only_ids, style: b
                 memo["free"] = free
                 memo["sel"] = {k: v for k, v in memo["sel"].items() if k[:2] == (sig, skey)}
             if new_sel and _plan_ok(sel) and _plan_ok(free) and not unread:  # free 오류로 비운 칸(None)을 기억하면 free 가 회복된 뒤에도 빈 선택 필드(hash "")
-                memo["sel"][(sig, skey, only)] = sel
+                memo["sel"][(sig, skey, only, retry)] = sel
                 while len(memo["sel"]) > _PLAN_SEL_MAX:
                     memo["sel"].pop(next(iter(memo["sel"])))
     run, draft = copy.deepcopy(free["run"]), copy.deepcopy(free["draft"])
@@ -6481,6 +6536,8 @@ def pipeline_plan(root: str, settings: dict | None = None, *, only_ids, style: b
         row["selected"] = cid in chosen
     if after[0] and "error" not in run:
         run["running"] = True
+    if retry and "error" not in run:
+        run["retry"] = RETRY_FAILED  # 이 계획이 재시도 계획이라는 표지 — submit.js 가 옛 서버(인자를 무시하는)를 이것으로 가린다
     if after[1]:
         draft = {"running": True}
     if not steady:
@@ -6488,17 +6545,18 @@ def pipeline_plan(root: str, settings: dict | None = None, *, only_ids, style: b
         if ran != busy:
             r_sig, d_sig = _plan_sigs(root, m, ran, refs_v, mock)
             sig = f"r:{r_sig}|d:{d_sig}"
-    return {"sig": sig + (f"|o:{only}" if only else ""), "computed_at": (sel or free)["computed_at"],
+    return {"sig": sig + (f"|o:{only}" if only else "") + (f"|t:{RETRY_FAILED}" if retry else ""),
+            "computed_at": (sel or free)["computed_at"],
             "agent_approve": _agent_state(root),
             "notes": _plan_notes(root, m, settings, confirm), "apply_pending": _apply_pending(root, m, settings), "run": run, "draft": draft}
 
 
-def _plan_route(root: str, ids: list[str], style: bool) -> dict | None:
+def _plan_route(root: str, ids: list[str], style: bool, retry: bool = False) -> dict | None:
     """GET /pipeline/plan(라우트 스레드): 계획 잠금을 기다리지 않는다 — 못 잡으면 None(202 busy, JS 는 0.5초 뒤 한 번 다시)."""
     if not _PLAN_LOCK.acquire(blocking=False):
         return None
     try:
-        return pipeline_plan(root, only_ids=ids, style=style)
+        return pipeline_plan(root, only_ids=ids, style=style, retry=retry)
     finally:
         _PLAN_LOCK.release()
 
@@ -6509,7 +6567,7 @@ def _plan_free(root: str) -> dict | None:
         return memo["free"] if memo else None
 
 
-def pipeline_prompt(root: str, stage, approve=None, only=None, expect=None) -> dict:
+def pipeline_prompt(root: str, stage, approve=None, only=None, expect=None, retry=None) -> dict:
     """GET /pipeline/prompt(S3b 계약 §1) → {stage, prompt, targets, hash, only, sig: "<pipeline rev>:<매니페스트 rev>"}. 앞에서 걸리면
     거기서 끝난다(파일을 쓰지 않음 — 계획 라우트처럼 apply=full 인 draft 의 ⑧ 계획만 화풍 입력 vlm/img 내용 주소 파일을 쓸 수 있음,
     manifest_lock 을 쥐지 않음):
@@ -6526,10 +6584,14 @@ def pipeline_prompt(root: str, stage, approve=None, only=None, expect=None) -> d
     ⑨ Claude 승인 모드 상한 초과 409 agent_cap(run·draft·reroll, error·reason 만) ⑩ pl.build_prompt.
     reroll 은 ⑥–⑧ 대신 Prepare 'cell' 갈라짐만 막는다(D170 — 먼저 무료 반영, cost 갈라짐은 허용). 매니페스트·
     pipeline.json 은 한 번 읽은 같은 값으로 판정·해시·템플릿까지(두 번 읽으면 그 사이 다른 창·그래프가 바꾼 값이 판정 없이 템플릿에
-    실림 — r1-21). targets = 무료 null, 유료 [출력 노드 키], hash = 대조한 approve(reroll·무료 ""), only = 정규 only(reroll·무료 "")."""
+    실림 — r1-21). targets = 무료 null, 유료 [출력 노드 키], hash = 대조한 approve(reroll·무료 ""), only = 정규 only(reroll·무료 "").
+    retry(BL-46 D801·D803 — 서버 모드 jobs/prompt 의 "failed" 만, _retry_param 이 ② 에서 검증) = 이 제출 한 번만 실패한 호출을 다시
+    보낸다: ⑧ 의 해시 재계산·⑨ 의 상한 어림·⑩ 의 템플릿(Run 노드 입력 retry_failed)에 같은 설정 사본(_retry_cfg)을 쓴다 — 계획을
+    retry 로 받았으면 제출도 retry 로 와야 해시가 맞는다(다르면 stale). 실행 설정 파일은 쓰지 않는다."""
     if stage not in pl.STAGES:
         raise _Reject(400, f"모르는 stage 입니다: {stage!r} (stage: {', '.join(pl.STAGES)})")
     approve, only = approve or "", only or ""
+    retry = _retry_param(retry, stage=stage, only=only.strip())
     paid = stage in ("run", "draft")
     if paid and not pl._HASH_RE.fullmatch(approve):
         raise _Reject(400, f"{stage} 는 승인 해시(12자 소문자 hex)가 필요합니다: {approve!r}")
@@ -6541,6 +6603,8 @@ def pipeline_prompt(root: str, stage, approve=None, only=None, expect=None) -> d
     m = store.load_manifest(root)
     cur = pl.current(root, m, deep=True)
     settings = cur["settings"]
+    if retry and settings is not None:  # 이 제출의 설정 사본(run.retry_failed 만 다름) — ④ 의 판정(cur)은 저장된 값 그대로
+        settings = {**settings, "run": _retry_cfg(settings["run"], True)}
     if paid:  # 깨진 설정은 ④ 가 409 — 그 전에도 크롭 형식·매니페스트 밖 크롭은 400
         toks = pl._only_tokens(only)
         style = any(pl._is_style(t) for t in toks) and settings is not None and settings["draft"]["apply"] == "full"
@@ -7541,7 +7605,8 @@ def _server_pipeline_update(root, rev, section, values):
 async def pipeline_prompt_handler(request: web.Request) -> web.StreamResponse:
     q = request.query
     root = _root_param(q.get("root"))
-    return _json(await asyncio.to_thread(pipeline_prompt, root, q.get("stage"), q.get("approve"), q.get("only"), q.get("expect")))
+    return _json(await asyncio.to_thread(pipeline_prompt, root, q.get("stage"), q.get("approve"), q.get("only"), q.get("expect"),
+                                         q.get("retry")))
 
 
 @_guard
@@ -7552,7 +7617,8 @@ async def pipeline_plan_handler(request: web.Request) -> web.StreamResponse:
     if style not in ("0", "1"):
         raise _Reject(400, "style 은 0 또는 1 이어야 합니다")
     ids = [t.strip() for t in (q.get("only") or "").split(",") if t.strip()]
-    res = await asyncio.to_thread(_plan_route, root, ids, style == "1")
+    retry = _retry_param(q.get("retry"), only=ids)  # BL-46 D801·D804 — 서버 모드의 1회성 재시도 계획(only 가 있을 때만)
+    res = await asyncio.to_thread(_plan_route, root, ids, style == "1", retry)
     return _json({"busy": True}, status=202) if res is None else _json(res)
 
 

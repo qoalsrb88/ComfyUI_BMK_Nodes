@@ -9,7 +9,7 @@ pipeline.build_prompt — 승인·차단 판정까지 끝난 것)을 이 프로�
   D338). Export 는 계정당 한 번에 하나, 계정당 대기 작업 max_pending. 대기열·기록 모양은 ComfyUI /api/queue·/api/history/<id> 중
   Studio 가 읽는 부분과 같다(tools/fixtures/server_api.json — pipeline.js 의 place·record·endOf·paidReport 를 그대로 쓴다).
 - routes(runner): POST jobs/prompt · GET·POST jobs/queue · GET jobs/history/{prompt_id}. 화면은 템플릿을 보내지 않는다 —
-  {root, stage, expect?, approve?, only?} 만 보내고 서버가 board.pipeline_prompt 로 판정·템플릿을 만든다.
+  {root, stage, expect?, approve?, only?, retry?} 만 보내고 서버가 board.pipeline_prompt 로 판정·템플릿을 만든다.
 
 공용 자리(감독관) — 머리만. 구현은 F1 갈래 J.
 """
@@ -612,10 +612,10 @@ def routes(runner: JobRunner) -> tuple:
     @board._guard
     async def submit(request):
         data = await board._body(request)
-        if set(data) - {"root", "stage", "expect", "approve", "only"}:
+        if set(data) - {"root", "stage", "expect", "approve", "only", "retry"}:
             raise board._Reject(400, "작업 요청에 허용하지 않는 키가 있습니다")
         if any(not isinstance(value, str) for value in data.values()):
-            raise board._Reject(400, "작업 요청의 root·stage·expect·approve·only 는 문자열이어야 합니다")
+            raise board._Reject(400, "작업 요청의 root·stage·expect·approve·only·retry 는 문자열이어야 합니다")
         root = board._root_param(data.get("root"))
         account = scope()
         stage = data.get("stage")
@@ -631,8 +631,9 @@ def routes(runner: JobRunner) -> tuple:
             if cancelled:
                 raise board._Reject(409, f"생성 백엔드가 바뀌어 다시 생성 대기 {cancelled}건을 취소했습니다 — 계획을 다시 확인해 주세요.",
                                     reason="rerolls_reset", cancelled=cancelled)
+        # retry("failed" — BL-46 D801): 이 제출 한 번만 실패한 호출을 다시 보낸다. 검증·해시 대조·템플릿은 board.pipeline_prompt 가 한다
         res = await asyncio.to_thread(board.pipeline_prompt, root, stage, data.get("approve"),
-                                      data.get("only"), data.get("expect"))
+                                      data.get("only"), data.get("expect"), data.get("retry"))
         if forge is not None:
             limit = forge.context(account)["options"]["concurrency"]
             for node in res["prompt"].values():

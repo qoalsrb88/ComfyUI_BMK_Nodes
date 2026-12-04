@@ -623,8 +623,11 @@ def _ledger_info(files: dict) -> dict:
         info.update(slots=[s.get("file") for s in done.get("slots") or []], credits=done.get("credits"),
                     partial=bool(done.get("partial")))
     if isinstance(failed, dict):
+        req = files.get("req")
+        # failed_at·attempt = 실패한 그 시도의 시각·시도 번호(원장 req.attempt — 없거나 잘못됐으면 1). 계획 응답의 실패 줄이 쓴다
         info.update(error=failed.get("error"), status=failed.get("status"), retryable=failed.get("retryable"),
-                    maybe_billed=failed.get("maybe_billed"), phase=failed.get("phase"))
+                    maybe_billed=failed.get("maybe_billed"), phase=failed.get("phase"), failed_at=failed.get("time"),
+                    attempt=max(1, _nonneg_int(req.get("attempt"), 1)) if isinstance(req, dict) else 1)
     return info
 
 
