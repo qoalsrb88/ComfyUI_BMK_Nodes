@@ -236,6 +236,7 @@ window.DPSubmit = (() => {
   const groupShrink = (g) => (Number.isSafeInteger(g?.input_shrink) && g.input_shrink >= 1 && g.input_shrink <= g.need
     ? g.input_shrink : 0);
   const shrinkLine = (n) => `입력이 큰 잡 ${n}건은 큰 입력부터 줄여 보냅니다`;
+  const retryLine = (n) => `이 가운데 재시도 ${n}건 — 앞서 실패한 요청을 다시 보냅니다`;
 
   // 서버가 계획에 실은 「승인 대상 가운데 앞서 실패한 요청을 다시 보내는 건수」. 값이 실렸는데 0 이상 need 이하의 정수가 아니면 null.
   function retryCount(run) {
@@ -257,7 +258,7 @@ window.DPSubmit = (() => {
       groups = [{ ...prepare, images: run.need * prepare.n, fan_out: modelInfo(prepare.model)?.fan_out }];
     }
     const lines = [`Forge 로 생성 ${run.need}건을 요청합니다. 사내 사용량이 잡힙니다.`];
-    if (retries) lines.push(`이 가운데 재시도 ${retries}건 — 앞서 실패한 요청을 다시 보냅니다`);
+    if (retries) lines.push(retryLine(retries));
     if (groups.length === 1) {
       const g = groups[0];
       lines.push(`모델 ${modelText(g)}`, `잡 ${run.need}건 · 그림 ${g.images}장`);
@@ -469,7 +470,10 @@ window.DPSubmit = (() => {
       }
       if (run.backend && run.backend !== backend) return failed("no_backend", "생성 백엔드 설정이 바뀌었습니다 — 계획을 다시 확인해 주세요");
       if (backend === "mock") {
-        lines = [`[MOCK] 과금 없음 — 생성 ${run.need}건`, "mock 백엔드 — 승인 코드가 mock 에 묶여 있어 유료 실행을 승인하지 못합니다."];
+        const retries = retryCount(run);
+        if (retries === null) return { ...failed("plan_error", "계획의 재시도 건수를 읽지 못했습니다"), summary };
+        lines = [`[MOCK] 과금 없음 — 생성 ${run.need}건`, ...(retries ? [retryLine(retries)] : []),
+          "mock 백엔드 — 승인 코드가 mock 에 묶여 있어 유료 실행을 승인하지 못합니다."];
       } else if (!grouped) {
         lines = approvalLines(run, run.prepare || current.prepare || pipe?.settings?.prepare);
         if (!lines) return { ...failed("plan_error", "모델 설정을 읽지 못했습니다"), summary };

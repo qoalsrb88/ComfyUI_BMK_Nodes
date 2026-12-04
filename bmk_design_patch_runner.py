@@ -250,7 +250,7 @@ def _nonneg_int(v: Any, default: int) -> int:
         return default
     try:
         iv = int(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError = 무한대(JSON 의 1e309 등)
         return default
     return iv if iv >= 0 and iv == v else default
 

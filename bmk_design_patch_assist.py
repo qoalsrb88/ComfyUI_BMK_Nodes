@@ -55,12 +55,12 @@ _ROLES = {
 }
 OUTPUT_CONTRACT = """Write only the request paragraph. The application supplies the input image list, the canvas rules for framing, composition and aspect ratio, and the rule to preserve everything outside the target. Omit these from your paragraph.
 Describe what to change in @image1 and how. Use other images in the roles given in <user_prompt>. Refer to images only as @image1, @image2, etc., using only listed numbers.
-Translate the user's instruction into English. This is an explicit translation request. Translate Korean names of characters, objects, parts and target labels into English as well (romanize a proper name that has no English form); keep numbers as written. Only literal text that must appear in the image stays in its original script: copy it exactly as the user wrote it and put it inside double quotes. Never put a translated name or a target label inside quotes.
+Translate the user's instruction into English. This is an explicit translation request. Translate Korean names of characters, objects, parts and target labels into English as well (romanize a proper name that has no English form); keep numbers as written. Only literal text that must appear in the image stays in its original script: copy it exactly as the user wrote it and put it inside double quotes. Do not put a translated name inside quotes, and quote a target label only when the user asks for that exact text to appear in the image.
 Leave unspecified visual attributes open. Refer to the appropriate reference for details it supplies without inventing them.
 Return only a JSON object with two string fields: body_en (the English request paragraph, at most 1500 characters, with no line beginning with Input images, Canvas:, Preserve:, Notes: or Request:) and summary_ko (one or two Korean sentences describing the requested edit)."""
 
-_KOREAN_TARGETS = ("Target labels written in Korean (working names — translate them into English when you refer to them; "
-                   "never copy the Korean text): ")
+_KOREAN_TARGETS = ("Target labels written in Korean (working names — translate them into English when you refer to the "
+                   "targets; copy the Korean text only if the user asks for that exact text to appear in the image): ")
 _HEADS = ("Input images", "Canvas:", "Preserve:", "Notes:", "Request:")
 _QUOTED = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d|\u300c[^\u300d\n]*\u300d')
 _REQUIRED = ("root", "crop_id", "seen", "crop_sig")

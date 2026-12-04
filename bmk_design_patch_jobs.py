@@ -619,6 +619,8 @@ def routes(runner: JobRunner) -> tuple:
         root = board._root_param(data.get("root"))
         account = scope()
         stage = data.get("stage")
+        # 잘못된 retry(값·단계·빈 only)는 여기서 400 — 아래의 접근 확인·다시 생성 예약 정리(매니페스트를 바꾼다)보다 먼저
+        board._retry_param(data.get("retry"), stage=stage, only=(data.get("only") or "").strip())
         selected_backend = backend.backend_name(root) if stage in ("run", "draft", "reroll") else None
         forge = None
         if selected_backend is not None and selected_backend != backend.BACKEND_MOCK:

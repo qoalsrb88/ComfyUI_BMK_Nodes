@@ -6089,13 +6089,17 @@ def _run_plans(root: str, m: dict, run_cfg: dict, only: str = "", mock: bool | N
 
 RETRY_FAILED = "failed"                  # 요청 인자 retry 의 하나뿐인 값(BL-46 D801) — 그 요청 한 번만 실패한 호출을 다시 보낸다
 _NO_FAILURE_TEXT = "실패한 까닭이 기록되지 않았습니다"
+# 실패 문구 속의 주소 꼴(URL · IPv4[:포트] · 점이 든 호스트:포트). public_error 는 경로만 가리고 URL 은 남기므로, 원장의 문구를
+# 화면에 싣는 실패 줄에서는 주소를 먼저 가린다 — 백엔드가 고정 문구로 못 바꾼 예외(연결 실패의 repr 등)에 주소가 실릴 수 있다.
+_FAILURE_ADDR = re.compile(r"""(?i)[a-z][a-z0-9+.-]*://[^\s<>"',;|)\]]+|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?"""
+                           r"""|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+:\d+""")
 
 
 def _retry_param(retry, *, stage: str | None = None, only=True) -> bool:
-    """요청 인자 retry(BL-46 D801·D804) → 이 요청 한 번만 실패한 호출을 다시 보낼지. 없거나 빈 값 = 아니오, "failed" = 예,
-    그 밖은 400. 서버 모드에만 있다(로컬판은 Run 위젯·실행 설정) · 생성(run)에만 · 고른 영역(only)이 있을 때만 — 빈 only 는
-    승인 해시를 만들지 않는다. 실행 설정 파일은 읽지도 쓰지도 않는다."""
-    if retry is None or retry == "":
+    """요청 인자 retry(BL-46 D801·D804) → 이 요청 한 번만 실패한 호출을 다시 보낼지. 없음(None) = 아니오, "failed" = 예,
+    그 밖은(빈 글 포함) 400. 서버 모드에만 있다(로컬판은 Run 위젯·실행 설정) · 생성(run)에만 · 고른 영역(only)이 있을 때만 —
+    빈 only 는 승인 해시를 만들지 않는다. 실행 설정 파일은 읽지도 쓰지도 않는다."""
+    if retry is None:
         return False
     if retry != RETRY_FAILED:
         raise _Reject(400, f"retry 는 {RETRY_FAILED!r} 만 받습니다: {retry!r}")
@@ -6114,11 +6118,13 @@ def _retry_cfg(run_cfg: dict, retry: bool) -> dict:
 
 
 def _failure_row(e: dict) -> dict:
-    """계획의 실패 호출 하나 → 응답의 실패 줄(BL-46 D798). 문구는 원장의 실패 문구를 가린 꼴(public_error)로만 싣는다."""
+    """계획의 실패 호출 하나 → 응답의 실패 줄(BL-46 D798). 문구는 원장의 실패 문구에서 주소를 <주소> 로 바꾸고 경로를 가린
+    꼴(public_error)로만 싣는다."""
     info = e.get("info") or {}
     text, status, at, attempt = (info.get(k) for k in ("error", "status", "failed_at", "attempt"))
     return {"call_id": e["call_id"],
-            "error": public_error(text.strip()) if isinstance(text, str) and text.strip() else _NO_FAILURE_TEXT,
+            "error": (public_error(_FAILURE_ADDR.sub("<주소>", text.strip())) if isinstance(text, str) and text.strip()
+                      else _NO_FAILURE_TEXT),
             "status": status if type(status) is int else None, "at": at if isinstance(at, str) else None,
             "attempt": attempt if type(attempt) is int and attempt >= 1 else 1,
             "maybe_billed": bool(info.get("maybe_billed")), "retryable": bool(info.get("retryable"))}
@@ -6586,8 +6592,9 @@ def pipeline_prompt(root: str, stage, approve=None, only=None, expect=None, retr
     pipeline.json 은 한 번 읽은 같은 값으로 판정·해시·템플릿까지(두 번 읽으면 그 사이 다른 창·그래프가 바꾼 값이 판정 없이 템플릿에
     실림 — r1-21). targets = 무료 null, 유료 [출력 노드 키], hash = 대조한 approve(reroll·무료 ""), only = 정규 only(reroll·무료 "").
     retry(BL-46 D801·D803 — 서버 모드 jobs/prompt 의 "failed" 만, _retry_param 이 ② 에서 검증) = 이 제출 한 번만 실패한 호출을 다시
-    보낸다: ⑧ 의 해시 재계산·⑨ 의 상한 어림·⑩ 의 템플릿(Run 노드 입력 retry_failed)에 같은 설정 사본(_retry_cfg)을 쓴다 — 계획을
-    retry 로 받았으면 제출도 retry 로 와야 해시가 맞는다(다르면 stale). 실행 설정 파일은 쓰지 않는다."""
+    보낸다: ⑧ 의 해시 재계산·⑨ 의 상한 어림·⑩ 의 템플릿(Run 노드 입력 retry_failed)에 같은 설정 사본(_retry_cfg)을 쓴다 — 다시 보낼
+    실패가 있는 선택은 계획을 retry 로 받았으면 제출도 retry 로 와야 해시가 맞는다(다르면 stale · 실패뿐인 선택을 retry 없이 내면
+    nothing_to_approve). 다시 보낼 실패가 없는 선택은 retry 유무와 무관하게 호출 집합·해시가 같다. 실행 설정 파일은 쓰지 않는다."""
     if stage not in pl.STAGES:
         raise _Reject(400, f"모르는 stage 입니다: {stage!r} (stage: {', '.join(pl.STAGES)})")
     approve, only = approve or "", only or ""
