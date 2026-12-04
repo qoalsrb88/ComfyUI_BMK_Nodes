@@ -613,17 +613,23 @@ window.DPV2Inspector = (() => {
         aiDraftBtn.disabled = specLocked || !!Store.state.cropGenBusy || !!Store.state.pipelineSettingsBusy || !!Store.state.freeApplyBusy;
       }
 
-      // D503 · #C18-5 차단 상태 · 미저장 충돌 원문 확인 · 미반영 새 크롭 배너
+      // D503 · #C18-5 · BL-45 (#C76): 차단 상태 · 미저장 충돌 원문 확인 · 미반영 새 크롭 · AI 프롬프트 작성 실패 사유 배너
       const blockedEl = $("spec-blocked-note");
       if (blockedEl) {
-        const showBlocked = patch.meta.rawNeedsConfirm || patch.meta.specState === "blocked" || patch.meta.needsApplyForSpec;
+        const assistErr = (patch.meta.lastAssistError && String(patch.meta.lastAssistError).trim()) || "";
+        const showBlocked = patch.meta.rawNeedsConfirm || patch.meta.specState === "blocked" || patch.meta.needsApplyForSpec || !!assistErr;
         blockedEl.classList.toggle("hidden", !showBlocked);
         if (showBlocked) {
-          blockedEl.textContent = patch.meta.needsApplyForSpec
-            ? "새로 추가한 영역입니다 — 무료 [합성 적용] 후 지시문 저장 및 AI 작성을 사용할 수 있습니다."
-            : patch.meta.rawNeedsConfirm
-              ? "레퍼런스가 바뀌어 저장하지 못한 원문 프롬프트 확인이 필요합니다 — 아래 원문의 그림 번호(@imageN)를 확인한 뒤 [저장]을 눌러 주세요."
-              : (patch.meta.specWhy || "지시문에 맞는 최신 프롬프트가 필요합니다. [AI 스마트 프롬프트 미리 작성] 또는 생성 시 자동 작성됩니다.");
+          if (patch.meta.needsApplyForSpec) {
+            blockedEl.textContent = "새로 추가한 영역입니다 — 무료 [합성 적용] 후 지시문 저장 및 AI 작성을 사용할 수 있습니다.";
+          } else if (patch.meta.rawNeedsConfirm) {
+            blockedEl.textContent = "레퍼런스가 바뀌어 저장하지 못한 원문 프롬프트 확인이 필요합니다 — 아래 원문의 그림 번호(@imageN)를 확인한 뒤 [저장]을 눌러 주세요.";
+          } else if (assistErr) {
+            const baseWhy = (patch.meta.specState === "blocked" && patch.meta.specWhy) ? ` (${patch.meta.specWhy})` : "";
+            blockedEl.textContent = `AI 프롬프트 작성 실패: ${assistErr}${baseWhy}`;
+          } else {
+            blockedEl.textContent = patch.meta.specWhy || "지시문에 맞는 최신 프롬프트가 필요합니다. [AI 스마트 프롬프트 미리 작성] 또는 생성 시 자동 작성됩니다.";
+          }
         }
       }
 
@@ -1177,8 +1183,13 @@ window.DPV2Inspector = (() => {
       const canMaskStack = Api.can("v2_mask_stack");
       if (Store.state.rightTab === "retouch" && isPicked) {
         const msEntry = Store.getMaskStackState(activeCand.key);
-        const curRev = Store.state.S && Store.state.S.rev !== undefined ? Store.state.S.rev : null;
-        if (!msEntry || (!msEntry.loaded && !msEntry.loading && !msEntry.error) || (msEntry.loaded && !msEntry.error && msEntry.rev !== curRev && !msEntry.loading)) {
+        const curRev = Store.state.S && typeof Store.state.S.rev === "number" ? Store.state.S.rev : null;
+        // Codex #5: stack 만 저장해도 adjustRev 가 낡았으면(entry.rev = min(stackRev, adjustRev) < curRev) GET mask 를 다시 읽는다
+        const needsRefresh = !msEntry
+          || (!msEntry.loaded && !msEntry.loading && !msEntry.error)
+          || (msEntry.loaded && !msEntry.error && !msEntry.loading
+              && (!msEntry.adjustLoaded || (curRev !== null && (typeof msEntry.rev !== "number" || msEntry.rev < curRev))));
+        if (needsRefresh) {
           Store.loadMaskStack(patch.id, activeCand.key, false);
         }
       }
@@ -1975,7 +1986,7 @@ window.DPV2Inspector = (() => {
     const g = m.guide || {};
     const familyLabel = m.family || m.kind || "";
     box.innerHTML = "";
-    box.append(
+    box.append(...[
       Data.el("h3", { text: m.label }),
       m.available === false
         ? Data.el("div", { className: "mp-guide-warn", text: m.why || "이 모델은 현재 서버에서 사용할 수 없습니다." })
@@ -2002,7 +2013,7 @@ window.DPV2Inspector = (() => {
         Data.el("h4", { text: "실무 팁" }),
         Data.el("p", { text: g.tip || "후보 비교 탭에서 4장 시안을 나란히 확인해 보세요." }),
       ),
-    );
+    ].filter(Boolean));
   }
 
   // #C19-3·4 (D564) · R2-1 · R2-2 · #C43-1 · #C43-3:
@@ -2363,6 +2374,7 @@ window.DPV2Inspector = (() => {
     Store.emit("selection");
     let written = 0;
     let aborted = false;
+    const failedAssist = [];
     try {
       // #C26-4 · #C30-4: 직전에 줄 서 있던 목적·AI 자동 즉시 저장이 알림 없이 빠지지 않도록 완료를 기다리고,
       // 선행 조회·저장이 실패로 끝난 영역은 서버의 옛 목적/설정으로 작성되지 않도록 이번 클릭의 작성에서 제외한다
@@ -2411,7 +2423,7 @@ window.DPV2Inspector = (() => {
           }
           if (saved && saved.unsupported) {
             Store.toast(saved.reason || "지시문 저장이 아직 연결되지 않았습니다.", "err");
-            return { ok: false, count: written, attempted: calledIds.size, calledIds: [...calledIds], aborted: true, didApply };
+            return { ok: false, count: written, attempted: calledIds.size, calledIds: [...calledIds], failed: failedAssist, aborted: true, didApply };
           }
         }
         // #C13-3: 자동 작성(force=false) 직전에 현재 출처·상태·자동 여부를 다시 확인해 직접 입력 글이나 이미 풀린 패치를 덮어쓰지 않는다
@@ -2427,8 +2439,10 @@ window.DPV2Inspector = (() => {
           crop_sig: p.meta.crop_sig,
           force: !!force,
         });
-        // #C26-2: 이번 클릭에서 /prompt/assist 를 호출한 영역 id 를 기록해 폴백 반영 뒤 중복 호출과 상한 초과를 막는다
+        // #C26-2 · Codex #7: 호출 직전의 스펙 시그니처를 캡처해 응답 도중 모델·스펙이 바뀐 뒤 도착한 이전 실패가 새 모델 오류로 남지 않게 한다
         calledIds.add(p.id);
+        Store.clearPatchAssistError(p);
+        let assistCallSig = Store.getSpecAssistErrorSig(p);
         let res;
         try {
           res = await callAssistOnce();
@@ -2458,6 +2472,7 @@ window.DPV2Inspector = (() => {
             if (!force && (p.meta.promptSource === "manual" || p.meta.specState !== "blocked" || !p.meta.aiAuto)) {
               continue;
             }
+            assistCallSig = Store.getSpecAssistErrorSig(p);
             try {
               res = await callAssistOnce();
               activeErr = null;
@@ -2482,6 +2497,12 @@ window.DPV2Inspector = (() => {
               aborted = true;
               break;
             }
+            // BL-45 (#C76) · Codex #7: 400 등 패치별 작성 거절도 호출 당시 시그니처가 유지될 때만 인스펙터에 사유를 남긴다
+            if (!(activeErr.status === 409 && reason === "stale")) {
+              const errMsg = (activeErr.data && activeErr.data.error) || activeErr.message || "프롬프트 작성 실패";
+              Store.setPatchAssistError(p, errMsg, assistCallSig);
+              failedAssist.push({ id: p.id, name: p.name, detail: errMsg, reason: reason || "error" });
+            }
             continue;
           }
         }
@@ -2490,6 +2511,7 @@ window.DPV2Inspector = (() => {
           p.meta.prompt_en = res.prompt_en || "";
           p.meta.specState = res.state || "body";
           p.meta.specWhy = null;
+          Store.clearPatchAssistError(p);
           p.meta.specInputHash = res.input_hash || p.meta.specInputHash;
           p.meta.cached = !!res.cached;
           p.meta.forgeCalls = Number(res.forge_calls || 0);
@@ -2510,11 +2532,17 @@ window.DPV2Inspector = (() => {
         } else if (res && res.status === "unsupported") {
           const det = $("raw-prompt-details");
           if (det) det.open = true;
-          Store.toast(`${p.name}: 이 모델은 AI 프롬프트 작성을 지원하지 않습니다 — 원문 프롬프트에 직접 입력해 주세요.`, "err");
+          const unsupDetail = (res.error && String(res.error).trim())
+            || "이 모델은 AI 프롬프트 작성을 지원하지 않습니다 — 원문 프롬프트에 직접 입력해 주세요.";
+          Store.setPatchAssistError(p, unsupDetail, assistCallSig);
+          failedAssist.push({ id: p.id, name: p.name, detail: unsupDetail, reason: res.reason || "unsupported" });
+          Store.toast(`${p.name}: ${unsupDetail}`, "err");
         } else {
           const det = $("raw-prompt-details");
           if (det) det.open = true;
           const detail = (res && (res.error || res.reason)) || "프롬프트 작성 실패";
+          Store.setPatchAssistError(p, detail, assistCallSig);
+          failedAssist.push({ id: p.id, name: p.name, detail, reason: (res && res.reason) || "failed" });
           Store.toast(`${p.name}: ${detail}`, "err");
           if (res && res.reason === "timeout") {
             aborted = true;
@@ -2530,7 +2558,7 @@ window.DPV2Inspector = (() => {
         pulseCard("#prompt-card");
         Store.toast(`${written}개 영역의 AI 스마트 프롬프트를 작성했습니다.`, "ok");
       }
-      return { ok: written > 0 && !aborted, count: written, attempted: calledIds.size, calledIds: [...calledIds], aborted, didApply };
+      return { ok: written > 0 && !aborted, count: written, attempted: calledIds.size, calledIds: [...calledIds], failed: failedAssist, aborted, didApply };
     } finally {
       Store.state.assistBusy = false;
       Store.emit("selection");
@@ -2783,6 +2811,7 @@ window.DPV2Inspector = (() => {
       // 사각형이 달라진 미반영 영역 또는 AI 작성 대상의 미반영 레퍼런스 변경이 포함되면
       // 무료 반영을 먼저 실행한 뒤 targets 전체 스펙을 다시 읽어(실패 시 중단) 자동 작성 대상을 재계산한다.
       let needAssist = collectNeedAssist(targets);
+      const assistFailed = [];
       const hasRefPendingForAssist = targets.some(hasPendingRefsForAssist);
       const hasMovedPendingForAssist = needAssist.some(isMovedRectUnapplied);
       if (Api.can("v2_forge_prompt") && (needAssist.length || hasRefPendingForAssist)) {
@@ -2800,6 +2829,7 @@ window.DPV2Inspector = (() => {
         }
         if (needAssist.length) {
           const ar = await runAssistForPatches(needAssist, false, { allowApplyRetry: !appliedBeforeAssist });
+          if (ar && Array.isArray(ar.failed)) assistFailed.push(...ar.failed);
           if (ar.aborted) return;
           let extraOverCap = 0;
           if (ar.didApply && !appliedBeforeAssist) {
@@ -2813,6 +2843,7 @@ window.DPV2Inspector = (() => {
               const remainingBudget = Math.max(0, 8 - usedBudget);
               if (remainingBudget > 0) {
                 const ar2 = await runAssistForPatches(extraAssist.slice(0, remainingBudget), false, { allowApplyRetry: false });
+                if (ar2 && Array.isArray(ar2.failed)) assistFailed.push(...ar2.failed);
                 if (ar2.aborted) return;
               }
               if (extraAssist.length > remainingBudget) {
@@ -2832,6 +2863,27 @@ window.DPV2Inspector = (() => {
       if (stillDirty) {
         Store.toast(`${stillDirty.name}: 작성 중 수정한 내용이 아직 저장되지 않았습니다 — 다시 눌러 주세요.`, "err");
         return;
+      }
+
+      // BL-45 (#C76) · Codex #6: 이번 클릭의 AI 프롬프트 작성이 실패해 선택 대상 전원이 여전히 blocked 상태이면,
+      // 이번 클릭에서 assist 를 부르지 않은 다른 대상이 그 사이 타 창에서 해소됐을 수 있으므로 먼저 강제 재조회한 뒤
+      // 여전히 전원 blocked 일 때만 조기 중단한다. (하나라도 실행 가능해지면 기존처럼 submitStage("run")으로 진행)
+      if (assistFailed.length > 0
+          && targets.every((p) => p.meta.specState === "blocked" && !p.meta.needsApplyForSpec)) {
+        const failedIds = new Set(assistFailed.map((x) => x.id));
+        const uncalledTargets = targets.filter((p) => !failedIds.has(p.id));
+        if (uncalledTargets.length && Api.can("v2_spec_edit")) {
+          for (const up of uncalledTargets) {
+            await Store.loadSpec(up.id, true);
+          }
+        }
+        if (targets.every((p) => p.meta.specState === "blocked" && !p.meta.needsApplyForSpec)) {
+          if (assistFailed.length > 1) {
+            const names = assistFailed.map((x) => x.name).join(", ");
+            Store.toast(`AI 프롬프트 작성 실패로 생성을 중단했습니다 (${names}) — 각 영역의 실패 사유를 확인해 주세요.`, "err");
+          }
+          return;
+        }
       }
 
       // §3.6: DPSubmit.submitPaid("run", { root, only }) 는 선택된 crop id 목록을 항상 쉼표로 전달
@@ -3041,18 +3093,21 @@ window.DPV2Inspector = (() => {
     const chkAuto = $("chk-ai-auto");
     if (chkAuto) chkAuto.addEventListener("change", (e) => {
       if (Store.state.runFlowBusy || Store.state.assistBusy) return;
+      // Codex #3: 루프 중 markFieldDirty -> emit("selection") 이 주 패치 기존 값으로 체크박스를 다시 그릴 수 있으므로 값을 먼저 캡처한다
+      const nextChecked = !!e.target.checked;
       const sel = Store.selectedPatches();
       const p = Store.primaryPatch();
       if (p && sel.length <= 1) {
         // #C13-11: 단일 선택 AI 자동 토글도 즉시 저장 토스트 + Ctrl+Z 실행 취소를 함께 제공
-        Store.applyQuickSpecChange(p, "aiAuto", e.target.checked);
+        Store.applyQuickSpecChange(p, "aiAuto", nextChecked);
         return;
       }
       for (const sp of sel) {
-        sp.meta.aiAuto = e.target.checked;
+        sp.meta.aiAuto = nextChecked;
         Store.markFieldDirty(sp.meta, "aiAuto");
         if (!sp.meta.specLoaded && Api.can("v2_spec_edit")) Store.loadSpec(sp.id);
       }
+      Store.emit("selection");
     });
 
     const instEl = $("inp-instruction");
@@ -3580,20 +3635,29 @@ window.DPV2Inspector = (() => {
       }
       const f = Store.getCandidateFilters(p, cand);
       const reqRoot = Store.state.root;
+      let sentSeen = null;
       try {
         let prev = null;
         if (Store.state.mask && Store.state.mask.key === cand.key) {
           // BL-27: 열린 세션의 adjust 가 null 로 초기화된 경우에도 그대로 빈 값(seen="")으로 사용한다
           prev = Store.state.mask.adjust || {};
         } else {
-          const info = await Api.getMask(reqRoot, cand.key);
-          prev = (info && info.adjust) || {};
+          // BL-42 ① · Codex #1: 무세션 상태에서 이미 화면에 표시된 캐시(판 B)가 있으면 직전 GET 으로
+          // 타 창의 후속 수정(판 C)을 받아 덮어쓰지 않고 캐시 기준(판 B)으로 충돌을 감지한다
+          const cached = Store.getMaskStackState(cand.key);
+          if (cached && (cached.loaded || cached.adjustLoaded)) {
+            prev = cached.adjust || {};
+          } else {
+            const info = await Api.getMask(reqRoot, cand.key);
+            prev = (info && info.adjust) || {};
+          }
         }
         prev = prev || {};
-        // BL-23 · BL-37 ②: 브러시 세션을 연 채 축을 처음 고친 시점의 adjust.at 과 그 판의 기준 값(_adjustBase)을 함께 써서,
+        // BL-23 · BL-37 ② · BL-42 ①: 변형 축을 처음 고친 시점의 adjust.at 과 기준 값(_adjustBase)을 함께 써서,
         // 다른 창의 변형을 충돌 없이 덮거나 늦은 GET mask 응답의 옛 값으로 안 고친 축을 덮는 일을 차단한다
         const hasPinnedSeen = typeof f._adjustSeenAt === "string";
         const seen = hasPinnedSeen ? f._adjustSeenAt : (prev.at || "");
+        sentSeen = seen;
         const base = (hasPinnedSeen && f._adjustBase && typeof f._adjustBase === "object")
           ? f._adjustBase
           : prev;
@@ -3640,10 +3704,13 @@ window.DPV2Inspector = (() => {
         const appliedAdj = (res && res.adjust && typeof res.adjust === "object")
           ? res.adjust
           : { blur: blurVal, dx: dxVal, dy: dyVal, rot: rotVal, sx: sxVal, sy: syVal };
-        // #C15-6 · #C18-6②: 보낼 때의 값과 같은 축만 서버 응답값으로 맞추고 _touched 를 해제한다
-        Store.syncCandidateFiltersFromAdjust(p.id, cand.key, appliedAdj, sentSnapshot);
-        if (res && ("adjust" in res)) {
-          Store.applyMaskAdjustResult(cand.key, res.adjust || null);
+        // Codex #4: 이미 더 최신 rev 의 GET 응답이 반영됐다면 늦게 도착한 POST 응답으로 캐시·UI·_touched 를 덮지 않는다
+        const appliedFresh = (res && ("adjust" in res))
+          ? Store.applyMaskAdjustResult(cand.key, res.adjust || null, res.rev)
+          : true;
+        if (appliedFresh) {
+          // #C15-6 · #C18-6②: 보낼 때의 값과 같은 축만 서버 응답값으로 맞추고 _touched 를 해제한다
+          Store.syncCandidateFiltersFromAdjust(p.id, cand.key, appliedAdj, sentSnapshot);
         }
         Store.emit("filters");
         renderInspector();
@@ -3657,8 +3724,12 @@ window.DPV2Inspector = (() => {
       } catch (err) {
         Store.toast(`변형 적용 실패: ${err.message}`, "err");
         if (err && err.status === 409) {
-          delete f._adjustSeenAt;
-          delete f._adjustBase;
+          // BL-43: [지우기] 등과 연타해 더 새 기준(_adjustSeenAt)이 이미 고정된 경우,
+          // 늦게 온 옛 요청의 409 처리가 새 기준을 지우지 않도록 보낸 seen 과 같을 때만 초기화한다
+          if (sentSeen !== null && f._adjustSeenAt === sentSeen) {
+            delete f._adjustSeenAt;
+            delete f._adjustBase;
+          }
           Store.loadMaskStack(p.id, cand.key, true).then(() => renderInspector()).catch(() => {});
         }
       }
@@ -3701,7 +3772,7 @@ window.DPV2Inspector = (() => {
         });
         if (Store.state.root !== reqRoot) return;
         if (res && ("adjust" in res)) {
-          Store.applyMaskAdjustResult(cand.key, res.adjust || null);
+          Store.applyMaskAdjustResult(cand.key, res.adjust || null, res.rev);
         }
         const f = Store.getCandidateFilters(p, cand);
         // BL-37 ①: 보낸 seen 이 초안에 고정해 둔 _adjustSeenAt 과 일치할 때만 새 at 과 기준 스냅샷을 갱신한다

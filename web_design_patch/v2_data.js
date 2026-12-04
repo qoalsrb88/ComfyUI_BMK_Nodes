@@ -330,6 +330,21 @@ window.DPV2Data = (() => {
         tip: "'요소 추가' 목적과 시트 컷 레퍼런스를 함께 사용하면 이질감 없는 합성이 가능합니다.",
       },
     },
+    "seedream-5.5-4k": {
+      shortName: "Seedream 5.5 4K",
+      family: "ByteDance · 4K 질감/합성",
+      badge: "4K · 질감",
+      syntax: "natural",
+      summary: "Seedream 5.5의 최대 4K(8.29MP) 고해상도 출력·입력 상한 완화 항목",
+      strengths: ["최대 4K(8.29MP) 고해상도 출력", "큰 영역·전신 크롭 화질 유지", "자연스러운 광원·질감 융합"],
+      speed: "보통",
+      guide: {
+        when: "전신·상반신처럼 2K(4.62MP) 상한에 걸리는 큰 영역에서 해상도 손실 없이 4K로 생성하고 싶을 때 선택하세요.",
+        strengths: "출력 상한과 입력 사전 축소 상한이 모두 8.29MP까지 열려 큰 크롭의 세부가 선명합니다.",
+        caution: "4K는 사용량이 더 잡힐 수 있으며, 입력 합계가 크면 큰 입력부터 자동으로 줄여 보냅니다.",
+        tip: "작은 국소 패치는 기본 Seedream 5.5(2K)로도 충분하므로 큰 영역에만 개별 고정해 쓰면 효율적입니다.",
+      },
+    },
     "ideogram-4.5": {
       shortName: "Ideogram 4.5",
       family: "Ideogram · 정리/문양",
