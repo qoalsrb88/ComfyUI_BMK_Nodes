@@ -6089,9 +6089,12 @@ def _run_plans(root: str, m: dict, run_cfg: dict, only: str = "", mock: bool | N
 
 RETRY_FAILED = "failed"                  # 요청 인자 retry 의 하나뿐인 값(BL-46 D801) — 그 요청 한 번만 실패한 호출을 다시 보낸다
 _NO_FAILURE_TEXT = "실패한 까닭이 기록되지 않았습니다"
-# 실패 문구 속의 주소 꼴(URL · 계정@호스트[:포트] · IPv4[:포트] · 점이 든 호스트:포트). public_error 는 경로만 가리고 URL 은 남기므로, 원장의 문구를
+# 실패 문구 속의 주소 꼴(URL · 계정@호스트[:포트] — 계정은 한글이어도 · IPv4[:포트] · 점이 든 호스트:포트). 프롬프트의 그림
+# 참조(@image1)는 주소가 아니다. 포트도 점도 @ 도 없는 호스트 이름 한 낱말은 일반 낱말과 가를 수 없어 가리지 않는다. public_error 는 경로만 가리고 URL 은 남기므로, 원장의 문구를
 # 화면에 싣는 실패 줄에서는 주소를 먼저 가린다 — 백엔드가 고정 문구로 못 바꾼 예외(연결 실패의 repr 등)에 주소가 실릴 수 있다.
-_FAILURE_ADDR = re.compile(r"""(?i)[a-z][a-z0-9+.-]*://[^\s<>"',;|)\]]+|[a-z0-9_.+-]+@[a-z0-9_.-]+(?::\d+)?|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?"""
+_FAILURE_ADDR = re.compile(r"""(?i)[a-z][a-z0-9+.-]*://[^\s<>"',;|)\]]+"""
+                           r"""|[^\s@<>()\[\]{}"',;|:=+]+@(?!image\d+(?![a-z0-9_.-]))[a-z0-9_.-]+(?::\d+)?"""
+                           r"""|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?"""
                            r"""|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+:\d+""")
 
 
@@ -6601,7 +6604,7 @@ def pipeline_prompt(root: str, stage, approve=None, only=None, expect=None, retr
     if stage not in pl.STAGES:
         raise _Reject(400, f"모르는 stage 입니다: {stage!r} (stage: {', '.join(pl.STAGES)})")
     approve, only = approve or "", only or ""
-    retry = _retry_param(retry, stage=stage, only=pl._only_tokens(only))
+    retry = _retry_param(retry, stage=stage, only=pl.strip_style(only))  # 쉼표·공백·style 토큰뿐이면 고른 크롭이 없다
     paid = stage in ("run", "draft")
     if paid and not pl._HASH_RE.fullmatch(approve):
         raise _Reject(400, f"{stage} 는 승인 해시(12자 소문자 hex)가 필요합니다: {approve!r}")

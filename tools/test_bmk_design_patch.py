@@ -64652,7 +64652,7 @@ def bl45_bl46_unit():
             target.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
 
         leak = (f"요청 실패 — {root}\\cands\\x.png 를 읽지 못함 (GET https://gen.example.invalid/v1/jobs?id=7&key=abc · "
-                "203.0.113.7:8443 · gen-api.example.invalid:443 · worker@render-node)")
+                "203.0.113.7:8443 · gen-api.example.invalid:443 · worker@render-node · 민규@build-box)")
         ledger(twice, "r0.req.json", {"attempt": 2})
         ledger(twice, "r0.failed.json", {"error": "Forge 502 — 생성 서버가 응답하지 않습니다", "status": 502, "retryable": True,
                                          "maybe_billed": True, "phase": "poll", "time": "2026-12-04 18:20:31"})
@@ -64700,13 +64700,15 @@ def bl45_bl46_unit():
                       and (last.get("status"), last.get("at"), last.get("attempt")) == (None, None, 1),
                       f"BL46 실패 까닭 — 한 줄의 꼴 · 작업 순서·호출 번호 순 · 잘못된 값은 null·1 {rows[ids[0]].get('failures')}")
                 shown = last.get("error") or scope["home"] + "://"
-                check(scope["home"] not in shown and shown.count("<주소>") == 4 and shown.startswith("요청 실패 — ")
-                      and not re.search(r"://|example\.invalid|203\.0\.113|8443|key=abc|worker|render-node", shown)
+                check(scope["home"] not in shown and shown.count("<주소>") == 5 and shown.startswith("요청 실패 — ")
+                      and not re.search(r"://|example\.invalid|203\.0\.113|8443|key=abc|worker|render-node|민규|build-box", shown)
                       and shown == board.public_error(board._FAILURE_ADDR.sub("<주소>", leak))
                       and board._failure_row({"call_id": "c", "info": {"error": "HTTP 502: 생성 서버 응답 없음 (r0 · 18:20:31 · 2.5배)"}})["error"]
                       == "HTTP 502: 생성 서버 응답 없음 (r0 · 18:20:31 · 2.5배)"
                       and board._failure_row({"call_id": "c", "info": {"error": "Use @image1 as the base — 입력 2장"}})["error"]
-                      == "Use @image1 as the base — 입력 2장",
+                      == "Use @image1 as the base — 입력 2장"
+                      and board._failure_row({"call_id": "c", "info": {"error": "잘못된 참조 조합 (@image1+@image2 · @image1@image2)"}})["error"]
+                      == "잘못된 참조 조합 (@image1+@image2 · @image1@image2)",
                       f"BL46 실패 문구는 가린 꼴로만(계정 폴더 경로·주소 없음 — 주소 아닌 숫자·시각은 그대로) {shown!r}")
                 # 계획이 건너뛰는 깨진 작업(글이 아닌 cell_key · 사전이 아닌 값)이 매니페스트에 있어도 실패 줄 때문에 계획이 죽지 않는다
                 odd = board._run_free(root, {**m, "jobs": [{"cell_key": []}, "x", *m["jobs"]]}, off, mock=False).get("by_crop")
@@ -64779,6 +64781,7 @@ def bl45_bl46_unit():
                 check(rejected(lambda: prompt(again["hash"], "all")) == (400, None, None)
                       and rejected(lambda: prompt(again["hash"], "")) == (400, None, None)
                       and rejected(lambda: prompt(again["hash"], "failed", sel=" , ")) == (400, None, None)
+                      and rejected(lambda: prompt(again["hash"], "failed", sel="style, _style")) == (400, None, None)
                       and rejected(lambda: prompt(again["hash"], True)) == (400, None, None)
                       and rejected(lambda: prompt("", "failed", "apply", "")) == (400, None, None)
                       and rejected(lambda: prompt("", "failed", "reroll", "")) == (400, None, None)
@@ -64838,11 +64841,12 @@ def bl45_bl46_unit():
                         early_codes = [await submit(dict(base_body, retry="all")), await submit(dict(base_body, retry="")),
                                        await submit(dict(base_body, retry="failed", only=" ")),
                                        await submit(dict(base_body, retry="failed", only=" , ,")),
+                                       await submit(dict(base_body, retry="failed", only="style,_style")),
                                        await submit(dict(base_body, retry="failed", stage="reroll", approve="", only=""))]
                     check(codes == [200, 200, 400, 400] and [a[-1] for a in sent_args] == ["failed", None] and len(seen) == 2
                           and all(a[:5] == (root, "run", again["hash"], only, None) for a in sent_args),
                           f"BL46 제출 라우트 — retry 를 그대로 넘기고 글이 아닌 값·모르는 키는 400 {codes} {sent_args}")
-                    check(early_codes == [400] * 5 and valid_resets == 2 == reset.call_count and len(sent_args) == 2,
+                    check(early_codes == [400] * 6 and valid_resets == 2 == reset.call_count and len(sent_args) == 2,
                           f"BL46 제출 라우트 — 잘못된 retry 는 다시 생성 예약 정리·템플릿보다 먼저 400 {early_codes} {reset.call_count}")
                 asyncio.run(routes())
 
