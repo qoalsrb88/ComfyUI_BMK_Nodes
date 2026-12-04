@@ -239,7 +239,8 @@ def blocked_reason(job: dict) -> str | None:
 def _png_within(path, max_pixels: int, strict: bool = False):
     """입력 파일(경로 또는 읽을 수 있는 버퍼) → RGB 로 바꾸고 화소 상한을 넘을 때만 줄인 PNG → (바이트, 보낸 크기 (w, h)).
     한 변이 1px 로 고정되는 아주 긴 그림은 줄인 뒤에도 상한을 넘을 수 있다(지금까지의 동작 — 기존 모델의 바이트를 지키려고 그대로 둔다).
-    strict 를 주면 그때 긴 변을 더 줄여 상한을 반드시 지킨다(입력 예산 가드가 쓴다 — 줄였는데 그대로면 가드가 끝나지 않는다)."""
+    strict 를 주면 그때 긴 변을 더 줄여 상한을 반드시 지킨다(입력 상한이 따로 있는 모델과 입력 예산 가드가 쓴다 — 가드는 줄였는데
+    그대로면 끝나지 않는다)."""
     if hasattr(path, "seek"):
         path.seek(0)
     with Image.open(path) as source:
@@ -259,14 +260,15 @@ def encode_inputs(input_paths: list[str], model: str | None = None, reduced: lis
     """입력 파일 → PNG 바이트(순서 유지). RGB 변환 → 총 픽셀이 그 모델의 입력 상한(기본 2048²)을 넘을 때만 축소. torch 를 쓰지 않는다.
 
     model 을 주지 않으면 상한은 runner.MAX_INPUT_PIXELS 다. 표의 입력 상한이 기본값이고 입력 예산이 없는 모델(KV-1 전의 모델 전부)은
-    model 을 주어도 바이트가 같다. 입력 예산이 있는 모델(models.input_budget)은 인코딩한 합계가 예산을 넘으면 큰 입력부터 한 단계씩
+    model 을 주어도 바이트가 같다. 입력 상한이 따로 있는 모델은 한 변이 1px 로 고정되는 아주 긴 그림도 그 상한 안으로 줄인다. 입력 예산이 있는 모델(models.input_budget)은 인코딩한 합계가 예산을 넘으면 큰 입력부터 한 단계씩
     더 줄인다 — 고르는 순서와 바닥(2048²)은 models.shrink_pick·shrink_target 이 정한다. 예산 때문에 더 줄인 입력은 reduced(주었을 때)에
     {"index", "from": [w, h], "to": [w, h]}(from = 입력 상한만 적용한 크기)로 적는다.
     첫 입력을 요청 크기로 맞춰 보내는 모델(models.first_input_sized)은 예산을 넘어도 첫 입력을 줄이지 않는다(shrink_pick 이 고르지 않는다)."""
     cap = models.input_pixel_cap(model) if model is not None else runner.MAX_INPUT_PIXELS
+    own_cap = model is not None and cap != models.INPUT_PIXELS  # 입력 상한이 따로 있는 모델 — 1px 로 고정되는 긴 그림도 상한 안으로
     images, sizes = [], []
     for path in input_paths:
-        data, size = _png_within(path, cap)
+        data, size = _png_within(path, cap, strict=own_cap)
         images.append(data)
         sizes.append(size)
     first = list(sizes)

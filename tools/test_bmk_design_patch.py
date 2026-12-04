@@ -63995,6 +63995,13 @@ def ux_v2b_plan_unit():
         check(board._input_shrinks(root, c1) is True and board._input_shrinks(root, c2) is False
               and board._input_shrinks(root, dict(c1, size=None)) is True and board._input_shrinks(root, dict(c1, inputs=[target])) is False,
               "KC9 4.6 의 어림 — 나머지 입력이 커서 예산을 넘을 때만 True · 첫 입력 혼자 넘으면 False(줄일 것이 없다)")
+        ref24 = sized_input("r24.png", 3000, 24 * mb)      # 9MP·24MB — 줄일 수 있는 큰 입력
+        e1 = job(a, "e1", ideo, 1, size=[2048, 2048], inputs=[target, ref24])   # 첫 입력을 2048² 로 보내면 합계 약 43MB — 예산을 넘는다
+        e2 = job(a, "e2", ideo, 1, size=[1024, 1024], inputs=[target, ref24])   # 1024² 로 보내면 약 35MB — 예산 안
+        check(board._input_shrinks(root, e1) is True and board._input_shrinks(root, e2) is False
+              and board._input_shrinks(root, dict(e1, size=None)) is False
+              and select([e1])["groups"][0].get("input_shrink") == 1 and "input_shrink" not in select([e2])["groups"][0],
+              "KC9 어림은 작업의 요청 크기를 본다 — 같은 입력이라도 첫 입력을 크게 보내는 작업만 줄일 호출로 센다")
         check(board._input_shrinks(root, job(a, "k8", wide, 1, inputs=huge)) is True
               and board._input_shrinks(root, job(a, "k9", wide, 1, inputs=[{"role": "ref", "file": "../outside.png", "sha": "x"}])) is False
               and board._input_shrinks(root, dict(job(a, "k10", wide, 1, inputs=huge), model="no-such-model")) is False,
@@ -69547,9 +69554,11 @@ def kv1_b_unit():
     art = np.full((2000, 2600, 3), (60, 100, 140), dtype=np.uint8)
     art[::16, :, 1] = 180
     rects = [("001_body", [0, 0, 1300, 2000]), ("002_side", [1300, 0, 2600, 2000])]
+    roots = {}
 
     def prepared(tag, name, entries=None, **kw):
         handle, root = _fx_project(dp, out, tag, rects, art)
+        roots[tag] = root
         ids = {c["name"]: c["id"] for c in store.load_manifest(root)["crops"]}
         if entries:
             store.update_crop_gen(root, lambda crops: crops.update({ids[k]: v for k, v in entries.items()}), expect_rev=None)
@@ -69711,6 +69720,12 @@ def kv1_c_unit():
     W, H, info = models.output_size(new_name, 4000, 600)    # 비율 6.67 — 한도 밖
     check("1:6" in info.get("problem", "") and models.size_problem(new_name, [W, H]) == info["problem"] and W % 32 == 0 and H % 32 == 0,
           f"KC3 비율 한도(1:6–6:1) 밖 크롭은 problem 을 싣고 size_problem 이 같은 말을 함 {W}x{H}")
+    # 비율 한도는 보낼 크기(= 첫 입력의 크기)로 본다 — 6:1 을 32 의 배수 한 칸 안에서 넘는 크롭은 맞춤이 6:1 로 당겨(오차 1% 안) 막지 않는다
+    edge = {size: models.output_size(new_name, *size) for size in ((3072, 512), (3080, 512), (3104, 512), (512, 3080))}
+    check(edge[(3072, 512)][:2] == edge[(3080, 512)][:2] == (6144, 1024) and edge[(512, 3080)][:2] == (1024, 6144)
+          and all("problem" not in edge[size][2] and abs(edge[size][2]["aspect_err"]) < 0.005 for size in ((3072, 512), (3080, 512), (512, 3080)))
+          and "1:6" in edge[(3104, 512)][2].get("problem", "") and models.size_problem(new_name, list(edge[(3104, 512)][:2])) is not None,
+          f"KC3 6:1 경계 — 정확히 6:1 과 맞춤 한 칸 안(6.016:1)은 6144×1024 · 그 밖(6.06:1)은 막음 { {k: v[:2] for k, v in edge.items()} }")
     W, H, info = models.output_size(new_name, 256, 284)     # 32 의 배수로는 비율을 1% 안으로 맞출 수 없는 작은 크롭
     check((W, H) == (1024, 1152) and abs(info["aspect_err"]) > models.RATIO_TOLERANCE and "32 의 배수" in info.get("problem", "")
           and "가늘어" not in info["problem"] and models.size_problem(new_name, [W, H]) is None,
@@ -69855,6 +69870,17 @@ def kv1_c_unit():
         alone = fb._encode_ideogram_inputs([crop_png], [4096, 4096], new_name, reduced)
         check(alone == top and reduced == [], "KC6 첫 입력만 있으면 예산을 넘어도 그대로 보낸다(줄이면 받을 크기가 달라진다)")
 
+    # 한 변이 1px 로 고정되는 아주 긴 입력 — 입력 상한이 따로 있는 모델(4.6 · Seedream 5.5 · 4K)은 그 상한을 반드시 지킨다.
+    # 기본 상한(2048²)의 모델은 지금까지의 바이트를 지키려고 그대로 둔다(상한을 조금 넘겨 보낸다 — 지금까지의 동작)
+    thin = picture("thin.png", 3000, 1)
+    for name in (new_name, "seedream-5.5-4k"):
+        with patch.dict(models.MODELS, {name: dataclasses.replace(models.get(name), max_input_pixels=100, input_budget=None)}):
+            got = sizes(fb.encode_inputs([thin, small], name))
+        check(got == [((100, 1), "RGB"), ((11, 8), "RGB")], f"KC6 1px 입력도 그 모델의 입력 상한 안으로 {name} {got}")
+    with patch.object(models, "INPUT_PIXELS", 100), patch.dict(models.MODELS, {old_name: dataclasses.replace(old, max_input_pixels=100)}):
+        got = sizes(fb.encode_inputs([thin, small], old_name))
+    check(got == [((547, 1), "RGB"), ((11, 8), "RGB")], f"KC6 기본 상한의 모델은 지금까지의 크기 그대로 {got}")
+
     # ── 요청 본문(D700): 4.5 와 같은 꼴 — 서버 id 만 다르다 ──
     def job_of(name, size, n=1, quality="high", inputs=2):
         return {"model": name, "prompt": "프롬프트 원문 그대로", "quality": quality, "size": list(size), "background": None, "n": n,
@@ -69899,9 +69925,11 @@ def kv1_c_unit():
     art = np.full((2000, 2600, 3), (60, 100, 140), dtype=np.uint8)
     art[::16, :, 1] = 180
     rects = [("001_body", [0, 0, 1300, 2000]), ("002_side", [1300, 0, 2600, 2000])]
+    roots = {}
 
     def prepared(tag, name, entries=None, **kw):
         handle, root = _fx_project(dp, out, tag, rects, art)
+        roots[tag] = root
         ids = {c["name"]: c["id"] for c in store.load_manifest(root)["crops"]}
         if entries:
             store.update_crop_gen(root, lambda crops: crops.update({ids[k]: v for k, v in entries.items()}), expect_rev=None)
@@ -69914,6 +69942,7 @@ def kv1_c_unit():
               "KC10 기본 모델은 그대로 · 서버 모드 선택지에 4.6")
         m45, report45, jobs45 = prepared("p45", old_name)
         m46, report46, jobs46 = prepared("p46", new_name)
+        root46 = roots["p46"]
         check([j["size"] for j in m45["jobs"]] == [[1650, 2538]] * 2 and [j["size"] for j in m46["jobs"]] == [[2624, 4032]] * 2
               and {j["model"] for j in m46["jobs"]} == {new_name} and all(j["size_info"]["model"] == new_name for j in m46["jobs"]),
               "KC10 같은 크롭(1300×2000) — 4.5 는 1650×2538 · 4.6 은 2624×4032")
@@ -69937,6 +69966,17 @@ def kv1_c_unit():
               "KC10 입력 어림이 예산을 넘으면 반영 보고에 패치마다 한 번 경고 · 작업·키는 그대로 · 4.5 에는 없다")
         check(report_big.count(keep_text) == 2 and "줄여 보냅니다" not in report_big,
               "KC10 입력이 타깃 크롭 하나뿐이면 크롭이 커도 「줄여 보냅니다」가 아니다(첫 입력은 줄이지 않는다)")
+        # 반영 보고의 어림도 요청 크기를 본다: 원본 파일 기준으로는 예산 안이고 요청 크기(2624×4032 — 화소 4.07배)로 보면 넘는 예산
+        sized = []
+        for item in m46["jobs"][0]["inputs"]:
+            with Image.open(store.resolve_path(root46, item["file"])) as im:
+                sized.append((im.width * im.height, os.path.getsize(store.resolve_path(root46, item["file"]))))
+        low, high = pmodels._input_estimate(pmodels.get(new_name), sized), pmodels._input_estimate(pmodels.get(new_name), sized, (2624, 4032))
+        between = int((low + high) / 2)
+        with patch.dict(pmodels.MODELS, {new_name: dataclasses.replace(pmodels.get(new_name), input_budget=between)}):
+            _, report_edge, _ = prepared("pedge", new_name)
+        check(low < between < high and len(sized) == 1 and report_edge.count(keep_text) == 2,
+              f"KC10 반영 보고의 어림은 요청 크기로 — 원본 기준 {low:.0f} < 예산 {between} < 요청 크기 기준 {high:.0f}")
     with _v2b_env(dp, out, server=False):
         check(new_name not in pre.INPUT_TYPES()["required"]["model"][0] and list(pre.INPUT_TYPES()["required"]["model"][0]) == list(pl._MODELS),
               "KC10 로컬판 선택지는 지금의 넷 그대로")
@@ -71935,7 +71975,7 @@ def forge_models_backend_unit():
         with fb._CATALOG_LOCK:
             fb._CATALOG[account_key] = (time.monotonic() - age, copy.deepcopy(value))
 
-    def project(name="seedream-5.5", *, n=2, reps=1):
+    def project(name="seedream-5.5", *, n=2, reps=1, size=(2048, 1536)):
         root = store.project_root(str(out / str(len(list(out.iterdir())))), "proj")
         os.makedirs(root)
         manifest = store.new_manifest("proj")
@@ -71949,7 +71989,7 @@ def forge_models_backend_unit():
                                  "targets": [{"tid": "A", "label": "part", "name_en": "", "mode": "ref_correct", "refs": []}],
                                  "refs_auto": [], "warnings": []})
         model = models.get(name)
-        job = {"model": name, "quality": model.default_quality, "size": [2048, 1536], "background": "auto",
+        job = {"model": name, "quality": model.default_quality, "size": list(size), "background": "auto",
                "prompt": contract["requests"]["seedream-5.5"]["request"]["prompt"], "inputs": inputs, "n": n, "reps": reps,
                "crop_id": "001_000000", "tid": "A", "variant": "V1_standard", "template_version": "dp-prompt/1"}
         if name in store.COMPLEXITY_MODELS:
@@ -72158,7 +72198,7 @@ def forge_models_backend_unit():
         check(fb.prompt_changed(r, rn.call_id_for(j["cell_key"], 0)) == [False, False], "FMB Ideogram 동일 프롬프트")
         # KV-1 묶음 C: Ideogram 4.6 은 4.5 와 같은 요청 꼴 — 서버 id 만 다르고, 크기 키 없이 첫 입력을 작업 크기로 보내 그 크기를 받는다
         older = c.submissions[0]
-        r, j, paths = project("ideogram-4.6")
+        r, j, paths = project("ideogram-4.6", size=(4096, 4096))  # 기본 입력 상한(2048²)으로는 줄어드는 크기 — 4.6 의 상한으로 보내야 한다
         remember()
         c = Client(contract["job"]["ideogram_completed"])
         with active(context(r, c)):
@@ -72167,7 +72207,7 @@ def forge_models_backend_unit():
         decoded = [Image.open(io.BytesIO(base64.b64decode(data.split(",", 1)[1]))) for data in newer["input_images"][0]]
         check(report.done == 1 and len(c.submissions) == 1 and newer["checkpoint"] == "ideogram_4_6" != older["checkpoint"]
               and set(newer) == set(older) and newer["ideogram"] == older["ideogram"] == {"operation": "auto", "quality": "high", "magic_prompt": "off"}
-              and [im.size for im in decoded] == [tuple(j["size"]), (32, 24)] and [im.mode for im in decoded] == ["RGB", "RGB"]
+              and [im.size for im in decoded] == [(4096, 4096), (32, 24)] and [im.mode for im in decoded] == ["RGB", "RGB"]
               and "inputs_reduced" not in fb.read_sidecar(r, j["cell_key"], 0)["requests"][-1],
               f"KC11 Ideogram 4.6 제출 = 4.5 와 같은 키·옵션 · checkpoint 만 다름 · 첫 입력만 작업 크기 {sorted(newer)}")
         for im in decoded:
