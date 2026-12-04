@@ -6121,7 +6121,8 @@ def _run_free(root: str, m: dict, run_cfg: dict, mock: bool | None = None) -> di
 
 def _input_shrinks(root: str, job: dict) -> bool | None:
     """입력 예산이 있는 모델의 작업 하나 — 보낼 때 큰 입력부터 줄일 것으로 어림되는가(KV-1 D689 후속 — 승인 상자의 한 줄).
-    Prepare 의 반영 보고와 같은 어림이다: 작업의 입력 파일마다 (화소 수, 파일 크기)를 읽어 models.input_budget_shrinks 에 준다.
+    Prepare 의 반영 보고와 같은 어림이다: 작업의 입력 파일마다 (화소 수, 파일 크기)를 읽어 models.input_budget_shrinks 에 준다
+    (작업의 요청 크기도 함께 — 첫 입력을 그 크기로 맞춰 보내는 모델의 어림에 쓰인다).
     경로는 실행(runner)이 입력을 여는 것과 같게 푼다(store.resolve_path) — 어림은 실제로 보낼 파일을 본다.
     어림일 뿐이라 실패해도 계획 계산을 막지 않는다: 작업의 입력 줄이 잘못됐거나 파일이 없으면 False(그 파일은 보낼 때 그 작업만
     실패한다), 있는 파일을 읽지 못하면(잠김·쓰는 중·깨짐) None — 다음에는 읽힐 수 있어 부르는 쪽이 그 계획을 기억하지 않는다."""
@@ -6131,7 +6132,7 @@ def _input_shrinks(root: str, job: dict) -> bool | None:
             path = store.resolve_path(root, inp["file"])
             with Image.open(path) as im:
                 sized.append((im.width * im.height, os.path.getsize(path)))
-        return models.input_budget_shrinks(job["model"], sized)
+        return models.input_budget_shrinks(job["model"], sized, job.get("size"))
     except (KeyError, TypeError, ValueError, FileNotFoundError):
         return False
     except Exception:
@@ -6167,7 +6168,7 @@ def _approval_groups(entries: list, root: str, unread: list | None = None) -> li
                     and size[0] * size[1] > math.prod(group.get("max_size", (0, 0)))):
                 group["max_size"] = [size[0], size[1]]
         if model and model.input_budget is not None:
-            # 입력 예산이 있는 모델(4K 창)만: 큰 입력부터 줄여 보낼 것으로 어림되는 호출 수 — 하나도 없으면 키를 싣지 않는다
+            # 입력 예산이 있는 모델만: 큰 입력부터 줄여 보낼 것으로 어림되는 호출 수 — 하나도 없으면 키를 싣지 않는다
             ck = job.get("cell_key")
             if ck not in shrinks:
                 shrinks[ck] = _input_shrinks(root, job)

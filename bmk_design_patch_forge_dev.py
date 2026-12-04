@@ -379,6 +379,13 @@ class FakeForge:
                 error = errors[5] + "."
             if kind == "ideogram" and original_size:
                 size = original_size
+                # 변의 배수가 정해진 항목(4.6): 첫 입력의 크기가 곧 받을 크기다 — 그 항목의 창 밖이면 스튜디오가 크기를 잘못 맞춘 것이다
+                if "step" in limits and error is None:
+                    lo, hi = limits["area"]
+                    if (any(side % limits["step"] or not limits["min_side"] <= side <= limits["max_side"] for side in size)
+                            or not lo <= size[0] * size[1] <= hi or max(size) > limits["max_ratio"] * min(size)):
+                        error = errors[3] + " — 원본 크기가 올바르지 않습니다."
+                        first = None
         failure = None
         if error is not None:
             failure = dict(self._fixture["job"]["failed_ailabs"], error_message=kind + ": " + error)

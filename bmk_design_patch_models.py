@@ -22,6 +22,9 @@
   input_budget 한 요청에 싣는 입력 전체(base64 글자 수)의 예산. None = 보지 않는다(지금까지의 모델 전부). 값이 있는 모델은 넘으면
               큰 입력부터 줄여 보낸다(shrink_pick 이 정하는 순서 — INPUT_PIXELS 아래로는 줄이지 않는다)
   usage_note  승인 상자에 덧붙일 한 줄(없으면 ""). 값이 있는 모델은 승인 상자가 요청 크기도 함께 보인다
+  step        요청 크기의 변이 맞춰야 하는 배수(기본 2 = 지금까지의 짝수 맞춤 — 그때는 제출 전 판정이 배수를 보지 않는다).
+              2 보다 크면 크기 규칙이 그 배수로 맞추고 제출 전 판정(size_problem)도 배수를 본다
+  max_side    요청 크기의 긴 변 상한(None = 보지 않는다)
 
 패치별 생성 설정(UX v2-B — 프로젝트 폴더의 crop_gen.json 한 항목): 패치마다 모델 묶음과 장 수를 따로 정한다.
   {"model", "quality"?, "opts"?, "complexity"?, "n"?}
@@ -74,6 +77,8 @@ class Model:
     max_input_pixels: int = INPUT_PIXELS  # 입력 한 장의 축소 상한(화소 수)
     input_budget: int | None = None  # 한 요청의 입력 전체 예산(base64 글자 수) — None 이면 보지 않는다
     usage_note: str = ""             # 승인 상자에 덧붙일 한 줄
+    step: int = 2                    # 요청 크기의 변이 맞춰야 하는 배수(2 = 짝수 맞춤)
+    max_side: int | None = None      # 요청 크기의 긴 변 상한
 
 
 def _gpt(name: str, checkpoint: str, complexities: tuple = ()) -> Model:
@@ -116,6 +121,12 @@ MODELS: dict[str, Model] = {m.name: m for m in (
           max_input_pixels=8_294_400, input_budget=40 * 1024 * 1024, usage_note="4K 는 사용량이 더 잡힐 수 있습니다"),
     Model(name="ideogram-4.5", label="Ideogram 4.5", checkpoint="ideogram_4_5", kind="ideogram", max_inputs=5, max_n=8,
           qualities=("low", "medium", "high"), default_quality="high", prompt_used=True, area=(1, 4_194_304)),
+    # 4.6 은 서버 모델이 다르다(KV-1 D697) — 4.5 항목은 그대로 두고 따로 둔다. 출력 창 = 서버의 4.6 검증과 같다(D698):
+    # 최대 4096²(16,777,216) 화소 · 변 256~8192 · 32 의 배수 · 긴 변 ≤ 짧은 변 × 6. 요청 꼴은 4.5 와 같다(크기 키 없이 첫 입력을
+    # 요청 크기로 맞춰 보낸다) — 그래서 입력 한 장의 상한이 출력 창과 같고, 입력 예산은 첫 입력을 뺀 나머지만 줄인다(D701)
+    Model(name="ideogram-4.6", label="Ideogram 4.6", checkpoint="ideogram_4_6", kind="ideogram", max_inputs=5, max_n=8,
+          qualities=("low", "medium", "high"), default_quality="high", prompt_used=True, area=(65_536, 16_777_216),
+          max_ratio=6, min_side=256, max_side=8192, step=32, max_input_pixels=16_777_216, input_budget=40 * 1024 * 1024),
     # 나노바나나 계열 — 순서가 계열 안의 우선순위다(2.1 → 2 → 프로)
     _gemini("nano-banana-2.1", "나노바나나 2.1", "gemini-nano-banana-2.1", ("minimal", "medium", "high"), "medium"),
     _gemini("nano-banana-2", "나노바나나 2", "gemini_flash2", ("minimal", "high"), "minimal"),
@@ -261,6 +272,13 @@ def _even(value: float, *, up: bool) -> int:
     return max(2, n)
 
 
+def _snap(value: float, step: int, *, up: bool) -> int:
+    """value 를 step 의 배수로 내리거나 올린다(최소 step). step 2 는 _even 과 같은 값이다(지금까지의 모델이 타는 길)."""
+    if step == 2:
+        return _even(value, up=up)
+    return max(step, (math.ceil(value / step) if up else math.floor(value / step)) * step)
+
+
 def base_scale(w: int, h: int, rule: str = "user_k") -> Fraction:
     """크롭 w×h 에 곱할 기준 배율 — GPT 의 크기 규칙(store.gpt_output_size)과 같은 출발값.
     user_k: 정사각은 2048 이 되게, 그 밖은 max(2, 1024/짧은 변). int_k_2560: 긴 변 ≤ 2560 인 최대 정수(최소 2)."""
@@ -292,6 +310,7 @@ def output_size(name: str, w: int, h: int, rule: str = "user_k", opts=None) -> t
 
     기준 배율(base_scale)을 곱한 뒤 모델의 화소 수 창 안으로 같은 비율로 줄이거나 키우고, 짧은 변 하한을 맞추고, 짝수로 맞춘다.
     짝수로 맞출 때는 창 안에 드는 후보(변마다 내림·올림, 한 변을 정하고 다른 변을 비율로 다시 구한 것) 가운데 비율 오차가 가장 작은 것을 고른다.
+    변의 배수(step)가 2 보다 큰 모델은 「짝수」 자리에 그 배수를 쓰고, 긴 변 상한(max_side)이 있는 모델은 그 안으로 더 줄인다.
     크롭의 비율이 모델의 한도를 넘으면 창을 맞출 수 없다 — 그때도 가장 가까운 크기를 돌려주고 info["problem"] 에 이유를 적는다
     (작업은 만들어지고, 생성 직전 판정(size_problem)이 「발사 못 함」으로 막는다). 아주 가는 크롭이라 비율이 RATIO_TOLERANCE 넘게
     달라질 때도 info["problem"] 에 적는다(이때는 막히지 않는다 — 반영 보고의 경고로만 보인다).
@@ -316,29 +335,33 @@ def output_size(name: str, w: int, h: int, rule: str = "user_k", opts=None) -> t
         scale = math.sqrt(lo / (w * h))
     if min(w, h) * scale < m.min_side:
         scale = m.min_side / min(w, h)
-    exact = float(k) == scale and (w * k).denominator == 1 and (h * k).denominator == 1 and not (w * k) % 2 and not (h * k) % 2
+    if m.max_side is not None and max(w, h) * scale > m.max_side:
+        scale = m.max_side / max(w, h)
+    step = m.step
+    exact = (float(k) == scale and (w * k).denominator == 1 and (h * k).denominator == 1
+             and not (w * k) % step and not (h * k) % step)
     if exact:
         W, H = int(w * k), int(h * k)
     else:
-        ws = {_even(w * scale, up=False), _even(w * scale, up=True)}
-        hs = {_even(h * scale, up=False), _even(h * scale, up=True)}
+        ws = {_snap(w * scale, step, up=False), _snap(w * scale, step, up=True)}
+        hs = {_snap(h * scale, step, up=False), _snap(h * scale, step, up=True)}
         pairs = {(a, b) for a in ws for b in hs}
         for a in ws:  # 가로를 정하고 세로를 비율로(화소 상한을 넘으면 상한 안의 가장 큰 짝수로)
-            pairs |= {(a, min(_even(a * h / w, up=up), _even(hi / a, up=False))) for up in (False, True)}
+            pairs |= {(a, min(_snap(a * h / w, step, up=up), _snap(hi / a, step, up=False))) for up in (False, True)}
         for b in hs:
-            pairs |= {(min(_even(b * w / h, up=up), _even(hi / b, up=False)), b) for up in (False, True)}
+            pairs |= {(min(_snap(b * w / h, step, up=up), _snap(hi / b, step, up=False)), b) for up in (False, True)}
         fits = [(abs((a / b) / (w / h) - 1.0), -a * b, a, b) for a, b in pairs if size_problem(name, [a, b]) is None]
         if fits:  # 비율 오차가 가장 작은 것, 같으면 화소가 많은 것
             W, H = min(fits)[2:]
         else:  # 창을 맞출 수 없는 비율 — 가장 가까운 크기(아래에서 problem 이 붙는다)
-            W, H = _even(w * scale, up=False), _even(h * scale, up=False)
+            W, H = _snap(w * scale, step, up=False), _snap(h * scale, step, up=False)
             if W * H < lo or min(W, H) < m.min_side:
-                W, H = _even(w * scale, up=True), _even(h * scale, up=True)
-            while W * H > hi and min(W, H) > 2:
+                W, H = _snap(w * scale, step, up=True), _snap(h * scale, step, up=True)
+            while W * H > hi and min(W, H) > step:
                 if W >= H:
-                    W -= 2
+                    W -= step
                 else:
-                    H -= 2
+                    H -= step
     aspect_err = (W / H) / (w / h) - 1.0
     info = {"rule": rule, "src": [w, h], "method": "k" if exact else "fit", "k": round(float(k), 6),
             "k_str": f"{k.numerator}/{k.denominator}" if k.denominator != 1 else str(k.numerator),
@@ -346,7 +369,8 @@ def output_size(name: str, w: int, h: int, rule: str = "user_k", opts=None) -> t
             "aspect_err": round(aspect_err, 6) if abs(aspect_err) > 1e-12 else 0.0, "pixels": W * H, "model": name}
     problem = size_problem(name, [W, H])
     if problem is None and abs(aspect_err) > RATIO_TOLERANCE:
-        problem = f"크롭이 너무 가늘어 {m.label} 의 크기로는 가로세로비가 {abs(aspect_err) * 100:.1f}% 달라집니다."
+        problem = (f"크롭이 너무 가늘어 {m.label} 의 크기로는 가로세로비가 {abs(aspect_err) * 100:.1f}% 달라집니다." if step == 2 else
+                   f"{m.label} 의 크기는 변이 {step} 의 배수라 가로세로비가 {abs(aspect_err) * 100:.1f}% 달라집니다.")
     if problem:
         info["problem"] = problem
     return W, H, info
@@ -376,6 +400,8 @@ def size_problem(name, size, opts=None) -> str | None:
         return f"크롭의 가로세로비가 {m.label} 의 한도(1:{m.max_ratio}–{m.max_ratio}:1)를 벗어납니다."
     lo, hi = m.area
     if not lo <= W * H <= hi or min(W, H) < m.min_side:
+        return f"요청 크기 {W}x{H} 가 {m.label} 이 받는 범위를 벗어납니다."
+    if (m.max_side is not None and max(W, H) > m.max_side) or (m.step > 2 and (W % m.step or H % m.step)):
         return f"요청 크기 {W}x{H} 가 {m.label} 이 받는 범위를 벗어납니다."
     return None
 
@@ -450,15 +476,23 @@ def encoded_len(nbytes: int) -> int:
     return 4 * ((int(nbytes) + 2) // 3)
 
 
+def first_input_sized(name) -> bool:
+    """첫 입력(타깃 크롭)을 요청 크기로 맞춰 보내는 모델인가 — 그 그림의 크기가 곧 받을 그림의 크기라 입력 예산으로 줄이지 않는다."""
+    m = get(name)
+    return m is not None and m.kind == "ideogram"
+
+
 def shrink_pick(name, items) -> int | None:
     """입력 예산을 넘었을 때 다음에 한 단계 줄일 입력의 자리(줄일 것이 없으면 None).
     items = [(화소 수, 인코딩한 바이트 수), …] — 지금 보낼 상태 그대로. 예산이 없는 모델·예산 안이면 None.
     고르는 규칙: 화소가 INPUT_PIXELS 를 넘는 것 가운데 바이트가 가장 큰 것(같으면 앞의 것). 모든 입력이 INPUT_PIXELS 이하면
-    더 줄이지 않는다 — 기존 모델이 보내는 수준 아래로는 내려가지 않는다(그때는 예산을 넘은 채로 보낸다)."""
+    더 줄이지 않는다 — 기존 모델이 보내는 수준 아래로는 내려가지 않는다(그때는 예산을 넘은 채로 보낸다).
+    첫 입력을 요청 크기로 맞춰 보내는 모델(first_input_sized)은 첫 입력을 고르지 않는다 — 합계에는 들어간다."""
     m = get(name)
     if m is None or m.input_budget is None or sum(encoded_len(b) for _, b in items) <= m.input_budget:
         return None
-    big = [(-b, i) for i, (px, b) in enumerate(items) if px > INPUT_PIXELS]
+    start = 1 if first_input_sized(name) else 0
+    big = [(-b, i) for i, (px, b) in enumerate(items) if i >= start and px > INPUT_PIXELS]
     return min(big)[1] if big else None
 
 
@@ -467,34 +501,56 @@ def shrink_target(pixels: int) -> int:
     return max(INPUT_PIXELS, int(pixels * INPUT_SHRINK_STEP))
 
 
-def input_budget_note(name, items) -> str | None:
+def input_budget_note(name, items, size=None) -> str | None:
     """반영 보고에 남길 경고(없으면 None). items = [(화소 수, 파일 바이트 수), …] — 작업 하나의 입력 파일들.
     보낼 때의 크기를 어림한다: 화소 상한을 넘는 입력은 바이트가 화소에 비례해 준다고 본다. 어림이 예산을 넘으면 경고 —
     실제로 줄이는 것은 보낼 때 인코딩한 크기로 정한다(이 어림과 다를 수 있다). 줄일 수 있는 입력(INPUT_PIXELS 초과)이 하나도
-    없으면 「그대로 보냅니다」로 알린다(shrink_pick 이 줄이지 않는 경우와 같은 판정)."""
+    없으면 「그대로 보냅니다」로 알린다(shrink_pick 이 줄이지 않는 경우와 같은 판정).
+    size = 작업의 요청 크기 (W, H) — 첫 입력을 요청 크기로 맞춰 보내는 모델(first_input_sized)만 쓴다: 첫 입력은 그 크기로
+    보낸다고 어림하고(바이트가 화소에 비례해 는다고 본다) 줄일 수 있는 입력으로 세지 않는다. 그 밖의 모델은 size 를 보지 않는다."""
     m = get(name)
     if m is None or m.input_budget is None:
         return None
-    total = _input_estimate(m, items)
+    total = _input_estimate(m, items, size)
     if total <= m.input_budget:
         return None
-    tail = ("보낼 때 큰 입력부터 줄여 보냅니다." if any(px > INPUT_PIXELS for px, _ in items)
+    tail = ("보낼 때 큰 입력부터 줄여 보냅니다." if _shrinkable(m, items)
             else "더 줄일 수 있는 큰 입력이 없어 그대로 보냅니다.")
     return f"입력 그림의 합계가 약 {total / 1048576:.0f}MB 로 {m.label} 의 예산 {m.input_budget / 1048576:.0f}MB 를 넘습니다 — {tail}"
 
 
-def _input_estimate(m: Model, items) -> float:
-    """작업 하나의 입력을 보낼 때의 크기 어림(base64 글자 수) — 화소 상한을 넘는 입력은 바이트가 화소에 비례해 준다고 본다."""
-    return sum(encoded_len(b if px <= m.max_input_pixels else b * m.max_input_pixels / px) for px, b in items)
+def _shrinkable(m: Model, items) -> bool:
+    """입력 예산으로 줄일 수 있는 입력(INPUT_PIXELS 초과)이 하나라도 있는가 — shrink_pick 이 고르는 범위와 같다."""
+    start = 1 if first_input_sized(m.name) else 0
+    return any(px > INPUT_PIXELS for px, _ in list(items)[start:])
 
 
-def input_budget_shrinks(name, items) -> bool:
-    """승인 상자에 「큰 입력부터 줄여 보냅니다」로 셀 작업인가(KV-1 D689 후속). items = input_budget_note 와 같은 꼴.
+def _input_estimate(m: Model, items, size=None) -> float:
+    """작업 하나의 입력을 보낼 때의 크기 어림(base64 글자 수) — 화소 상한을 넘는 입력은 바이트가 화소에 비례해 준다고 본다.
+    첫 입력을 요청 크기로 맞춰 보내는 모델은 size(요청 크기)를 주면 첫 입력을 그 화소 수로 보낸다고 본다(바이트는 화소에 비례)."""
+    items = list(items)
+    total = 0.0
+    if items and first_input_sized(m.name):
+        try:
+            W, H = size
+            sized = type(W) is int and type(H) is int and W > 0 and H > 0
+        except (TypeError, ValueError):
+            sized = False
+        if sized:
+            px, b = items[0]
+            total += encoded_len(b * (W * H) / px) if px > 0 else 0.0
+            items = items[1:]
+    return total + sum(encoded_len(b if px <= m.max_input_pixels else b * m.max_input_pixels / px) for px, b in items)
+
+
+def input_budget_shrinks(name, items, size=None) -> bool:
+    """승인 상자에 「큰 입력부터 줄여 보냅니다」로 셀 작업인가(KV-1 D689 후속). items·size = input_budget_note 와 같은 꼴.
     input_budget_note 가 「보낼 때 큰 입력부터 줄여 보냅니다.」로 끝나는 경우와 같은 판정이다 — 어림이 예산을 넘고 줄일 수 있는
-    입력(INPUT_PIXELS 초과)이 하나라도 있을 때만 True. 예산이 없는 모델·예산 안·줄일 입력이 없는 경우는 False."""
+    입력(INPUT_PIXELS 초과 — 첫 입력을 요청 크기로 맞춰 보내는 모델은 첫 입력 제외)이 하나라도 있을 때만 True.
+    예산이 없는 모델·예산 안·줄일 입력이 없는 경우는 False."""
     m = get(name)
-    return bool(m is not None and m.input_budget is not None and _input_estimate(m, items) > m.input_budget
-                and any(px > INPUT_PIXELS for px, _ in items))
+    return bool(m is not None and m.input_budget is not None and _input_estimate(m, items, size) > m.input_budget
+                and _shrinkable(m, items))
 
 
 # ══════════════════════════════════════════════════════════════════════
