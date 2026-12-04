@@ -64652,7 +64652,7 @@ def bl45_bl46_unit():
             target.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
 
         leak = (f"요청 실패 — {root}\\cands\\x.png 를 읽지 못함 (GET https://gen.example.invalid/v1/jobs?id=7&key=abc · "
-                "203.0.113.7:8443 · gen-api.example.invalid:443)")
+                "203.0.113.7:8443 · gen-api.example.invalid:443 · worker@render-node)")
         ledger(twice, "r0.req.json", {"attempt": 2})
         ledger(twice, "r0.failed.json", {"error": "Forge 502 — 생성 서버가 응답하지 않습니다", "status": 502, "retryable": True,
                                          "maybe_billed": True, "phase": "poll", "time": "2026-12-04 18:20:31"})
@@ -64700,12 +64700,17 @@ def bl45_bl46_unit():
                       and (last.get("status"), last.get("at"), last.get("attempt")) == (None, None, 1),
                       f"BL46 실패 까닭 — 한 줄의 꼴 · 작업 순서·호출 번호 순 · 잘못된 값은 null·1 {rows[ids[0]].get('failures')}")
                 shown = last.get("error") or scope["home"] + "://"
-                check(scope["home"] not in shown and shown.count("<주소>") == 3 and shown.startswith("요청 실패 — ")
-                      and not re.search(r"://|example\.invalid|203\.0\.113|8443|key=abc", shown)
+                check(scope["home"] not in shown and shown.count("<주소>") == 4 and shown.startswith("요청 실패 — ")
+                      and not re.search(r"://|example\.invalid|203\.0\.113|8443|key=abc|worker|render-node", shown)
                       and shown == board.public_error(board._FAILURE_ADDR.sub("<주소>", leak))
                       and board._failure_row({"call_id": "c", "info": {"error": "HTTP 502: 생성 서버 응답 없음 (r0 · 18:20:31 · 2.5배)"}})["error"]
-                      == "HTTP 502: 생성 서버 응답 없음 (r0 · 18:20:31 · 2.5배)",
+                      == "HTTP 502: 생성 서버 응답 없음 (r0 · 18:20:31 · 2.5배)"
+                      and board._failure_row({"call_id": "c", "info": {"error": "Use @image1 as the base — 입력 2장"}})["error"]
+                      == "Use @image1 as the base — 입력 2장",
                       f"BL46 실패 문구는 가린 꼴로만(계정 폴더 경로·주소 없음 — 주소 아닌 숫자·시각은 그대로) {shown!r}")
+                # 계획이 건너뛰는 깨진 작업(글이 아닌 cell_key · 사전이 아닌 값)이 매니페스트에 있어도 실패 줄 때문에 계획이 죽지 않는다
+                odd = board._run_free(root, {**m, "jobs": [{"cell_key": []}, "x", *m["jobs"]]}, off, mock=False).get("by_crop")
+                check(odd == rows, "BL46 깨진 작업이 섞인 매니페스트에서도 실패 줄·순서는 같다")
                 check(rows[ids[1]]["failures"] == [] and rows[ids[2]]["failures"] == [] and rows[ids[1]]["free"] == 1
                       and rows[ids[2]]["orphaned"] == 1 and all(isinstance(r.get("failures"), list) for r in rows.values()),
                       "BL46 내려받기만 실패(복구 대상)·끊긴 호출은 실패 줄이 아니다 · 모든 크롭에 failures 배열")
@@ -64727,7 +64732,8 @@ def bl45_bl46_unit():
                       and again["hash"] == node["pending_hash"] and (lone["need"], lone["hash"], lone["retries"]) == (0, "", 0)
                       and sum(g["need"] for g in again["groups"]) == 4,
                       f"BL46 재시도 건수 retries · 재시도 계획의 승인 해시는 평소와 다르고 Run 노드의 실행 전 해시와 같다 {plain} {again}")
-                check(board._retry_cfg(off, True) == on and off["retry_failed"] is False and board._retry_cfg(off, False) is off,
+                check(board._retry_cfg(off, True) == on and off["retry_failed"] is False and board._retry_cfg(off, False) is off
+                      and board._retry_cfg(on, True) == on,
                       "BL46 이 요청의 설정 사본만 켠다(넘긴 설정은 그대로)")
 
                 before = snapshot()
@@ -64772,6 +64778,7 @@ def bl45_bl46_unit():
                       f"BL46 승인 해시 = 호출 집합 — 실패 없는 선택은 retry 와 무관하게 같은 해시 · 실패뿐인 선택을 retry 없이 내면 승인할 것 없음 {new_plain} {new_retry}")
                 check(rejected(lambda: prompt(again["hash"], "all")) == (400, None, None)
                       and rejected(lambda: prompt(again["hash"], "")) == (400, None, None)
+                      and rejected(lambda: prompt(again["hash"], "failed", sel=" , ")) == (400, None, None)
                       and rejected(lambda: prompt(again["hash"], True)) == (400, None, None)
                       and rejected(lambda: prompt("", "failed", "apply", "")) == (400, None, None)
                       and rejected(lambda: prompt("", "failed", "reroll", "")) == (400, None, None)
@@ -64830,11 +64837,12 @@ def bl45_bl46_unit():
                         valid_resets = reset.call_count
                         early_codes = [await submit(dict(base_body, retry="all")), await submit(dict(base_body, retry="")),
                                        await submit(dict(base_body, retry="failed", only=" ")),
+                                       await submit(dict(base_body, retry="failed", only=" , ,")),
                                        await submit(dict(base_body, retry="failed", stage="reroll", approve="", only=""))]
                     check(codes == [200, 200, 400, 400] and [a[-1] for a in sent_args] == ["failed", None] and len(seen) == 2
                           and all(a[:5] == (root, "run", again["hash"], only, None) for a in sent_args),
                           f"BL46 제출 라우트 — retry 를 그대로 넘기고 글이 아닌 값·모르는 키는 400 {codes} {sent_args}")
-                    check(early_codes == [400] * 4 and valid_resets == 2 == reset.call_count and len(sent_args) == 2,
+                    check(early_codes == [400] * 5 and valid_resets == 2 == reset.call_count and len(sent_args) == 2,
                           f"BL46 제출 라우트 — 잘못된 retry 는 다시 생성 예약 정리·템플릿보다 먼저 400 {early_codes} {reset.call_count}")
                 asyncio.run(routes())
 

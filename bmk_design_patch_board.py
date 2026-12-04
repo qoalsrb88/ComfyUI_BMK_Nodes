@@ -6089,9 +6089,9 @@ def _run_plans(root: str, m: dict, run_cfg: dict, only: str = "", mock: bool | N
 
 RETRY_FAILED = "failed"                  # 요청 인자 retry 의 하나뿐인 값(BL-46 D801) — 그 요청 한 번만 실패한 호출을 다시 보낸다
 _NO_FAILURE_TEXT = "실패한 까닭이 기록되지 않았습니다"
-# 실패 문구 속의 주소 꼴(URL · IPv4[:포트] · 점이 든 호스트:포트). public_error 는 경로만 가리고 URL 은 남기므로, 원장의 문구를
+# 실패 문구 속의 주소 꼴(URL · 계정@호스트[:포트] · IPv4[:포트] · 점이 든 호스트:포트). public_error 는 경로만 가리고 URL 은 남기므로, 원장의 문구를
 # 화면에 싣는 실패 줄에서는 주소를 먼저 가린다 — 백엔드가 고정 문구로 못 바꾼 예외(연결 실패의 repr 등)에 주소가 실릴 수 있다.
-_FAILURE_ADDR = re.compile(r"""(?i)[a-z][a-z0-9+.-]*://[^\s<>"',;|)\]]+|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?"""
+_FAILURE_ADDR = re.compile(r"""(?i)[a-z][a-z0-9+.-]*://[^\s<>"',;|)\]]+|[a-z0-9_.+-]+@[a-z0-9_.-]+(?::\d+)?|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?"""
                            r"""|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+:\d+""")
 
 
@@ -6160,7 +6160,10 @@ def _run_free(root: str, m: dict, run_cfg: dict, mock: bool | None = None) -> di
     if server_mode():
         # BL-46 D797–D800: 지금 생성 조건에서 실패 상태인 호출의 까닭(서버 모드 응답에만 — 로컬판의 응답 정본은 그대로). 저장 설정으로
         # 재시도가 켜져 그 호출이 승인 대기(pending)로 옮겨 가 있어도 싣는다. 순서 = 작업 순서 · 호출 번호.
-        order = {job.get("cell_key"): i for i, job in enumerate(m.get("jobs") or []) if isinstance(job, dict)}
+        order = {}
+        for i, job in enumerate(m.get("jobs") or []):  # 계획(runner.plan_calls)이 건너뛰는 깨진 작업(글이 아닌 cell_key)은 넣지 않는다
+            if isinstance(job, dict) and isinstance(job.get("cell_key"), str):
+                order.setdefault(job["cell_key"], i)
         failed = [*plan["failed"], *(e for e in plan["pending"] if e.get("kind") == "retry_failed")]
         for e in sorted(failed, key=lambda e: (order.get(e["cell_key"], len(order)), e["rep"])):
             row(e)[1].setdefault("failures", []).append(_failure_row(e))
@@ -6598,7 +6601,7 @@ def pipeline_prompt(root: str, stage, approve=None, only=None, expect=None, retr
     if stage not in pl.STAGES:
         raise _Reject(400, f"모르는 stage 입니다: {stage!r} (stage: {', '.join(pl.STAGES)})")
     approve, only = approve or "", only or ""
-    retry = _retry_param(retry, stage=stage, only=only.strip())
+    retry = _retry_param(retry, stage=stage, only=pl._only_tokens(only))
     paid = stage in ("run", "draft")
     if paid and not pl._HASH_RE.fullmatch(approve):
         raise _Reject(400, f"{stage} 는 승인 해시(12자 소문자 hex)가 필요합니다: {approve!r}")
