@@ -439,6 +439,8 @@ window.DPV2Store = (() => {
         specModel: "",
         specState: "template", // template | body | blocked
         specWhy: null,
+        lastAssistError: null,
+        lastAssistErrorSig: null,
         specInputHash: "",
         promptInputHash: "",
         specImages: [],
@@ -514,12 +516,22 @@ window.DPV2Store = (() => {
     for (const ax of list) {
       if (ax) f._touched[ax] = true;
     }
-    // BL-23 · BL-37 ②: 브러시 세션이 열려 있을 때 변형 축을 처음 고친 시점의 adjust.at 과 그 판의 기준 값(_adjustBase)을 함께 고정해,
-    // 이후 재조회나 늦은 GET mask 응답이 state.mask.adjust 를 덮더라도 다른 창의 변형을 덮거나 안 고친 축이 옛 값으로 실리지 않게 한다
-    if (f._adjustSeenAt === undefined && cand && cand.key && state.mask && state.mask.key === cand.key) {
-      const base = snapshotAdjustBase(state.mask.adjust);
-      f._adjustSeenAt = base.at;
-      f._adjustBase = base;
+    // BL-23 · BL-37 ② · BL-42 ①: 변형 축을 처음 고친 시점에 화면이 보고 있던 adjust.at 과 기준 값(_adjustBase)을 함께 고정한다.
+    // 브러시 세션이 열려 있으면 state.mask.adjust 를, 세션이 없어도 해당 후보의 mask 캐시가 로드돼 있으면 entry.adjust 를 고정해
+    // 다른 창의 변형을 충돌 없이 덮거나 늦은 GET mask 응답의 옛 값으로 안 고친 축이 실리는 일을 차단한다
+    if (f._adjustSeenAt === undefined && cand && cand.key) {
+      if (state.mask && state.mask.key === cand.key) {
+        const base = snapshotAdjustBase(state.mask.adjust);
+        f._adjustSeenAt = base.at;
+        f._adjustBase = base;
+      } else {
+        const entry = state.maskStackByKey.get(cand.key);
+        if (entry && (entry.loaded || entry.adjustLoaded)) {
+          const base = snapshotAdjustBase(entry.adjust);
+          f._adjustSeenAt = base.at;
+          f._adjustBase = base;
+        }
+      }
     }
     return f;
   }
@@ -610,6 +622,41 @@ window.DPV2Store = (() => {
     return state.maskStackByKey.get(candKey) || null;
   }
 
+  function specAssistErrorSig(m) {
+    if (!m || typeof m !== "object") return "";
+    return `${m.specModel || ""}|${m.specInputHash || ""}|${m.seen || ""}|${m.specState || ""}`;
+  }
+
+  function setPatchAssistError(patchOrId, message, expectedSig = null) {
+    const m = (patchOrId && typeof patchOrId === "object" && patchOrId.meta)
+      ? patchOrId.meta
+      : (typeof patchOrId === "string" ? ensurePatchMeta(patchOrId) : patchOrId);
+    if (!m || typeof m !== "object") return false;
+    // Codex #7: 호출 도중 모델·입력 해시·seen·상태가 이미 바뀐 뒤 늦게 도착한 이전 모델의 작성 실패는 기록하지 않는다
+    const curSig = specAssistErrorSig(m);
+    if (expectedSig !== null && curSig !== expectedSig) return false;
+    const text = String(message || "").trim();
+    m.lastAssistError = text || null;
+    m.lastAssistErrorSig = text ? curSig : null;
+    return !!m.lastAssistError;
+  }
+
+  function getSpecAssistErrorSig(patchOrId) {
+    const m = (patchOrId && typeof patchOrId === "object" && patchOrId.meta)
+      ? patchOrId.meta
+      : (typeof patchOrId === "string" ? ensurePatchMeta(patchOrId) : patchOrId);
+    return specAssistErrorSig(m);
+  }
+
+  function clearPatchAssistError(patchOrId) {
+    const m = (patchOrId && typeof patchOrId === "object" && patchOrId.meta)
+      ? patchOrId.meta
+      : (typeof patchOrId === "string" ? state.patchMeta.get(patchOrId) : patchOrId);
+    if (!m || typeof m !== "object") return;
+    m.lastAssistError = null;
+    m.lastAssistErrorSig = null;
+  }
+
   function markFieldDirty(meta, field) {
     if (!meta) return;
     if (!meta.dirtyFields) {
@@ -622,10 +669,17 @@ window.DPV2Store = (() => {
     if (field === "raw" && !meta.editBaseSeen && meta.specLoaded && meta.seen && meta.seen !== "null") {
       meta.editBaseSeen = meta.seen;
     }
+    const hadAssistErr = !!meta.lastAssistError;
+    if (hadAssistErr) {
+      // BL-45 (#C76): 지시문·목적·AI 자동·원문 중 어느 칸이라도 고치면 이전 AI 작성 실패 문구를 지운다
+      meta.lastAssistError = null;
+      meta.lastAssistErrorSig = null;
+    }
     if (field in meta.dirtyFields) meta.dirtyFields[field] = true;
     if (field in meta._dirtyVer) meta._dirtyVer[field] = (meta._dirtyVer[field] || 0) + 1;
     meta.dirtySpec = !!(meta.dirtyFields.purpose || meta.dirtyFields.instruction || meta.dirtyFields.aiAuto);
     meta.rawDirty = !!meta.dirtyFields.raw;
+    if (hadAssistErr) emit("selection");
   }
 
   function applySpecResponse(cropId, res, opts = {}) {
@@ -673,6 +727,14 @@ window.DPV2Store = (() => {
     if ("input_hash" in res) m.specInputHash = res.input_hash || "";
     if ("model" in res && typeof res.model === "string") m.specModel = res.model;
     if (Array.isArray(res.images)) m.specImages = res.images;
+    // BL-45 (#C76): 저장 직후이거나, 스펙 상태·모델·입력 해시·seen 이 실패 시점과 달라졌으면(스펙 해소 포함) 이전 AI 작성 실패 사유를 지운다
+    if (m.lastAssistError) {
+      const curSig = specAssistErrorSig(m);
+      if (fromSave || (m.lastAssistErrorSig && curSig !== m.lastAssistErrorSig)) {
+        m.lastAssistError = null;
+        m.lastAssistErrorSig = null;
+      }
+    }
 
     const sentPurpose = fromSave && (!sentFields || sentFields.has("purpose"));
     const sentInst = fromSave && (!sentFields || sentFields.has("instruction"));
@@ -2888,36 +2950,115 @@ window.DPV2Store = (() => {
   // ── 마스크 필터 스택 (#C24 1~7 · STUDIO_UX_V2C_SPEC §10.3) · 마스크 편집 세션 열기/저장 ──
   const maskStackLoadInFlight = new Map(); // candKey -> { seq, root, promise }
   let maskInfoSeqCounter = 0;
-  const appliedMaskInfoSeqByKey = new Map(); // candKey -> 마지막으로 반영된 조회·쓰기 세대
+  // BL-42 ①② · Codex #2/#4/#5: stack 쓰기(adjust 미포함)가 adjust 조회를 폐기하지 않도록 두 채널의 세대·서버 rev·rev 없는 409 순번을 분리 추적한다
+  const appliedMaskStackSeqByKey = new Map();
+  const appliedMaskStackRevByKey = new Map();
+  const appliedMaskStackUnrevSeqByKey = new Map();
+  const appliedMaskAdjustSeqByKey = new Map();
+  const appliedMaskAdjustRevByKey = new Map();
+  const appliedMaskAdjustUnrevSeqByKey = new Map();
+
+  function maskTrackKey(candKey, root = state.root) {
+    return `${root || ""}|${candKey || ""}`;
+  }
 
   function nextMaskInfoSeq() {
     maskInfoSeqCounter += 1;
     return maskInfoSeqCounter;
   }
 
-  function recordMaskInfoApplied(candKey, seq) {
-    if (!candKey) return 0;
-    const prev = appliedMaskInfoSeqByKey.get(candKey) || 0;
-    const next = (typeof seq === "number" && seq > prev) ? seq : nextMaskInfoSeq();
-    appliedMaskInfoSeqByKey.set(candKey, next);
-    return next;
+  function extractMaskInfoRev(info) {
+    if (!info || typeof info !== "object") return null;
+    if (info.z && typeof info.z.rev === "number" && Number.isFinite(info.z.rev)) return info.z.rev;
+    if (typeof info.rev === "number" && Number.isFinite(info.rev)) return info.rev;
+    return null;
   }
 
-  function isStaleMaskInfoSeq(candKey, seq) {
+  function syncMaskEntryCombinedRev(entry) {
+    if (!entry) return;
+    const hasS = typeof entry.stackRev === "number" && Number.isFinite(entry.stackRev);
+    const hasA = typeof entry.adjustRev === "number" && Number.isFinite(entry.adjustRev);
+    if (hasS && hasA) {
+      entry.rev = Math.min(entry.stackRev, entry.adjustRev);
+    } else if (hasS && !entry.adjustLoaded) {
+      entry.rev = entry.stackRev;
+    } else if (hasA && !entry.loaded) {
+      entry.rev = entry.adjustRev;
+    }
+  }
+
+  function recordMaskChannelApplied(candKey, seq, incomingRev, seqMap, revMap, unrevSeqMap = null, root = state.root) {
+    if (!candKey) return 0;
+    const tk = maskTrackKey(candKey, root);
+    const prevSeq = seqMap.get(tk) || 0;
+    const nextSeq = (typeof seq === "number")
+      ? Math.max(prevSeq, seq)
+      : Math.max(prevSeq, nextMaskInfoSeq());
+    seqMap.set(tk, nextSeq);
+    if (typeof incomingRev === "number" && Number.isFinite(incomingRev)) {
+      const prevRev = revMap.has(tk) ? revMap.get(tk) : null;
+      if (prevRev === null || incomingRev > prevRev) {
+        revMap.set(tk, incomingRev);
+      }
+      if (unrevSeqMap && unrevSeqMap.has(tk)) {
+        const uSeq = unrevSeqMap.get(tk) || 0;
+        if (typeof seq !== "number" || seq >= uSeq) {
+          unrevSeqMap.delete(tk);
+        }
+      }
+    } else if (unrevSeqMap && seq === null) {
+      // Codex #2: rev 없는 쓰기/409 changed 반영 시점의 순번을 기록해, 그 이전에 출발한 옛 GET 이 구 rev 비교로 덮지 못하게 한다
+      const prevU = unrevSeqMap.get(tk) || 0;
+      unrevSeqMap.set(tk, Math.max(prevU, nextSeq));
+    }
+    return nextSeq;
+  }
+
+  function canApplyMaskChannel(candKey, seq, incomingRev, seqMap, revMap, unrevSeqMap = null, root = state.root) {
+    if (!candKey) return false;
+    const tk = maskTrackKey(candKey, root);
+    // Codex #2: rev 없는 409 changed 등 최신 상태가 반영된 순번보다 먼저 출발한 GET 은 rev 를 비교할 수 없으므로 반드시 폐기한다
+    if (unrevSeqMap && unrevSeqMap.has(tk) && typeof seq === "number") {
+      const uSeq = unrevSeqMap.get(tk) || 0;
+      if (seq < uSeq) return false;
+    }
+    const appliedRev = revMap.has(tk) ? revMap.get(tk) : null;
+    const hasIncRev = typeof incomingRev === "number" && Number.isFinite(incomingRev);
+    // BL-42 ② · Codex #4: 서버 판 번호(z.rev/res.rev)가 둘 다 있으면 더 새 판을 우선 채택하고 더 옛 판은 폐기한다
+    if (hasIncRev && appliedRev !== null) {
+      if (incomingRev > appliedRev) return true;
+      if (incomingRev < appliedRev) return false;
+    }
+    if (typeof seq !== "number") return true;
+    const appliedSeq = seqMap.get(tk) || 0;
+    return seq >= appliedSeq;
+  }
+
+  function isStaleMaskSeqOnly(candKey, seq, seqMap, root = state.root) {
     if (!candKey || typeof seq !== "number") return false;
-    const applied = appliedMaskInfoSeqByKey.get(candKey) || 0;
+    const applied = seqMap.get(maskTrackKey(candKey, root)) || 0;
     return seq < applied;
   }
 
-  // BL-37 ②: POST mask/adjust 성공 결과를 캐시·세션에 반영하고, 그 이전에 출발한 늦은 GET mask 응답이 옛 값으로 되돌리지 못하게 세대를 올린다
-  function applyMaskAdjustResult(candKey, adjust) {
-    if (!candKey) return;
-    recordMaskInfoApplied(candKey);
+  // BL-37 ② · BL-42 ① · Codex #4/#5: POST mask/adjust 성공 결과를 캐시·세션에 반영(더 최신 rev 가 이미 반영됐으면 무시하고 false 반환)
+  function applyMaskAdjustResult(candKey, adjust, rev = null) {
+    if (!candKey) return false;
+    const numRev = (typeof rev === "number" && Number.isFinite(rev)) ? rev : null;
+    if (!canApplyMaskChannel(candKey, null, numRev, appliedMaskAdjustSeqByKey, appliedMaskAdjustRevByKey, appliedMaskAdjustUnrevSeqByKey, state.root)) {
+      return false;
+    }
+    recordMaskChannelApplied(candKey, null, numRev, appliedMaskAdjustSeqByKey, appliedMaskAdjustRevByKey, appliedMaskAdjustUnrevSeqByKey, state.root);
     const stackEntry = ensureMaskStackEntry(candKey);
     stackEntry.adjust = adjust || null;
+    stackEntry.adjustLoaded = true;
+    if (numRev !== null) {
+      stackEntry.adjustRev = typeof stackEntry.adjustRev === "number" ? Math.max(stackEntry.adjustRev, numRev) : numRev;
+      syncMaskEntryCombinedRev(stackEntry);
+    }
     if (state.mask && state.mask.key === candKey) {
       state.mask.adjust = adjust || null;
     }
+    return true;
   }
 
   function ensureMaskStackEntry(candKey) {
@@ -2925,6 +3066,7 @@ window.DPV2Store = (() => {
     if (!e) {
       e = {
         loaded: false,
+        adjustLoaded: false,
         loading: false,
         saving: false,
         error: null,
@@ -2934,6 +3076,8 @@ window.DPV2Store = (() => {
         rect: null,
         composite_sig: "",
         rev: null,
+        stackRev: null,
+        adjustRev: null,
       };
       state.maskStackByKey.set(candKey, e);
     }
@@ -3043,23 +3187,43 @@ window.DPV2Store = (() => {
     return loadMaskFinalToSession(ms, entry.final);
   }
 
-  function applyMaskInfoToStackCache(cropId, candKey, info) {
+  function applyMaskInfoToStackCache(cropId, candKey, info, opts = null) {
     if (!candKey || !info || typeof info !== "object") return null;
+    const applyStack = !opts || opts.applyStack !== false;
+    const applyAdjust = !opts || opts.applyAdjust !== false;
+    if (!applyStack && !applyAdjust) return ensureMaskStackEntry(candKey);
     const entry = ensureMaskStackEntry(candKey);
     const resolvedCropId = cropId || info.crop_id || "";
-    entry.loaded = true;
-    entry.error = null;
-    entry.adjust = info.adjust || null;
-    entry.rect = Array.isArray(info.rect) ? info.rect.slice() : entry.rect;
-    entry.composite_sig = info.composite_sig || "";
-    entry.rev = state.S && state.S.rev !== undefined ? state.S.rev : entry.rev;
-    if ("stack" in info) entry.stack = info.stack ?? null;
-    if ("final" in info) entry.final = info.final ?? null;
+    const infoRev = extractMaskInfoRev(info);
+    const fallbackRev = (state.S && typeof state.S.rev === "number") ? state.S.rev : null;
+    const effectiveRev = infoRev !== null ? infoRev : fallbackRev;
+    if (applyStack) {
+      entry.loaded = true;
+      entry.error = null;
+      entry.rect = Array.isArray(info.rect) ? info.rect.slice() : entry.rect;
+      entry.composite_sig = info.composite_sig || "";
+      if (typeof effectiveRev === "number") {
+        entry.stackRev = typeof entry.stackRev === "number" ? Math.max(entry.stackRev, effectiveRev) : effectiveRev;
+      }
+      if ("stack" in info) entry.stack = info.stack ?? null;
+      if ("final" in info) entry.final = info.final ?? null;
+    }
+    if (applyAdjust) {
+      entry.adjust = info.adjust || null;
+      entry.adjustLoaded = true;
+      if (typeof effectiveRev === "number") {
+        entry.adjustRev = typeof entry.adjustRev === "number" ? Math.max(entry.adjustRev, effectiveRev) : effectiveRev;
+      }
+      if (!applyStack && Array.isArray(info.rect) && !entry.rect) {
+        entry.rect = info.rect.slice();
+      }
+    }
+    syncMaskEntryCombinedRev(entry);
     if (resolvedCropId) {
-      if (Api.can("v2_mask_stack") && ("stack" in info)) {
+      if (applyStack && Api.can("v2_mask_stack") && ("stack" in info)) {
         syncCandidateFiltersFromStack(resolvedCropId, candKey, entry.stack);
       }
-      if ("adjust" in info) {
+      if (applyAdjust && ("adjust" in info)) {
         // BL-27: 다른 창이 변형을 보정 없음(null)으로 지운 경우 미편집 축을 기본값으로 되돌린다
         const adjObj = (info.adjust && typeof info.adjust === "object")
           ? info.adjust
@@ -3070,17 +3234,20 @@ window.DPV2Store = (() => {
     return entry;
   }
 
-  // #C24-2 · BL-37 ②: 후보정 탭에서 ★ 후보 선택·변경 시 GET mask?root=&key= 1회 조회(주기 호출 금지 · 늦은 응답 역전 폐기)
+  // #C24-2 · BL-37 ② · BL-42 ①②: 후보정 탭에서 ★ 후보 선택·변경 시 GET mask?root=&key= 1회 조회(주기 호출 금지 · 채널 분리 세대·z.rev 역전 보호)
   async function loadMaskStack(cropId, candKey, force = false, opts = null) {
     if (!state.root || !candKey) return null;
     const reqRoot = state.root;
     const entry = ensureMaskStackEntry(candKey);
-    const curRev = state.S && state.S.rev !== undefined ? state.S.rev : null;
-    if (!force && entry.loaded && !entry.error && entry.rev === curRev) {
+    const curRev = state.S && typeof state.S.rev === "number" ? state.S.rev : null;
+    if (!force && entry.loaded && entry.adjustLoaded && !entry.error
+        && (curRev === null || (typeof entry.rev === "number" && entry.rev >= curRev))) {
       return entry;
     }
     const existing = maskStackLoadInFlight.get(candKey);
-    if (!force && existing && existing.root === reqRoot && !isStaleMaskInfoSeq(candKey, existing.seq)) {
+    if (!force && existing && existing.root === reqRoot
+        && !isStaleMaskSeqOnly(candKey, existing.seq, appliedMaskStackSeqByKey, reqRoot)
+        && !isStaleMaskSeqOnly(candKey, existing.seq, appliedMaskAdjustSeqByKey, reqRoot)) {
       return existing.promise;
     }
     const mySeq = nextMaskInfoSeq();
@@ -3091,25 +3258,38 @@ window.DPV2Store = (() => {
     const p = (async () => {
       try {
         const info = await Api.getMask(reqRoot, candKey);
-        // BL-37 ②: 프로젝트가 바뀌었거나 이 요청보다 나중의 조회·쓰기가 이미 반영됐으면 늦은 GET mask 응답을 폐기한다
-        if (state.root !== reqRoot || isStaleMaskInfoSeq(candKey, mySeq)) {
+        if (state.root !== reqRoot) return entry;
+        const infoRev = extractMaskInfoRev(info);
+        // BL-42 ①② · Codex #2: stack 과 adjust 의 fresh 여부를 각 채널 세대·z.rev·unrevSeq 로 독립 판정한다
+        const canApplyStack = canApplyMaskChannel(candKey, mySeq, infoRev, appliedMaskStackSeqByKey, appliedMaskStackRevByKey, appliedMaskStackUnrevSeqByKey, reqRoot);
+        const canApplyAdjust = canApplyMaskChannel(candKey, mySeq, infoRev, appliedMaskAdjustSeqByKey, appliedMaskAdjustRevByKey, appliedMaskAdjustUnrevSeqByKey, reqRoot);
+        if (!canApplyStack && !canApplyAdjust) {
           return entry;
         }
-        recordMaskInfoApplied(candKey, mySeq);
-        applyMaskInfoToStackCache(cropId, candKey, info);
+        if (canApplyStack) {
+          recordMaskChannelApplied(candKey, mySeq, infoRev, appliedMaskStackSeqByKey, appliedMaskStackRevByKey, appliedMaskStackUnrevSeqByKey, reqRoot);
+        }
+        if (canApplyAdjust) {
+          recordMaskChannelApplied(candKey, mySeq, infoRev, appliedMaskAdjustSeqByKey, appliedMaskAdjustRevByKey, appliedMaskAdjustUnrevSeqByKey, reqRoot);
+        }
+        applyMaskInfoToStackCache(cropId, candKey, info, { applyStack: canApplyStack, applyAdjust: canApplyAdjust });
         if (state.mask && state.mask.key === candKey) {
-          state.mask.stack = entry.stack;
+          if (canApplyStack) {
+            state.mask.stack = entry.stack;
+          }
           // BL-27: info.adjust 가 null 이면 옛 adjust(at)를 남기지 않고 비운다
-          if ("adjust" in info) {
+          if (canApplyAdjust && ("adjust" in info)) {
             state.mask.adjust = info.adjust || null;
           }
-          if (Api.can("v2_mask_stack") && info.final && !(opts && opts.skipFinalLoad)) {
+          if (canApplyStack && Api.can("v2_mask_stack") && info.final && !(opts && opts.skipFinalLoad)) {
             loadMaskFinalToSession(state.mask, info.final);
           }
         }
         return entry;
       } catch (err) {
-        if (state.root === reqRoot && !isStaleMaskInfoSeq(candKey, mySeq)) {
+        if (state.root === reqRoot
+            && (!isStaleMaskSeqOnly(candKey, mySeq, appliedMaskStackSeqByKey, reqRoot)
+                || !isStaleMaskSeqOnly(candKey, mySeq, appliedMaskAdjustSeqByKey, reqRoot))) {
           entry.error = (err && err.message) || "마스크 설정을 읽지 못했습니다.";
         }
         return entry;
@@ -3145,8 +3325,9 @@ window.DPV2Store = (() => {
     emit("mask-stack");
     let prevStack = entry.stack;
     try {
-      const curRev = state.S && state.S.rev !== undefined ? state.S.rev : null;
-      const needsLoad = !entry.loaded || !!entry.error || (curRev !== null && entry.rev !== curRev);
+      const curRev = state.S && typeof state.S.rev === "number" ? state.S.rev : null;
+      const needsLoad = !entry.loaded || !!entry.error
+        || (curRev !== null && (typeof entry.stackRev !== "number" || entry.stackRev < curRev));
       if (needsLoad) {
         await loadMaskStack(cropId, candKey, !!entry.error);
         entry = ensureMaskStackEntry(candKey);
@@ -3166,42 +3347,53 @@ window.DPV2Store = (() => {
 
       entry.saving = true;
       emit("mask-stack");
-      const res = await Api.postMaskStack(state.root, Object.assign({ key: candKey, seen }, body));
+      const reqRoot = state.root;
+      const res = await Api.postMaskStack(reqRoot, Object.assign({ key: candKey, seen }, body));
+      if (state.root !== reqRoot) return { ok: false, reason: "root_changed" };
       if (res && res.unsupported) {
         syncCandidateFiltersFromStack(cropId, candKey, prevStack);
         toast(res.error || "마스크 필터 스택 기능이 아직 켜져 있지 않습니다.", "err");
         return { ok: false, unsupported: true };
       }
-      recordMaskInfoApplied(candKey);
-      entry.stack = ("stack" in res) ? (res.stack ?? null) : entry.stack;
-      entry.final = ("final" in res) ? (res.final ?? null) : entry.final;
-      entry.rev = res.rev !== undefined ? res.rev : entry.rev;
-      entry.composite_sig = res.composite_sig || entry.composite_sig;
-      entry.loaded = true;
-      entry.error = null;
-      syncCandidateFiltersFromStack(cropId, candKey, entry.stack);
+      // BL-42 ① · Codex #4/#5: POST mask/stack 응답은 adjust 를 싣지 않으므로 stack 채널만 갱신하며,
+      // 더 최신 stack rev 가 이미 반영된 상태라면 늦은 POST 응답으로 덮어쓰지 않는다
+      const resRev = extractMaskInfoRev(res);
+      const freshStack = canApplyMaskChannel(candKey, null, resRev, appliedMaskStackSeqByKey, appliedMaskStackRevByKey, appliedMaskStackUnrevSeqByKey, reqRoot);
+      if (freshStack) {
+        recordMaskChannelApplied(candKey, null, resRev, appliedMaskStackSeqByKey, appliedMaskStackRevByKey, appliedMaskStackUnrevSeqByKey, reqRoot);
+        entry.stack = ("stack" in res) ? (res.stack ?? null) : entry.stack;
+        entry.final = ("final" in res) ? (res.final ?? null) : entry.final;
+        if (resRev !== null) {
+          entry.stackRev = typeof entry.stackRev === "number" ? Math.max(entry.stackRev, resRev) : resRev;
+          syncMaskEntryCombinedRev(entry);
+        }
+        entry.composite_sig = res.composite_sig || entry.composite_sig;
+        entry.loaded = true;
+        entry.error = null;
+        syncCandidateFiltersFromStack(cropId, candKey, entry.stack);
 
-      const nextOff = Array.isArray(entry.stack && entry.stack.off) ? entry.stack.off : [];
-      const tfToggled = prevOff.includes("transform") !== nextOff.includes("transform");
-      if (state.mask && state.mask.key === candKey) {
-        state.mask.stack = entry.stack;
-        if (tfToggled && !state.mask.dirty) {
-          // 변형 눈이 바뀌면 편집 창(rect)·3층 그림(layers)이 달라지므로 미저장 획이 없을 때만 세션을 재열기한다(#C56 P0-①b)
-          openMaskSession(candKey, { forceReopen: true, onlyIfClean: true });
-        } else if (entry.final) {
-          loadMaskFinalToSession(state.mask, entry.final);
+        const nextOff = Array.isArray(entry.stack && entry.stack.off) ? entry.stack.off : [];
+        const tfToggled = prevOff.includes("transform") !== nextOff.includes("transform");
+        if (state.mask && state.mask.key === candKey) {
+          state.mask.stack = entry.stack;
+          if (tfToggled && !state.mask.dirty) {
+            // 변형 눈이 바뀌면 편집 창(rect)·3층 그림(layers)이 달라지므로 미저장 획이 없을 때만 세션을 재열기한다(#C56 P0-①b)
+            openMaskSession(candKey, { forceReopen: true, onlyIfClean: true });
+          } else if (entry.final) {
+            loadMaskFinalToSession(state.mask, entry.final);
+          }
         }
       }
       emit("mask-stack");
       await refreshAll(true);
-      if (state.S && state.S.rev !== undefined) entry.rev = state.S.rev;
       return { ok: true, res };
     } catch (err) {
       const data = err && err.data && typeof err.data === "object" ? err.data : null;
       const reason = data && data.reason ? String(data.reason) : "";
       const msg = (data && data.error) || (err && err.message) || "마스크 필터 저장 실패";
       if (err && err.status === 409 && reason === "changed" && data && ("stack" in data)) {
-        recordMaskInfoApplied(candKey);
+        // BL-42 ① · Codex #2: rev 없는 409 changed 도 stack 채널 세대·unrevSeq 만 올려 이전 출발 GET 이 덮지 못하게 한다
+        recordMaskChannelApplied(candKey, null, extractMaskInfoRev(data), appliedMaskStackSeqByKey, appliedMaskStackRevByKey, appliedMaskStackUnrevSeqByKey, state.root);
         entry.stack = data.stack ?? null;
         entry.loaded = true;
         entry.error = null;
@@ -3326,14 +3518,18 @@ window.DPV2Store = (() => {
           return null;
         }
         clearMaskFinalRetryTimer(state.mask);
-        // BL-37 ②: 그림 수신 중 더 최신의 loadMaskStack · POST mask/adjust · POST mask/stack 가 반영됐으면 옛 adjust/stack 으로 덮지 않는다
-        const staleInfo = isStaleMaskInfoSeq(candKey, myInfoSeq);
+        // BL-37 ② · BL-42 ①② · Codex #2: 그림 수신 중 더 최신의 stack/adjust 조회·쓰기가 반영됐으면 각 채널별로 옛 값을 덮지 않는다
+        const infoRev = extractMaskInfoRev(info);
+        const canApplyStack = canApplyMaskChannel(candKey, myInfoSeq, infoRev, appliedMaskStackSeqByKey, appliedMaskStackRevByKey, appliedMaskStackUnrevSeqByKey, reqRoot);
+        const canApplyAdjust = canApplyMaskChannel(candKey, myInfoSeq, infoRev, appliedMaskAdjustSeqByKey, appliedMaskAdjustRevByKey, appliedMaskAdjustUnrevSeqByKey, reqRoot);
         const prevEntry = state.maskStackByKey.get(candKey);
-        const resolvedAdjust = (staleInfo && prevEntry) ? prevEntry.adjust : (info.adjust || null);
-        const resolvedStack = (staleInfo && prevEntry && prevEntry.loaded)
+        const resolvedAdjust = (!canApplyAdjust && prevEntry && (prevEntry.loaded || prevEntry.adjustLoaded))
+          ? prevEntry.adjust
+          : (info.adjust || null);
+        const resolvedStack = (!canApplyStack && prevEntry && prevEntry.loaded)
           ? prevEntry.stack
           : (("stack" in info) ? (info.stack ?? null) : null);
-        const resolvedFinal = (staleInfo && prevEntry && prevEntry.loaded)
+        const resolvedFinal = (!canApplyStack && prevEntry && prevEntry.loaded)
           ? prevEntry.final
           : (info.final || null);
         state.mask = {
@@ -3365,10 +3561,15 @@ window.DPV2Store = (() => {
           brushHard: 0.65,
           brushFlow: 1,
         };
-        // #C11-3 · #C13-6② · #C15-6 · #C24-2 · BL-37 ②: 최신 응답일 때만 서버 adjust 및 mask_stack 값을 해당 후보 key 에 동기화한다
-        if (!staleInfo) {
-          recordMaskInfoApplied(candKey, myInfoSeq);
-          applyMaskInfoToStackCache(info.crop_id, candKey, info);
+        // #C11-3 · #C13-6② · #C15-6 · #C24-2 · BL-37 ② · BL-42 ①②: 각 채널이 최신일 때만 캐시·UI 동기화
+        if (canApplyStack) {
+          recordMaskChannelApplied(candKey, myInfoSeq, infoRev, appliedMaskStackSeqByKey, appliedMaskStackRevByKey, appliedMaskStackUnrevSeqByKey, reqRoot);
+        }
+        if (canApplyAdjust) {
+          recordMaskChannelApplied(candKey, myInfoSeq, infoRev, appliedMaskAdjustSeqByKey, appliedMaskAdjustRevByKey, appliedMaskAdjustUnrevSeqByKey, reqRoot);
+        }
+        if (canApplyStack || canApplyAdjust) {
+          applyMaskInfoToStackCache(info.crop_id, candKey, info, { applyStack: canApplyStack, applyAdjust: canApplyAdjust });
         }
         if (Api.can("v2_mask_stack") && resolvedFinal) {
           await loadMaskFinalToSession(state.mask, resolvedFinal);
@@ -3907,7 +4108,7 @@ window.DPV2Store = (() => {
     getHomePrefs, saveHomePrefs, saveHistoryPanelPrefs, togglePinnedProject,
     ensurePatchMeta, getCandidateFilters, snapshotAdjustBase, markTransformDraftTouched, syncCandidateFiltersFromAdjust, syncCandidateFiltersFromStack, isCandidatePicked, getMaskStackState, applyMaskAdjustResult, loadMaskStack, updateMaskStack,
     getPostprocessCand, loadPostprocess, setPostprocessState, runPostprocess, setPostBgPreviewMode, clearPostprocessFeedback,
-    markFieldDirty, loadSpec, savePatchSpec, applyQuickSpecChange, awaitPendingQuickSpecs, applySpecResponse, invalidateAllSpecs, projectPrepareRaw, projectPrepare, buildPreparePayload,
+    markFieldDirty, getSpecAssistErrorSig, setPatchAssistError, clearPatchAssistError, loadSpec, savePatchSpec, applyQuickSpecChange, awaitPendingQuickSpecs, applySpecResponse, invalidateAllSpecs, projectPrepareRaw, projectPrepare, buildPreparePayload,
     isPatchCheckedForRun, setPatchCheckedForRun, setAllCheckedForRun,
     getPatches, getPatch, primaryPatch, selectedPatches, clearSelection,
     currentCandidate, selectCandidate, selectTargetForCrop, moveCropZ, isPickBusy, pickCandidateGuarded,
