@@ -55,10 +55,12 @@ _ROLES = {
 }
 OUTPUT_CONTRACT = """Write only the request paragraph. The application supplies the input image list, the canvas rules for framing, composition and aspect ratio, and the rule to preserve everything outside the target. Omit these from your paragraph.
 Describe what to change in @image1 and how. Use other images in the roles given in <user_prompt>. Refer to images only as @image1, @image2, etc., using only listed numbers.
-Translate the user's instruction into English. This is an explicit translation request. Preserve names, numbers and literal text to appear in the image exactly as written; put any non-English text that must appear in the image inside double quotes.
+Translate the user's instruction into English. This is an explicit translation request. Translate Korean names of characters, objects, parts and target labels into English as well (romanize a proper name that has no English form); keep numbers as written. Only literal text that must appear in the image stays in its original script: copy it exactly as the user wrote it and put it inside double quotes. Do not put a translated name inside quotes, and quote a target label only when the user asks for that exact text to appear in the image.
 Leave unspecified visual attributes open. Refer to the appropriate reference for details it supplies without inventing them.
 Return only a JSON object with two string fields: body_en (the English request paragraph, at most 1500 characters, with no line beginning with Input images, Canvas:, Preserve:, Notes: or Request:) and summary_ko (one or two Korean sentences describing the requested edit)."""
 
+_KOREAN_TARGETS = ("Target labels written in Korean (working names — translate them into English when you refer to the "
+                   "targets; copy the Korean text only if the user asks for that exact text to appear in the image): ")
 _HEADS = ("Input images", "Canvas:", "Preserve:", "Notes:", "Request:")
 _QUOTED = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d|\u300c[^\u300d\n]*\u300d')
 _REQUIRED = ("root", "crop_id", "seen", "crop_sig")
@@ -122,10 +124,20 @@ def _writer_input(root, view, purpose, instruction):
         role = row["role"]
         attached = "attached" if role == "canvas" else "not attached"
         lines.append(f"- {row['token']}: {_ROLES[role]} ({attached})")
-    names = [t.get("name_en") or t.get("label") for t in crop.get("targets", [])]
-    if any(names):
-        lines.append("Targets in this crop: " + ", ".join(_one_line(name) for name in names if name))
-    return "\n".join([*lines, "</user_prompt>"]), image
+    return "\n".join([*lines, *_target_lines(crop), "</user_prompt>"]), image
+
+
+def _target_lines(crop) -> list[str]:
+    """작성기 입력의 타깃 이름 줄(BL-45 D792). 한글이 든 이름(영문 이름을 따로 적지 않은 한글 크롭 이름)은 「적힌 그대로」 쓰면
+    본문 검증(_output — 따옴표 밖 한글 거부)을 통과할 길이 없다 — 옮겨 쓸 작업용 이름으로 따로 적는다. 한글이 없는 이름만 있으면
+    보내는 글은 예전과 같다."""
+    names = [_one_line(name) for name in (t.get("name_en") or t.get("label") for t in crop.get("targets", [])) if name]
+    plain, korean = ([name for name in names if _hangul(name) is flag] for flag in (False, True))
+    return ([("Targets in this crop: " + ", ".join(plain))] if plain else []) + ([_KOREAN_TARGETS + ", ".join(korean)] if korean else [])
+
+
+def _hangul(text) -> bool:
+    return any("HANGUL" in unicodedata.name(c, "") for c in text)
 
 
 def _output(text, image_count, token, instruction=""):
@@ -142,7 +154,7 @@ def _output(text, image_count, token, instruction=""):
     if len(body) > 1500:
         raise ValueError("작성한 본문은 1500자까지입니다.")
     # 그림 안에 들어갈 글자(간판·라벨 등)는 따옴표 안에 원문 그대로 둘 수 있다 — 따옴표 밖의 한글은 영어로 옮기지 않은 것이다.
-    hangul = lambda s: any("HANGUL" in unicodedata.name(c, "") for c in s)  # noqa: E731
+    hangul = _hangul
     if hangul(_QUOTED.sub("", body)):
         raise ValueError("영문 본문에 한글이 있습니다(그림에 넣을 글자는 큰따옴표 안에).")
     # 따옴표 안의 한글은 사용자가 지시문에 적은 글자 그대로여야 한다 — 번역하지 않은 지시를 따옴표로 감싼 본문을 받지 않는다.
