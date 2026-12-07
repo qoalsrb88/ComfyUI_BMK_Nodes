@@ -2501,17 +2501,18 @@ window.DPV2Store = (() => {
       pipeOk = !!(p && !p.error && p.settings);
     } catch (_) { /* 무시 */ }
     try {
-      const patches = getPatches();
-      const checked = patches.filter((p) => p.selectedForRun).map((p) => p.id);
-      const only = checked.length && checked.length < patches.length ? checked.join(",") : null;
-      const plan = await Api.getPlan(state.root, only, false);
-      if (plan && plan.busy) {
-        state.planBusyRetry = true;
-      } else if (plan && plan.run && typeof plan.run === "object") {
+      // BL-46 (Codex #3·#4): by_crop·failures 는 only 없는 전체 계획에 항상 실린다.
+      // 미반영 신규 영역 ID 가 only 에 섞여 400 으로 거절되는 경로를 원천 차단하고, 일시 실패/busy 시 다음 폴링에서 1회 회복한다.
+      const plan = await Api.getPlan(state.root, null, false);
+      if (plan && !plan.busy && plan.run && typeof plan.run === "object") {
         state.plan = plan;
         state.planBusyRetry = false;
+      } else {
+        state.planBusyRetry = true;
       }
-    } catch (_) { /* 무시 */ }
+    } catch (_) {
+      state.planBusyRetry = true;
+    }
     try {
       state.progress = await Api.getProgress(state.root);
     } catch (_) { /* 무시 */ }
