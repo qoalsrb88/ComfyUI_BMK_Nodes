@@ -177,7 +177,10 @@ window.DPV2Inspector = (() => {
       const purp = Data.purposeInfo(p.meta.purpose);
 
       const li = Data.el("li", {
-        className: "patch-item" + (isPrimary ? " selected" : "") + (multiMode && isSel ? " multi-selected" : ""),
+        className: "patch-item"
+          + (isPrimary ? " selected" : "")
+          + (multiMode && isSel ? " multi-selected" : "")
+          + (Array.isArray(p.failures) && p.failures.some((x) => x && typeof x === "object") ? " has-failures" : ""),
         draggable: "true",
         dataset: { patchId: p.id },
       });
@@ -230,9 +233,12 @@ window.DPV2Inspector = (() => {
       );
 
       const hasCands = p.candidates.length > 0;
+      const failList = Array.isArray(p.failures) ? p.failures.filter((x) => x && typeof x === "object") : [];
+      const hasFailures = failList.length > 0;
+      const newestFail = hasFailures ? sortFailuresNewestFirst(failList)[0] : null;
       const statusCls = (Store.state.S && Store.state.S.running)
         ? "running"
-        : p.anyPicked ? "done" : hasCands ? "warn" : "idle";
+        : p.anyPicked ? "done" : hasFailures ? "err" : hasCands ? "warn" : "idle";
       const statusTxt = p.anyPicked
         ? `★ ${p.candidates.length}장`
         : hasCands ? `${p.candidates.length}장` : "대기";
@@ -247,6 +253,17 @@ window.DPV2Inspector = (() => {
       const isCustomModel = !!(canCropModel && p.effectiveInherit && p.effectiveInherit.model === false);
       const isCustomN = !!(canCropModel && p.effectiveInherit && p.effectiveInherit.n === false);
       const miniTags = [];
+      if (hasFailures) {
+        const failErr = (newestFail && typeof newestFail.error === "string" && newestFail.error.trim())
+          ? newestFail.error.trim()
+          : "실패한 까닭이 기록되지 않았습니다";
+        const billedHint = failList.some((x) => x.maybe_billed === true) ? " · 사용량이 잡혔을 수 있음" : "";
+        miniTags.push(Data.el("span", {
+          className: "patch-tag-mini err",
+          text: failList.length > 1 ? `실패 ${failList.length}` : "실패",
+          title: `생성 실패 ${failList.length}건: ${failErr}${billedHint}`,
+        }));
+      }
       if (canCropModel) {
         if (p.cropGenBroken || p.cropGenAvailable === false) {
           miniTags.push(Data.el("span", { className: "patch-tag-mini err", text: "주의", title: p.cropGenError || p.cropGenWhy || "모델 확인 필요" }));
@@ -257,6 +274,7 @@ window.DPV2Inspector = (() => {
         }
       }
       const metaTitleParts = [statusTxt, rawModelShort];
+      if (hasFailures) metaTitleParts.push(`생성 실패 ${failList.length}건`);
       if (isCustomModel) metaTitleParts.push("개별 모델");
       if (isCustomN) metaTitleParts.push(`개별 ${p.effectiveCount}장`);
 
@@ -420,11 +438,143 @@ window.DPV2Inspector = (() => {
     }
   }
 
+  // ── 2.5 BL-46 (#C89 · #C91): 생성 실패 까닭 정렬·카드 렌더링 ──
+  function sortFailuresNewestFirst(list) {
+    if (!Array.isArray(list) || !list.length) return [];
+    return list
+      .filter((item) => item && typeof item === "object")
+      .map((item, idx) => ({ item, idx }))
+      .sort((a, b) => {
+        const atA = (typeof a.item.at === "string" && a.item.at.trim()) || "";
+        const atB = (typeof b.item.at === "string" && b.item.at.trim()) || "";
+        if (atA !== atB) {
+          if (!atA) return 1;
+          if (!atB) return -1;
+          return atB.localeCompare(atA);
+        }
+        const attA = Number.isInteger(a.item.attempt) ? a.item.attempt : 0;
+        const attB = Number.isInteger(b.item.attempt) ? b.item.attempt : 0;
+        if (attA !== attB) return attB - attA;
+        return b.idx - a.idx;
+      })
+      .map((entry) => entry.item);
+  }
+
+  function buildFailureRowEl(f, opts = {}) {
+    const errText = (typeof f.error === "string" && f.error.trim())
+      ? f.error.trim()
+      : "실패한 까닭이 기록되지 않았습니다";
+    const metaParts = [];
+    if (Number.isInteger(f.attempt) && f.attempt > 0) metaParts.push(`시도 #${f.attempt}`);
+    if (Number.isInteger(f.status)) metaParts.push(`HTTP ${f.status}`);
+    if (typeof f.at === "string" && f.at.trim()) metaParts.push(f.at.trim());
+
+    const badges = [];
+    if (f.maybe_billed === true) {
+      badges.push(Data.el("span", {
+        className: "run-failure-badge billed",
+        text: "사용량이 잡혔을 수 있음",
+      }));
+    }
+    if (f.retryable === false) {
+      badges.push(Data.el("span", {
+        className: "run-failure-badge non-retryable",
+        text: "같은 조건 재시도 비권장",
+      }));
+    }
+
+    return Data.el("div", { className: "run-failure-item" },
+      opts.patchName ? Data.el("div", { className: "run-failure-crop-head" },
+        Data.el("strong", { className: "run-failure-crop-name", text: opts.patchName }),
+        opts.extraCount > 0 ? Data.el("span", { className: "run-failure-extra", text: `외 ${opts.extraCount}건` }) : null,
+      ) : null,
+      Data.el("div", { className: "run-failure-error", text: errText }),
+      (metaParts.length || badges.length) ? Data.el("div", { className: "run-failure-meta" },
+        metaParts.length ? Data.el("span", { className: "run-failure-meta-text", text: metaParts.join(" · ") }) : null,
+        ...badges,
+      ) : null,
+      f.retryable === false ? Data.el("div", {
+        className: "run-failure-hint",
+        text: "지시문·레퍼런스·모델을 바꿔 다시 시도하는 편을 권장합니다.",
+      }) : null,
+    );
+  }
+
+  function renderRunFailureCard(selList) {
+    const card = $("run-failure-card");
+    if (!card) return;
+    const activeTab = Store.state.rightTab || "instruct";
+    const patches = Array.isArray(selList) ? selList : [];
+    const failedEntries = patches
+      .map((p) => ({ patch: p, failures: sortFailuresNewestFirst(Array.isArray(p.failures) ? p.failures : []) }))
+      .filter((entry) => entry.failures.length > 0);
+
+    const visible = activeTab !== "retouch" && failedEntries.length > 0;
+    card.classList.toggle("hidden", !visible);
+    if (!visible) {
+      const listEl = $("run-failure-list");
+      if (listEl) listEl.innerHTML = "";
+      return;
+    }
+
+    const totalFailures = failedEntries.reduce((sum, e) => sum + e.failures.length, 0);
+    const allNonRetryable = failedEntries.every((e) => e.failures.every((f) => f.retryable === false));
+    const titleEl = $("run-failure-title");
+    if (titleEl) {
+      titleEl.textContent = failedEntries.length > 1
+        ? `생성 실패 (${failedEntries.length}개 영역 · 총 ${totalFailures}건)`
+        : `생성 실패 (${totalFailures}건)`;
+    }
+
+    const running = !!(Store.state.S && Store.state.S.running);
+    const postRunning = !!(Store.state.postprocess && (Store.state.postprocess.submitting || Store.state.postprocess.running));
+    const flowBusy = !!(Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy
+      || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy || postRunning);
+    const btnRetry = $("btn-retry-failed");
+    if (btnRetry) {
+      btnRetry.disabled = running || flowBusy || !failedEntries.length;
+      btnRetry.textContent = Store.state.runFlowBusy
+        ? "재시도 준비 중…"
+        : failedEntries.length > 1 ? `실패 영역 다시 보내기 (${failedEntries.length})` : "다시 보내기";
+      btnRetry.title = running
+        ? "생성이 실행 중입니다 — 끝난 뒤 다시 시도해 주세요."
+        : allNonRetryable
+          ? "같은 조건으로 다시 보내도 실패할 수 있습니다 · 한 번만 재시도하며 사내 사용량이 잡힙니다"
+          : "실패한 요청을 현재 조건으로 한 번만 다시 보냅니다 (사내 사용량이 잡힙니다)";
+    }
+
+    const listEl = $("run-failure-list");
+    if (listEl) {
+      listEl.innerHTML = "";
+      if (failedEntries.length === 1) {
+        const rows = failedEntries[0].failures;
+        const primaryRows = rows.slice(0, 3);
+        const restRows = rows.slice(3);
+        for (const f of primaryRows) listEl.append(buildFailureRowEl(f));
+        if (restRows.length) {
+          const more = Data.el("details", { className: "run-failure-more" },
+            Data.el("summary", { text: `이전 실패 ${restRows.length}건 더 보기` }),
+            ...restRows.map((f) => buildFailureRowEl(f)),
+          );
+          listEl.append(more);
+        }
+      } else {
+        for (const entry of failedEntries) {
+          listEl.append(buildFailureRowEl(entry.failures[0], {
+            patchName: entry.patch.name,
+            extraCount: entry.failures.length - 1,
+          }));
+        }
+      }
+    }
+  }
+
   // ── 3. 우측 3탭 컨텍스트 인스펙터 ──
   function renderInspector() {
     const patch = Store.primaryPatch();
     const selList = Store.selectedPatches();
     const isMulti = selList.length > 1;
+    renderRunFailureCard(selList);
 
     // 탭 배지
     const candCount = patch ? patch.candidates.length : 0;
@@ -2955,6 +3105,112 @@ window.DPV2Inspector = (() => {
     }
   }
 
+  // ── 7.5 BL-46 (#C89): 실패한 요청 1회성 다시 보내기 (DPSubmit.submitPaid("run", { root, only, retry: "failed" })) ──
+  async function retryFailedForPatches(targetPatches) {
+    const running = !!(Store.state.S && Store.state.S.running);
+    if (running) {
+      Store.toast("생성이 실행 중입니다 — 끝난 뒤 다시 시도해 주세요.", "err");
+      return { ok: false, reason: "running" };
+    }
+    const postRunning = !!(Store.state.postprocess && (Store.state.postprocess.submitting || Store.state.postprocess.running));
+    if (Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy
+        || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy || postRunning) {
+      Store.toast(
+        (Store.state.cropGenBusy || Store.state.pipelineSettingsBusy)
+          ? "모델 설정 저장이 끝난 뒤 다시 시도해 주세요."
+          : Store.state.freeApplyBusy ? "합성 적용이 끝난 뒤 다시 시도해 주세요."
+          : Store.state.assistBusy ? "AI 프롬프트 작성이 끝난 뒤 다시 시도해 주세요."
+          : postRunning ? "후보정 작업이 끝난 뒤 다시 시도해 주세요."
+          : "앞선 제출을 처리하는 중입니다"
+      );
+      return { ok: false, reason: "busy" };
+    }
+    const initialIds = [...new Set((targetPatches || []).filter((p) => p && p.id).map((p) => p.id))];
+    if (!initialIds.length) {
+      Store.toast("다시 보낼 실패 영역을 먼저 선택해 주세요.");
+      return { ok: false, reason: "no_selection" };
+    }
+
+    Store.state.runFlowBusy = true;
+    Store.emit("selection");
+    try {
+      const quickRes = await Store.awaitPendingQuickSpecs();
+      const failedQuickIds = new Set((quickRes && Array.isArray(quickRes.failedCropIds)) ? quickRes.failedCropIds : []);
+      const resolveTargets = () => initialIds
+        .map((id) => Store.getPatch(id))
+        .filter((p) => p && Array.isArray(p.failures) && p.failures.some((x) => x && typeof x === "object"));
+
+      let validTargets = resolveTargets();
+      if (!validTargets.length) {
+        Store.toast("다시 보낼 실패 요청이 없습니다.");
+        await Store.refreshAll(true);
+        return { ok: false, reason: "nothing_to_approve" };
+      }
+      const failedQuickTargets = validTargets.filter((p) => failedQuickIds.has(p.id) && !p.meta.needsApplyForSpec);
+      if (failedQuickTargets.length) {
+        const names = failedQuickTargets.map((p) => p.name).join(", ");
+        Store.toast(`${names}: 직전 설정을 저장하지 못해 재시도를 중단했습니다 — 확인 후 다시 시도해 주세요.`, "err");
+        return { ok: false, reason: "quick_spec_failed" };
+      }
+
+      const dirtyTargets = validTargets.filter((p) => p.meta && (p.meta.dirtySpec || p.meta.rawDirty));
+      if (dirtyTargets.length) {
+        const names = dirtyTargets.map((p) => p.name).join(", ");
+        const proceed = await Data.askDialogConfirm(
+          `저장하지 않은 지시문 수정이 있습니다 (${names}).\n[다시 보내기]는 저장 전(기존 실패 조건) 그대로 다시 보냅니다.\n수정한 내용으로 새로 생성하려면 취소 후 [생성 시작]을 눌러 주세요.`,
+          { title: "실패 요청 다시 보내기", ok: "기존 조건으로 다시 보내기", cancel: "취소" }
+        );
+        if (!proceed) {
+          Store.toast("재시도를 취소했습니다.");
+          return { ok: false, reason: "cancelled" };
+        }
+        if (Store.state.S && Store.state.S.running) {
+          Store.toast("생성이 이미 실행 중입니다 — 끝난 뒤 다시 시도해 주세요.", "err");
+          return { ok: false, reason: "running" };
+        }
+        validTargets = resolveTargets();
+        if (!validTargets.length) {
+          Store.toast("다시 보낼 실패 요청이 없습니다.");
+          await Store.refreshAll(true);
+          return { ok: false, reason: "nothing_to_approve" };
+        }
+      }
+
+      const only = validTargets.map((p) => p.id).join(",");
+      const res = await Api.submitStage("run", { root: Store.state.root, only, retry: "failed" });
+      if (res && res.pendingIntegration) {
+        Store.toast(res.message, "accent");
+        return res;
+      }
+      if (res && res.ok) {
+        Store.toast("실패한 생성 요청을 다시 보냈습니다.", "ok");
+        await Store.refreshAll(true);
+        if (Store.state.planBusyRetry && !(Store.state.S && Store.state.S.running)) {
+          await Store.loadPipelineAndPlan();
+          Store.emit("state");
+        }
+      } else if (res && res.reason === "cancelled") {
+        Store.toast("재시도를 취소했습니다.");
+      } else if (res && res.reason === "nothing_to_approve") {
+        Store.toast((res && res.error) || "다시 보낼 실패 요청이 없습니다.", "err");
+        await Store.refreshAll(true);
+      } else if (res && (res.reason === "stale" || res.reason === "stale_settings")) {
+        await Store.refreshAll(true);
+        Store.toast((res && res.error) || "설정 또는 계획이 변경되었습니다 — 최신 상태로 갱신했으니 다시 눌러 주세요.", "err");
+      } else if (res) {
+        Store.toast(res.error || res.message || res.reason || "재시도를 시작하지 못했습니다.", "err");
+        await Store.refreshAll(true);
+      }
+      return res || { ok: false, reason: "unknown" };
+    } catch (err) {
+      Store.toast(`재시도 요청 실패: ${(err && err.message) || "알 수 없는 오류"}`, "err");
+      return { ok: false, reason: "error", error: err && err.message };
+    } finally {
+      Store.state.runFlowBusy = false;
+      Store.emit("selection");
+    }
+  }
+
   // ── 8. 좌/우 스플리터 & 패널 ⋮⋮ 드래그 도킹 ──
   function setupSplitter(id, cssVar, minW, maxW, invert, defaultW) {
     const sp = $(id);
@@ -4028,6 +4284,13 @@ window.DPV2Inspector = (() => {
     // 실행 도크 버튼
     const btnRun = $("btn-run-selected");
     if (btnRun) btnRun.addEventListener("click", () => runSelectedGeneration(false));
+    const btnRetryFailed = $("btn-retry-failed");
+    if (btnRetryFailed) btnRetryFailed.addEventListener("click", () => {
+      const failedTargets = Store.selectedPatches().filter((p) => (
+        Array.isArray(p.failures) && p.failures.some((x) => x && typeof x === "object")
+      ));
+      return retryFailedForPatches(failedTargets);
+    });
     const btnApplyFree = $("btn-apply-free");
     if (btnApplyFree) btnApplyFree.addEventListener("click", async () => {
       if (Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy) return;
@@ -4095,6 +4358,7 @@ window.DPV2Inspector = (() => {
     setActiveTab,
     renderPatchList,
     renderRefVault,
+    renderRunFailureCard,
     renderInspector,
     renderRunDock,
     openModelPopover,
@@ -4102,6 +4366,7 @@ window.DPV2Inspector = (() => {
     unlinkRefFromPatch,
     runAssistForSelection,
     runSelectedGeneration,
+    retryFailedForPatches,
     bindEvents,
   };
 })();

@@ -45,6 +45,7 @@ window.DPV2Store = (() => {
     pipelineSettingsBusy: false,
     lastExportIncludeBaseByRoot: new Map(), // root -> true | false (KV-1 묶음 A: 직전 내보내기의 베이스 포함 여부)
     plan: null,      // GET /pipeline/plan
+    planBusyRetry: false, // 직전 GET /pipeline/plan 이 busy 여서 실행 종료 뒤 1회 재조회가 필요함
     progress: null,  // GET /pipeline/progress
     seams: null,     // GET /seams
     seamsByCrop: new Map(),
@@ -1250,6 +1251,17 @@ window.DPV2Store = (() => {
     emit("selection");
   }
 
+  // BL-46 (#C89): 서버 모드 계획(run.by_crop[cropId].failures)을 읽는다.
+  // failures 키가 없는 옛 서버/로컬판 응답이면 null 을 반환해 실패 표시·재시도 단추를 그리지 않는다.
+  function getCropFailures(cropId) {
+    const byCrop = state.plan && state.plan.run && state.plan.run.by_crop;
+    if (!byCrop || typeof byCrop !== "object") return null;
+    const row = byCrop[cropId];
+    if (!row || typeof row !== "object" || !Object.prototype.hasOwnProperty.call(row, "failures")) return null;
+    if (!Array.isArray(row.failures)) return null;
+    return row.failures;
+  }
+
   function getPatches() {
     const layoutCrops = (state.L && Array.isArray(state.L.crops)) ? state.L.crops : [];
     const stateCrops = (state.S && Array.isArray(state.S.crops)) ? state.S.crops : [];
@@ -1299,6 +1311,7 @@ window.DPV2Store = (() => {
       const pickedCand = pickedKeys.length
         ? (activeTarget.candidates || []).find((c) => c.key === pickedKeys[0]) || null : null;
       const anyPicked = cropTargets.some((t) => Array.isArray(t.pick_keys) && t.pick_keys.length > 0);
+      const cropFailures = getCropFailures(raw.id);
       return {
         index: idx + 1,
         id: raw.id,
@@ -1315,6 +1328,8 @@ window.DPV2Store = (() => {
         pickedKeys,
         pickedCand,
         anyPicked,
+        failures: cropFailures,
+        failureCount: Array.isArray(cropFailures) ? cropFailures.length : 0,
         seam: state.seamsByCrop.get(raw.id) || null,
         meta,
         selectedForRun: isPatchCheckedForRun(raw.id),
@@ -2490,7 +2505,12 @@ window.DPV2Store = (() => {
       const checked = patches.filter((p) => p.selectedForRun).map((p) => p.id);
       const only = checked.length && checked.length < patches.length ? checked.join(",") : null;
       const plan = await Api.getPlan(state.root, only, false);
-      if (plan && !plan.busy) state.plan = plan;
+      if (plan && plan.busy) {
+        state.planBusyRetry = true;
+      } else if (plan && plan.run && typeof plan.run === "object") {
+        state.plan = plan;
+        state.planBusyRetry = false;
+      }
     } catch (_) { /* 무시 */ }
     try {
       state.progress = await Api.getProgress(state.root);
@@ -2645,6 +2665,11 @@ window.DPV2Store = (() => {
               await loadPipelineAndPlan();
               statusChanged = true;
             }
+          }
+          // BL-46: 실행 상태가 바뀌었거나 직전 계획 조회가 busy 였으면 실행 종료 직후 최신 failures 를 놓치지 않게 1회 다시 읽는다
+          if ((runningChanged || state.planBusyRetry) && !prev.running) {
+            await loadPipelineAndPlan();
+            statusChanged = true;
           }
           // 다른 창이 후보정 작업을 시작·종료해 S.running 이 바뀌면 rev 변화 전이라도 1회 후보정 상태를 동기화한다(주기 호출 없음)
           if (runningChanged && Api.can("v2_postprocess") && (state.rightTab === "retouch" || state.postprocess.loaded)) {
@@ -4209,7 +4234,7 @@ window.DPV2Store = (() => {
     getPostprocessCand, loadPostprocess, setPostprocessState, runPostprocess, setPostBgPreviewMode, clearPostprocessFeedback,
     markFieldDirty, getSpecAssistErrorSig, setPatchAssistError, clearPatchAssistError, loadSpec, savePatchSpec, applyQuickSpecChange, awaitPendingQuickSpecs, applySpecResponse, invalidateAllSpecs, projectPrepareRaw, projectPrepare, buildPreparePayload,
     isPatchCheckedForRun, setPatchCheckedForRun, setAllCheckedForRun,
-    getPatches, getPatch, primaryPatch, selectedPatches, clearSelection,
+    getCropFailures, getPatches, getPatch, primaryPatch, selectedPatches, clearSelection,
     currentCandidate, selectCandidate, selectTargetForCrop, moveCropZ, isPickBusy, pickCandidateGuarded,
     selectPatch, selectAllPatches, getCommonOrMixed,
     pushHistory, undoHistory, redoHistory, jumpHistory,
