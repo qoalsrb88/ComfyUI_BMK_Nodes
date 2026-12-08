@@ -25,7 +25,8 @@ store 가 prompt 를 import 하면 순환이라 새 모듈에 둔다. torch·com
                                                 create=True 면 mutate 가 빈 dict 를 채운다(보통 d.update(new_refs(refs_dir))).
 - new_refs(refs_dir) -> dict                    빈 문서(rev 0, links·files·sheets 비움)
 - validate_refs(doc) -> list[str]               구조 오류 ValueError, 반환 = 경고(한 파일이 여러 크롭에 연결됨)
-- refs_sig(doc, refs_dir) -> str | None         links 의 (id, main, files) + refs_dir 해시(16자). 문서 없음·refs_dir 불일치면 None
+- refs_sig(doc, refs_dir) -> str | None         연결·refs_dir·비기본 전송/역할 해시(16자). 문서 없음·refs_dir 불일치면 None
+- link_extras(refs_dir, crop, doc, refs_auto) -> (send_all, roles)   해석된 이름·순서대로 비기본 역할만 반환
 - resolve_refs(refs_dir, crop, doc) -> {"refs_auto", "refs_main", "linked", "notes", "missing", "unlinked"}   §1.3
 - seed_link(refs_dir, crop) -> {"files", "main"}   고정 값 = match_refs 순서 그대로 + prompt.auto_pick_ref (D1). 64개 넘으면 앞 64개 + 경고
 - fix_link(doc, refs_dir, crop, why) -> link    고정 안 된 크롭이면 seed(why "none" 은 빈 목록)로 links 에 넣고 fixed{at,why,name}.
@@ -538,6 +539,8 @@ def validate_refs(doc: Any) -> list[str]:
             raise ValueError(f"links 키(크롭 ID) 형식이 잘못되었습니다: {cid!r}")
         if not isinstance(ln, dict) or not isinstance(ln.get("files"), list):
             raise ValueError(f"크롭 {cid} 연결에 files 목록이 없습니다.")
+        if "send_all" in ln and not isinstance(ln["send_all"], bool):
+            raise ValueError(f"크롭 {cid} send_all 은 true/false 여야 합니다.")
         fl = ln["files"]
         if len(fl) > MAX_LINK_FILES:
             raise ValueError(f"크롭 {cid} 연결 파일이 {MAX_LINK_FILES}개를 넘습니다({len(fl)}개).")
@@ -569,6 +572,8 @@ def validate_refs(doc: Any) -> list[str]:
         _check_record_key(key)
         if not isinstance(rec, dict):
             raise ValueError(f"files[{key!r}] 가 객체가 아닙니다.")
+        if "ref_role" in rec and rec["ref_role"] not in REF_ROLES:
+            raise ValueError(f"files[{key!r}].ref_role 은 {REF_ROLES} 중 하나여야 합니다.")
         if rec.get("for") is not None and (not isinstance(rec["for"], str) or not _ID_RE.fullmatch(rec["for"])):
             raise ValueError(f"files[{key!r}].for 는 크롭 ID 여야 합니다: {rec['for']!r}")
         size = rec.get("size")
@@ -668,13 +673,37 @@ def update_refs(root: str, mutate: Callable[[dict], Any], *, expect_rev: int | N
 
 
 def refs_sig(doc: dict | None, refs_dir: Any) -> str | None:
-    """매니페스트 source.refs_links 값(§1.6): links 의 (id, main, files) 를 ID 순으로 + refs_dir(정규화) 의 sha256 앞 16자.
+    """매니페스트 source.refs_links 값(§1.6). 정규화 폴더와 ID순 연결을 해시하고 비기본 전송·역할이 있을 때만 세 번째 항목을 넣는다.
     문서가 없거나 doc.refs_dir ≠ refs_dir 이면 None(그때 Import 는 이름 매칭이고 연결은 무시된다)."""
     if doc is None or not same_refs_dir(doc["refs_dir"], refs_dir):
         return None
     rows = [[cid, ln.get("main"), list(ln["files"])] for cid, ln in sorted(doc["links"].items())]
-    blob = json.dumps([os.path.normcase(norm_refs_dir(refs_dir)), rows], ensure_ascii=False, separators=(",", ":"))
+    extra = {}
+    send_all = sorted(cid for cid, ln in doc["links"].items() if ln.get("send_all") is True)
+    if send_all:
+        extra["send_all"] = send_all
+    roles = {ref_key(name): rec["ref_role"] for name, rec in doc.get("files", {}).items()
+             if not name.startswith(HELD_DIR + "/") and rec.get("ref_role", REF_ROLE_DEFAULT) != REF_ROLE_DEFAULT}
+    if roles:
+        extra["roles"] = dict(sorted(roles.items()))
+    payload = [os.path.normcase(norm_refs_dir(refs_dir)), rows]
+    if extra:
+        payload.append(extra)
+    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def link_extras(refs_dir: Any, crop: dict, doc: dict | None, refs_auto: list) -> tuple[bool, dict]:
+    """현재 연결의 다중 전송 여부와 해석된 파일들의 비기본 역할을 이름·순서 그대로 돌려준다."""
+    if doc is None or not same_refs_dir(doc["refs_dir"], refs_dir):
+        return False, {}
+    link = doc["links"].get(crop["id"], {})
+    roles = {}
+    for name in refs_auto:
+        role = ref_role_of(doc, name)
+        if role != REF_ROLE_DEFAULT:
+            roles[name] = role
+    return link.get("send_all") is True, roles
 
 
 def _name_matches(refs_dir: Any, crop: dict) -> list[str]:

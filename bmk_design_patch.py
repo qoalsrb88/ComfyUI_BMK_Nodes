@@ -1391,6 +1391,15 @@ class BMKDesignPatchImportPSD:
                     c.pop("refs_main", None)
                 else:
                     c["refs_main"] = r["refs_main"]
+                send_all, roles = refs.link_extras(refs_dir, c, rdoc, r["refs_auto"])
+                if send_all:
+                    c["refs_send_all"] = True
+                else:
+                    c.pop("refs_send_all", None)
+                if roles:
+                    c["refs_roles"] = roles
+                else:
+                    c.pop("refs_roles", None)
             m["source"].update(light)
             if rdoc is None:
                 m["source"].pop("refs_links", None)

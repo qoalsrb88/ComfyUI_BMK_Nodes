@@ -70669,10 +70669,321 @@ def wave1a_invariant_unit():
 # ── 갈래 R ────────────────────────────────────────────────────────────
 # (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 R 의 자리: 도우미 _w1ar_* · wave1a_refs_unit)
 # ──────────────────────────────────────────────────────────────────────
+def _w1ar_schema(rf, folder):
+    crop = {"id": "c1", "name": "001_panel"}
+    name, other = "A.png", "B.png"
+    held = rf.HELD_DIR + "/" + name
+    doc = rf.new_refs(folder)
+    doc["links"]["c1"] = link = {"main": name, "files": [name]}
+    rows = [["c1", name, [name]]]
+    prefix = [os.path.normcase(rf.norm_refs_dir(folder)), rows]
+
+    def digest(parts):
+        return hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()[:16]
+
+    base = digest(prefix)
+    check(rf.validate_refs(doc) == [] and rf.refs_sig(doc, folder) == base, "W1R1 선택 키 없는 검증과 기준 지문")
+    for invalid in (0, 1, "true", None):
+        link["send_all"] = invalid
+        expect_raises(lambda: rf.validate_refs(doc), f"W1R1 send_all 형식 {invalid!r}", contains="send_all")
+    for value in (True, False):
+        link["send_all"] = value
+        check(rf.validate_refs(doc) == [] and rf.refs_sig(doc, folder) == (digest(prefix + [{"send_all": ["c1"]}]) if value else base),
+              f"W1R1 불리언 허용과 지문 {value}")
+    del link["send_all"]
+    for key in (name, other, held):
+        for role in rf.REF_ROLES:
+            doc["files"][key] = {"ref_role": role}
+            expected = base if role == "design" or key == held else digest(prefix + [{"roles": {key.casefold(): role}}])
+            check(rf.validate_refs(doc) == [] and rf.refs_sig(doc, folder) == expected, f"W1R1 역할 검증과 지문 {key} {role}")
+        for invalid in (None, [], "unknown"):
+            doc["files"][key]["ref_role"] = invalid
+            expect_raises(lambda: rf.validate_refs(doc), f"W1R1 잘못된 파일 역할 {key}", contains="ref_role")
+        del doc["files"][key]
+    doc["deleted"] = {name: {"from": name, "at": "now", "record": {"ref_role": "unknown"}}}
+    expect_raises(lambda: rf.validate_refs(doc), "W1R1 삭제 기록의 잘못된 역할", contains="ref_role")
+    doc["deleted"][name]["record"]["ref_role"] = "style"
+    check(rf.validate_refs(doc) == [] and rf.refs_sig(doc, folder) == base, "W1R1 삭제 기록 역할은 지문에서 제외")
+    doc["files"] = {other: {"ref_role": "pose_guide"}, name: {"ref_role": "style"}}
+    link["send_all"] = True
+    check(rf.refs_sig(doc, folder) == digest(prefix + [{"send_all": ["c1"], "roles": {"a.png": "style", "b.png": "pose_guide"}}]),
+          "W1R1 두 선택 키가 있는 지문의 키 정렬")
+    auto = ["b.PNG", "a.PNG", "default.png"]
+    send, roles = rf.link_extras(folder, crop, doc, auto)
+    check(send and list(roles.items()) == [("b.PNG", "pose_guide"), ("a.PNG", "style")], "W1R2 해석 이름 표기·순서 유지")
+    check(rf.link_extras(folder / "other", crop, doc, auto) == rf.link_extras(folder, crop, None, auto) == (False, {}),
+          "W1R2 문서와 폴더가 다르거나 문서가 없으면 선택 값 없음")
+
+
+def _w1ar_project(dp, out):
+    """PSD를 다시 읽을 필요가 없는 합성 프로젝트에서 Import의 레퍼런스 해석만 실행한다."""
+    handle, root = _fx_project(dp, out, "smart-refs", [("001_panel", [0, 0, 16, 16]), ("002_hat", [16, 0, 32, 16])],
+                               np.full((16, 32, 3), 128, np.uint8))
+    folder = Path(root, "refs")
+    folder.mkdir()
+    psd = Path(root, "cached.psd")
+    psd.write_bytes(b"cached")
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNoAAAAggCBd81ytgAAAABJRU5ErkJggg==")
+    for name in ("001_panel_t.png", "002_hat_t.png", "guide.png"):
+        (folder / name).write_bytes(png)
+    for path in [psd, *folder.iterdir()]:
+        os.utime(path, (1700000000, 1700000000))
+    args = dict(psd_path=str(psd), crop_group="auto", clean_plate_layer="auto", base_layer="auto", crop_pixels_group="auto",
+                refs_dir=str(folder), glossary_path="")
+    m = store.load_manifest(root)
+    m["source"].update({k: args[k] for k in ("crop_group", "clean_plate_layer", "base_layer", "crop_pixels_group")})
+    m["source"].update(psd=psd.as_posix(), fingerprint=store.file_fingerprint(psd))
+    store.save_manifest(root, m)
+
+    def apply():
+        dp.BMKDesignPatchImportPSD().run(handle, **args)
+        return store.load_manifest(root)["crops"]
+
+    return root, folder, apply
+
+
+def _w1ar_legacy(dp, root):
+    # 기준 판 ee3f84c. 임시 루트 경로와 그 경로에서 파생한 프로젝트 키만 고정한다.
+    prefix = Path(root).as_posix().encode()
+    manifest = Path(root, store.MANIFEST_NAME).read_bytes().replace(prefix, b"<root>")
+    state = dp.board._json(dp.board.refs_state(root)).body.replace(prefix, b"<root>").replace(store.root_key(root).encode(), b"<key>")
+    return tuple(hashlib.sha256(value).hexdigest() for value in (manifest, state))
+
+
+def _w1ar_edits(dp, root, apply):
+    bd, rf = dp.board, dp.refs
+    one, two = apply()
+    cid, name, matched = one["id"], one["refs_auto"][0], two["refs_auto"][0]
+    check(_w1ar_legacy(dp, root) == ("ee57aa209e450e0ce1e51c3a6f9a74f1b02c71228bf224cfb5067c7ffbc438c5",
+                                    "3f47adadd95bcda4b4e1f4db7cbc80de5a9ae530ea921a3e29dc257a7632c48d"),
+          "W1R3 기존 매니페스트 파일과 GET /refs 전체 응답 바이트")
+    before = Path(root, store.MANIFEST_NAME).read_bytes()
+    apply()
+    check(Path(root, store.MANIFEST_NAME).read_bytes() == before, "W1R3 선택 값 없는 Import 재실행은 파일 바이트 유지")
+
+    def rev():
+        return (rf.load_refs(root) or {}).get("rev")
+
+    def link(op, *, smart=True, **data):
+        return bd.ref_link(root, rev(), op, {"crop_id": cid, **data}, smart_refs=smart)
+
+    def pool(op, **data):
+        return bd.ref_pool(root, rev(), op, data, smart_refs=True)
+
+    def status():
+        return [r["status"] for r in bd.refs_state(root)["crops"]]
+
+    def rejected(call, message):
+        try:
+            call()
+        except bd._Reject as e:
+            check(e.status == 400 and e.message == message, f"W1R4 400 문구 {e.message}")
+        else:
+            check(False, f"W1R4 거절 누락 {message}")
+
+    rejected(lambda: link("set_send_all", smart=False, send_all=True),
+             "op 는 fix, none, unfix, add, main, move, remove, hold, restore, relink 중 하나여야 합니다")
+    rejected(lambda: bd.ref_pool(root, None, "set_role", {"name": name}), "알 수 없는 보관함 작업입니다")
+    for op, fields in (("set_send_all", {}), ("set_send_all", {"send_all": 1}), ("add", {"name": name, "send_all": None})):
+        rejected(lambda: link(op, **fields), "send_all 은 true/false 여야 합니다")
+    rejected(lambda: pool("set_role", name=name, ref_role=[]), f"ref_role 은 {rf.REF_ROLES} 중 하나여야 합니다")
+    for bad_name in (rf.HELD_DIR + "/" + name, rf.DELETED_DIR + "/" + name):
+        expect_raises(lambda: pool("set_role", name=bad_name, ref_role="style"), "W1R4 보류·삭제 경로 거절", contains="경로")
+    expect_raises(lambda: pool("set_role", name="absent.png", ref_role="style"), "W1R4 없는 파일", FileNotFoundError)
+    check(rev() is None and status() == ["same", "same"], "W1R4 잘못된 요청은 문서를 만들지 않음")
+
+    reply = link("set_send_all", send_all=True)
+    check(reply["crop"]["send_all"] and reply["rev"] == 0 and rf.load_refs(root)["links"][cid]["fixed"]["why"] == "edit",
+          "W1R4 set_send_all 최초 편집 고정")
+    for op, call in (("set_send_all", lambda: bd.ref_link(root, None, "set_send_all", {"crop_id": cid, "send_all": False}, smart_refs=True)),
+                     ("add", lambda: bd.ref_link(root, None, "add", {"crop_id": cid, "name": name, "send_all": False}, smart_refs=True)),
+                     ("set_role", lambda: bd.ref_pool(root, None, "set_role", {"name": name, "ref_role": "style"}, smart_refs=True))):
+        expect_raises(call, f"W1R4 낡은 rev {op}", rf.RefsConflict)
+    legacy_add = link("add", smart=False, name=name, send_all="ignored")
+    check(legacy_add["rev"] == 0 and "send_all" not in legacy_add["crop"] and link("add", name=name)["crop"]["send_all"],
+          "W1R4 꺼진 add의 값 · 켜진 add의 생략은 저장값 유지")
+    apply()
+    check(status() == ["same", "same"] and link("add", name=name, send_all=False)["crop"]["status"] == "pending",
+          "W1R5 파일 목록이 같은 add · send_all만 끄면 미반영")
+    check("send_all" not in rf.load_refs(root)["links"][cid] and "refs_send_all" not in apply()[0], "W1R5 기본 키 제거")
+    link("add", name=name, send_all=True)
+    apply()
+    pool("set_role", name=name, ref_role="style")
+    ans = pool("set_role", name=matched, ref_role="pose_guide")
+    check(ans == {"ok": True, "rev": rev(), "name": matched, "ref_role": "pose_guide"}, "W1R4 역할 저장 응답")
+    pool("set_role", name="guide.png", ref_role="style")
+    check(status() == ["pending", "pending"] and "레퍼런스 미반영(2크롭)" in bd._import_pending(root, store.load_manifest(root), bd.pl.defaults(root)),
+          "W1R5 연결·이름 매칭의 역할만 바뀌어도 두 미반영 판정에 반영")
+    legacy = bd.refs_state(root)
+    check(all(token not in bd._json(legacy).body for token in (b'"send_all"', b'"ref_role"', b'"roles"')), "W1R5 꺼진 응답의 추가 키 없음")
+    view = bd.refs_state(root, smart_refs=True)
+    a, b = view["crops"]
+    check(a["send_all"] and a["manifest"]["send_all"] and a["manifest"]["roles"] == {} and not b["send_all"]
+          and a["files"][0]["ref_role"] == "style" and b["files"][0]["ref_role"] == "pose_guide"
+          and view["pool"][0]["ref_role"] == "style", "W1R5 현재 역할과 마지막 Import 값 구별")
+    one, two = apply()
+    check(status() == ["same", "same"] and one["refs_send_all"] is True and one["refs_roles"] == {name: "style"}
+          and "refs_send_all" not in two and two["refs_roles"] == {matched: "pose_guide"}, "W1R5 재반영 · 이름 매칭 역할")
+    for file in (name, matched, "guide.png"):
+        pool("set_role", name=file, ref_role="design")
+    check(not rf.load_refs(root)["files"] and all("refs_roles" not in c for c in apply()), "W1R5 기본 역할로 복귀하면 최소 기록과 역할 키 제거")
+    check(all(f["ref_role"] == "design" for f in bd.refs_state(root, smart_refs=True)["all_files"]), "W1R5 전체 파일 행의 기본 역할")
+    old_rev = rev()
+    added = link("add", name="guide.png", send_all=False)
+    previous = json.loads(Path(root, rf.REFS_HISTORY_DIR, f"r{old_rev}.json").read_bytes())
+    check(added["rev"] == old_rev + 1 and not added["crop"]["send_all"] and "guide.png" in rf.load_refs(root)["links"][cid]["files"]
+          and "guide.png" not in previous["links"][cid]["files"] and previous["links"][cid]["send_all"] is True,
+          "W1R4 add의 파일과 다중 전송 값은 같은 rev와 이력에 반영")
+    link("set_send_all", send_all=True)
+    rf.update_refs(root, lambda d: d["links"].update(orphan=d["links"].pop(cid)), expect_rev=rev())
+    check(link("relink", crop_id="orphan", to=cid)["crop"]["send_all"], "W1R6 고아 연결의 send_all이 새 크롭으로 이동")
+    check(not link("unfix")["crop"]["send_all"] and cid not in rf.load_refs(root)["links"], "W1R6 고정 해제는 표지도 제거")
+    apply()
+
+
+def _w1ar_preserve(dp, root, folder):
+    from unittest.mock import patch
+    bd, rf = dp.board, dp.refs
+    crop = store.load_manifest(root)["crops"][0]
+    cid, name = crop["id"], crop["refs_auto"][0]
+    sheet = Path(root, "sheet.png")
+    Image.new("RGB", (256, 256), "red").save(sheet)
+    cut = bd.ref_cut(root, {"sheet": sheet.name, "rect": [0, 0, 128, 128], "method": "rect"})
+
+    def rev():
+        return rf.load_refs(root)["rev"]
+
+    def pool(op, **data):
+        return bd.ref_pool(root, rev(), op, data, smart_refs=True)
+
+    def role(key):
+        return rf.ref_role_of(rf.load_refs(root), key)
+
+    def save(**data):
+        return bd.ref_save(root, rev(), {"req": cut["req"], "transform": {}, **data}, smart_refs=True)
+
+    # 디스크 이름과 기록 키가 다를 때도 기존 메타데이터와 역할을 같은 기록에서 옮긴다.
+    rf.update_refs(root, lambda d: d["files"].update({name.upper(): {"tag": "before"}}), expect_rev=rev())
+    pool("set_role", name=name, ref_role="style")
+    check(rf.load_refs(root)["files"] == {name.upper(): {"tag": "before", "ref_role": "style"}}, "W1R7 기존 키와 다른 필드 보존")
+    saved = save(crop_id=cid, role="main")
+    held = saved["held"]
+    check(saved["file"] == name and role(name) == role(rf.HELD_DIR + "/" + held) == "style"
+          and saved["crop"]["held"][0]["ref_role"] == "style", "W1R7 교체한 대표와 보류 원본의 역할")
+    pool("set_role", name=name, ref_role="design")
+    check("ref_role" not in rf.load_refs(root)["files"][name] and role(rf.HELD_DIR + "/" + held) == "style",
+          "W1R7 편집 기록은 남기고 새 파일 역할만 초기화")
+    pool("set_role", name=name, ref_role="pose_guide")
+    h = bd.ref_link(root, rev(), "hold", {"crop_id": cid, "name": name}, smart_refs=True)["held"]
+    check(role(rf.HELD_DIR + "/" + h) == "pose_guide", "W1R7 연결 파일 보류")
+    bd.ref_link(root, rev(), "restore", {"crop_id": cid, "name": h}, smart_refs=True)
+    check(role(name) == "pose_guide", "W1R7 연결 파일 복원")
+    aux = rf.ref_file_name(crop["name"], "aux", "extra")
+    rf.update_refs(root, lambda d: d["files"].update({aux.upper(): {"ref_role": "style"}}), expect_rev=rev())
+    saved = save(crop_id=cid, role="aux", desc="extra")
+    check(saved["file"] == aux and role(aux) == "style", "W1R7 파일만 사라진 역할 기록의 편집 저장")
+    pool("set_role", name=aux, ref_role="design")
+    check(all("ref_role" not in rec for key, rec in rf.load_refs(root)["files"].items() if rf.ref_key(key) == rf.ref_key(aux)),
+          "W1R7 표기가 다른 중복 역할 기록 없이 초기화")
+
+    saved = save(desc="pool")
+    n = saved["file"]
+    check(saved["pool"][0]["ref_role"] == "design", "W1R7 보관함 저장 응답의 기본 역할")
+    pool("set_role", name=n, ref_role="pose_guide")
+    renamed = pool("rename", name=n, desc="guide")["file"]
+    check(role(renamed) == "pose_guide", "W1R7 보관함 이름 변경")
+    held = pool("hold", name=renamed)["file"]
+    check(role(rf.HELD_DIR + "/" + held) == "pose_guide" and bd.refs_state(root, smart_refs=True)["pool_held"][0]["ref_role"] == "pose_guide",
+          "W1R7 보관함 보류")
+    restored = pool("restore", name=held)["file"]
+    check(role(restored) == "pose_guide", "W1R7 보관함 복원")
+    with patch.object(bd, "_project_roots", return_value=[]):
+        deleted = pool("delete", items=[{"name": restored}])["deleted"][0]
+        check(rf.load_refs(root)["deleted"][deleted]["record"]["ref_role"] == "pose_guide", "W1R7 보관함 삭제 기록")
+        restored = pool("undelete", name=deleted)
+        check("role_dropped" not in restored and role(restored["file"]) == "pose_guide", "W1R7 보관함 되살리기")
+        deleted = pool("delete", items=[{"name": restored["file"]}])["deleted"][0]
+        Image.new("RGBA", (17, 16), "green").save(folder / rf.DELETED_DIR / deleted)
+        restored = bd.ref_pool(root, rev(), "undelete", {"name": deleted})
+        check(restored.get("role_dropped") == "pose_guide" and restored["file"] not in rf.load_refs(root)["files"],
+              "W1R7 픽셀이 바뀌어 기록을 버리면 플래그가 꺼져도 사라진 역할을 알림")
+
+
+async def _w1ar_route_checks(dp, root, request, enabled):
+    crop = store.load_manifest(root)["crops"][0]
+    cid, name = crop["id"], crop["refs_auto"][0]
+    key = store.root_key(root)
+    status, state = await request("GET", "/refs?root=" + key)
+    rev = state["rev"]
+    check(status == 200 and ("send_all" in state["crops"][0]) == enabled, "W1R8 GET /refs 앱 설정")
+    status, link = await request("POST", "/refs/link", {"root": key, "rev": rev, "crop_id": cid, "op": "set_send_all", "send_all": True})
+    if enabled:
+        check(status == 200 and link["crop"]["send_all"], "W1R8 편집 응답까지 설정 전달")
+        rev = link["rev"]
+    else:
+        check(status == 400 and "set_send_all" not in link["error"], "W1R8 꺼진 연결 op 문구")
+    body = {"root": key, "rev": rev, "name": name, "op": "set_role", "ref_role": "style"}
+    status, result = await request("POST", "/refs/pool", body)
+    if enabled:
+        check(status == 200 and result["ref_role"] == "style", "W1R8 보관함 앱 설정 전달")
+        status, _ = await request("POST", "/refs/pool", dict(body, rev=rev - 1))
+        check(status == 409, "W1R8 보관함 낡은 rev → 409")
+        for op in ("set_send_all", "add"):
+            status, _ = await request("POST", "/refs/link", {"root": key, "rev": rev - 1, "crop_id": cid, "op": op, "name": name, "send_all": False})
+            check(status == 409, f"W1R8 {op} 낡은 rev → 409")
+    else:
+        check(status == 400 and result["error"] == "알 수 없는 보관함 작업입니다", "W1R8 꺼진 보관함 op 문구")
+    doc = dp.refs.load_refs(root)
+    body = {"root": key, "rev": doc["rev"], "req": doc["files"][name]["cut"]["steps"][-1], "transform": {}}
+    status, result = await request("POST", "/refs/save", dict(body, crop_id=cid, role="main"))
+    check(status == 200 and ("send_all" in result["crop"]) == enabled, "W1R8 크롭 저장 응답의 앱 설정")
+    status, result = await request("POST", "/refs/save", dict(body, rev=result["rev"], desc="route"))
+    check(status == 200 and ("ref_role" in result["pool"][0]) == enabled, "W1R8 보관함 저장 응답의 앱 설정")
+
+
+async def _w1ar_routes(dp, root, *, socket):
+    from unittest.mock import AsyncMock, patch
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+    bd = dp.board
+    with patch.object(bd, "_root_param", return_value=root):
+        for server, flag in ((True, False), (False, True), (True, True)):
+            app = web.Application()
+            app[bd.SMART_REFS_ENABLED] = flag
+            app.router.add_get("/refs", bd.refs_handler)
+            app.router.add_post("/refs/link", bd.refs_link_handler)
+            app.router.add_post("/refs/pool", bd.refs_pool_post_handler)
+            app.router.add_post("/refs/save", bd.refs_save_handler)
+            with patch.object(bd, "server_mode", return_value=server):
+                if socket:
+                    async with TestClient(TestServer(app)) as client:
+                        async def request(method, url, data=None):
+                            async with client.request(method, url, json=data) as response:
+                                return response.status, await response.json()
+                        await _w1ar_route_checks(dp, root, request, server and flag)
+                else:
+                    async def request(method, url, data=None):
+                        req = make_mocked_request(method, url, headers={"Content-Type": "application/json"}, app=app)
+                        req.read = AsyncMock(return_value=json.dumps(data).encode())
+                        response = await (await app.router.resolve(req)).handler(req)
+                        return response.status, json.loads(response.body)
+                    await _w1ar_route_checks(dp, root, request, server and flag)
+
+
 def wave1a_refs_unit():
-    """Wave 1 묶음 1-A 갈래 R(명세 D716–D720 · §3.2 ①–③) — refs.json 의 send_all·ref_role 검증 · refs_sig · Import 기록 ·
-    GET /refs 의 status 와 새 키 · 쓰기 op 셋 · 역할 보존. --quick 포함."""
+    """Wave 1 묶음 1-A 갈래 R — 선택 키의 바이트 호환성·Import·편집·역할 보존."""
     section("Wave 1 묶음 1-A — 레퍼런스 데이터·라우트 (wave1a_refs_unit)")
+    from tempfile import mkdtemp
+    dp = _dp_package()
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="wave1a_refs_", dir=OUT_ROOT.resolve()))
+    with _v2b_env(dp, out):
+        root, folder, apply = _w1ar_project(dp, out)
+        _w1ar_schema(dp.refs, folder)
+        _w1ar_edits(dp, root, apply)
+        _w1ar_preserve(dp, root, folder)
+        asyncio.run(_w1ar_routes(dp, root, socket=False))
+        asyncio.run(_w1ar_routes(dp, root, socket=True))
 
 
 # ── 갈래 P ────────────────────────────────────────────────────────────

@@ -4369,7 +4369,7 @@ def _pixel_sha(path: str, fp: list[int], im: Image.Image) -> str:
     return hit
 
 
-def _ref_file(root: str, refs_dir: str, doc: dict | None, name: str, role: str, held: bool = False) -> dict:
+def _ref_file(root: str, refs_dir: str, doc: dict | None, name: str, role: str, held: bool = False, *, smart_refs=False) -> dict:
     """GET /refs 의 파일 행 {name, role, size, bytes, origin, missing, outside_edit, thumb_url, thumb_url_512, record}. origin = "studio"(refs.json files 에
     기록 — 보류된 것은 "_보류/<이름>" 키) | "ps". outside_edit = 기록의 sha(저장한 RGBA 의 pixel_sha)와 지금 파일이 다름(바깥에서 바뀜).
     record = 다시 열기(§4.6)용 기록 {sheet{path, layer, size, changed}, rect, cut, transform} | null(PS 파일·기록이 모자람) — changed = 지금
@@ -4381,6 +4381,9 @@ def _ref_file(root: str, refs_dir: str, doc: dict | None, name: str, role: str, 
     rec = files.get(rk) if rk else None
     row = {"name": name, "role": role, "size": None, "bytes": None, "origin": "studio" if rec else "ps",
            "missing": not os.path.isfile(path), "outside_edit": False, "thumb_url": None, "thumb_url_512": None, "record": None}
+    if smart_refs:
+        row["ref_role"] = (rec.get("ref_role", drefs.REF_ROLE_DEFAULT) if rec and drefs.same_refs_dir(doc["refs_dir"], refs_dir)
+                           else drefs.REF_ROLE_DEFAULT)
     if rec and isinstance(rec.get("sheet"), dict) and isinstance(rec.get("cut"), dict) and rec.get("rect") and rec.get("transform"):
         sh = rec["sheet"]  # 다시 열기(§4.6) — 시트 지문(mtime_ns 는 JS 안전 정수를 넘음)은 빼고 비교 결과만
         try:
@@ -4461,7 +4464,13 @@ def _need_confirm(data: dict, rows: list[dict], what: str) -> None:
         raise _Reject(409, f"{what} — 이 파일을 쓰는 곳이 있어 확인이 필요합니다: {where}", explicit=rows)
 
 
-def refs_state(root: str, since: int | None = None) -> dict:
+def _refs_match_manifest(crop, resolved, extras):
+    return (list(crop.get("refs_auto") or []) == resolved["refs_auto"]
+            and crop.get("refs_main") == resolved["refs_main"]
+            and (crop.get("refs_send_all") is True, crop.get("refs_roles") or {}) == extras)
+
+
+def refs_state(root: str, since: int | None = None, *, smart_refs: bool = False) -> dict:
     """GET /refs 응답(STUDIO_S2_SPEC §5.1). since 가 지금 rev 면 {"unchanged": true, "rev"}.
     최상위: exists·rev·error(깨진 refs.json — 쓰기는 400, 크롭은 이름 매칭으로 보임)·refs_dir(매니페스트 source 그대로)·refs_dir_ok(폴더 있음)·
     outside_project·doc_dir_match(refs.json 의 refs_dir = 지금 것, 없으면 true)·doc_refs_dir·suggest_dir(<project>/refs — 안내의 경로 복사)·
@@ -4503,11 +4512,12 @@ def refs_state(root: str, since: int | None = None) -> dict:
         r = (drefs.resolve_refs(refs_dir, crop, doc) if ok else
              {"refs_auto": [], "refs_main": None, "linked": False, "missing": [], "unlinked": []})
         link = doc["links"][cid] if r["linked"] else None
+        extras = drefs.link_extras(refs_dir, crop, prov, r["refs_auto"])
         pick = _pick(name, r)
-        files = [_ref_file(root, refs_dir, doc, f, "main" if f == (link["main"] if link else pick) else "aux")
+        files = [_ref_file(root, refs_dir, doc, f, "main" if f == (link["main"] if link else pick) else "aux", smart_refs=smart_refs)
                  for f in (link["files"] if link else r["refs_auto"])]
         nnn = store.parse_crop_layer_name(name)["nnn"]
-        held = [dict(_ref_file(root, refs_dir, doc, n, "held", held=True), image=os.path.splitext(n)[1].lower() in store.REF_EXTS,
+        held = [dict(_ref_file(root, refs_dir, doc, n, "held", held=True, smart_refs=smart_refs), image=os.path.splitext(n)[1].lower() in store.REF_EXTS,
                      restore_as=hinfo[n][0])
                 for n in held_names if (nnn and unicodedata.normalize("NFC", n).startswith(nnn + "_")) or cid in hinfo[n][1]]
         # 이 크롭의 파일·보류 파일을 이름으로 가리키는 곳(보류 파일도 스펙이 "_보류/<이름>" 으로 가리키면 Prepare 가 읽는다)
@@ -4519,8 +4529,7 @@ def refs_state(root: str, since: int | None = None) -> dict:
                 if (hit_cid == cid or k in mine) and row not in explicit:
                     explicit.append(row)
         mc = mcrops.get(cid)
-        status = ("new" if mc is None else
-                  "same" if (list(mc.get("refs_auto") or []), mc.get("refs_main")) == (r["refs_auto"], r["refs_main"]) else "pending")
+        status = "new" if mc is None else "same" if _refs_match_manifest(mc, r, extras) else "pending"
         checks = []
         if ok and not r["refs_auto"]:
             checks.append(_r_none(link, nnn))
@@ -4550,23 +4559,27 @@ def refs_state(root: str, since: int | None = None) -> dict:
             checks.append({"code": "R-pending", "level": "info", "msg": "미반영 — 반영 뒤 이 레퍼런스를 씀" if server_mode() else "미반영 — 반영(큐) 뒤 Import 가 이 레퍼런스를 씀"})
         row = {
             "id": cid, "name": name, "fixed": link is not None, "auto": _auto_fixed(link), "pick": pick, "status": status, "files": files,
-            "unlinked": [_ref_file(root, refs_dir, doc, f, "unlinked") for f in r["unlinked"]], "held": held, "explicit": explicit,
+            "unlinked": [_ref_file(root, refs_dir, doc, f, "unlinked", smart_refs=smart_refs) for f in r["unlinked"]], "held": held, "explicit": explicit,
             "manifest": None if mc is None else {"refs_auto": list(mc.get("refs_auto") or []), "refs_main": mc.get("refs_main")},
             "jobs_ref_sha": next((inp.get("sha") for j in m["jobs"] if j.get("crop_id") == cid for inp in j.get("inputs") or []
                                   if isinstance(inp, dict) and inp.get("role") == "ref"), None),
             "checks": checks,
             "link_info": _pool_link_info(root, mc, refs_dir),
         }
+        if smart_refs:
+            row["send_all"] = extras[0]
+            if mc is not None:
+                row["manifest"].update(send_all=mc.get("refs_send_all") is True, roles=mc.get("refs_roles") or {})
         if link is not None:  # 고정 풀기 확인 창(§5.7): 풀면 쓰일 이름 매칭 결과와 Prepare 가 고를 대표
             rm = drefs.resolve_refs(refs_dir, crop, None)
             row["match_files"], row["match_pick"] = rm["refs_auto"], _pick(name, rm)
         rows.append(row)
     ids = {c["id"] for c in crops}
-    pool, pool_held = _pool_rows(root, m, prov, crops)
+    pool, pool_held = _pool_rows(root, m, prov, crops, smart_refs=smart_refs)
     return {"exists": doc is not None or error is not None, "rev": doc["rev"] if doc else None, "error": error,
             "pool": pool, "pool_held": pool_held, "pool_deleted": _pool_deleted_rows(root, m, prov),
             "caps": {"perspective": True, "pool_delete": True}, "before_import": not bool(m.get("base")),
-            "all_files": [_ref_file(root, refs_dir, prov, display[n], "pool") for n in sorted(display)
+            "all_files": [_ref_file(root, refs_dir, prov, display[n], "pool", smart_refs=smart_refs) for n in sorted(display)
                           if "/" not in n and os.path.splitext(n)[1].lower() in store.REF_EXTS
                           and os.path.isfile(os.path.join(refs_dir, display[n]))] if ok else [],
             "refs_dir": refs_dir, "refs_dir_ok": ok, "outside_project": outside, "doc_dir_match": match,
@@ -4930,11 +4943,11 @@ def _undo(*steps) -> None:
             logger.exception(f"{_TAG} Board: 레퍼런스 파일 되돌리기 실패")
 
 
-def _ref_reply(root: str, crop_id: str) -> dict:
+def _ref_reply(root: str, crop_id: str, *, smart_refs=False) -> dict:
     """쓰기 응답의 {crop: 그 크롭의 GET /refs 행, checks: {crop_id: 검사}}. 쓰기 뒤 응답을 만들지 못하면(쓰기는 됨 — 500 이면 보드가
     같은 쓰기를 낡은 rev 로 되풀이) crop null·checks {}·warning."""
     try:
-        view = refs_state(root)
+        view = refs_state(root, smart_refs=smart_refs)
     except Exception as e:
         logger.exception(f"{_TAG} Board: 레퍼런스 쓰기 뒤 응답 구성 실패 {os.path.basename(root)}")
         return {"crop": None, "checks": {}, "warning": f"응답 구성 실패: {e}"}
@@ -4964,8 +4977,8 @@ def _pool_link_info(root, crop, refs_dir):
     return {"prepare_auto": auto, "draft_prefix": prefix}
 
 
-def _pool_file_state(root, folder, doc, name, held=False):
-    file = _ref_file(root, folder, doc, name, "pool", held=held)
+def _pool_file_state(root, folder, doc, name, held=False, *, smart_refs=False):
+    file = _ref_file(root, folder, doc, name, "pool", held=held, smart_refs=smart_refs)
     key = f"{drefs.HELD_DIR}/{name}" if held else name
     records = (doc or {}).get("files", {})
     rec = records.get(_record_key(records, key)) or {}
@@ -4975,12 +4988,14 @@ def _pool_file_state(root, folder, doc, name, held=False):
     return file
 
 
-def _pool_rows(root, m, doc, crops):
+def _pool_rows(root, m, doc, crops, *, smart_refs=False):
     pool, held = drefs.pool_files(root, m, doc, crops)
     for rows, is_held in ((pool, False), (held, True)):
         for row in rows:
-            file = _pool_file_state(root, _refs_dir(m), doc, row["name"], held=is_held)
+            file = _pool_file_state(root, _refs_dir(m), doc, row["name"], held=is_held, smart_refs=smart_refs)
             row.update({k: file[k] for k in ("size", "bytes", "outside_edit", "thumb_url", "thumb_url_512", "record")})
+            if smart_refs:
+                row["ref_role"] = file["ref_role"]
             if file["outside_edit"]:
                 row["origin"] = "old"
     return pool, held
@@ -5016,7 +5031,7 @@ def _pool_tmp(root):
     return folder
 
 
-def _pool_commit(root, rev, entries):
+def _pool_commit(root, rev, entries, *, smart_refs=False):
     """디코드가 끝난 임시 파일들을 하나의 rev 로 반영. 실패하면 이번 파일만 되돌린다."""
     moved = []
     with _refs_write_lock(root):
@@ -5040,7 +5055,7 @@ def _pool_commit(root, rev, entries):
             _undo(*(lambda dst=dst: _drop(dst) for dst in reversed(moved)))
             raise
     try:
-        pool, _ = _pool_rows(root, m, drefs.load_refs(root), _ref_crops(root, m))
+        pool, _ = _pool_rows(root, m, drefs.load_refs(root), _ref_crops(root, m), smart_refs=smart_refs)
         return {"ok": True, "rev": new_rev, "files": list(records), "pool": [r for r in pool if r["name"] in records]}
     except (OSError, ValueError):
         return {"ok": True, "rev": new_rev, "files": list(records), "pool": [], "warning": "저장은 완료됐습니다 — 목록을 새로고침하세요"}
@@ -5064,7 +5079,7 @@ def _pool_stage(root, rgba, desc, record, fallback="그림1"):
     return {"part": part, "desc": desc, "record": record, "fallback": fallback}
 
 
-def _ref_pool_save(root, rev, data):
+def _ref_pool_save(root, rev, data, *, smart_refs=False):
     m = store.load_manifest(root)
     _refs_at(root, rev, _refs_dir_for_write(m))
     req = drefs.load_cut_request(root, _field(data, "req", _REQ_RE))
@@ -5090,7 +5105,7 @@ def _ref_pool_save(root, rev, data):
     entry = _pool_stage(root, rgba, desc, record, fallback)
     nbytes = os.path.getsize(entry["part"])
     try:
-        reply = _pool_commit(root, rev, [entry])
+        reply = _pool_commit(root, rev, [entry], smart_refs=smart_refs)
     finally:
         _drop(entry["part"])
     return {**reply, "file": reply["files"][0], "size": record["size"], "bytes": nbytes, "held": None, "crop": None, "checks": {}, "transform": t}
@@ -5452,6 +5467,7 @@ def _pool_undelete(root, rev, data):
         else:
             drefs._move_excl(src, dst)
         def mutate(d):
+            dropped = None
             for orphan in orphan_keys:
                 d["files"].pop(orphan, None)
             for held_key in held_keys:
@@ -5459,14 +5475,16 @@ def _pool_undelete(root, rev, data):
             if good:
                 d["files"][target] = record
             else:
+                dropped = (record or {}).get("ref_role")
                 old = _record_key(d["files"], target)
                 if old:
-                    del d["files"][old]
+                    dropped = d["files"].pop(old).get("ref_role", dropped)
             if key:
                 d["deleted"].pop(key, None)
             _pool_prune_deleted(d, directory)
+            return dropped
         try:
-            _, new_rev = _write_refs(root, rev, folder, mutate)
+            dropped, new_rev = _write_refs(root, rev, folder, mutate)
         except BaseException:
             _undo((lambda: _drop(dst)) if converted else (lambda: drefs._move_excl(dst, src)))
             raise
@@ -5475,10 +5493,36 @@ def _pool_undelete(root, rev, data):
     renamed = False
     if target != original:
         renamed = "nnn" if not entry and not original.startswith("ref_") else "collision"
-    return {"ok": True, "rev": new_rev, "file": target, "renamed": renamed}
+    reply = {"ok": True, "rev": new_rev, "file": target, "renamed": renamed}
+    if dropped and dropped != drefs.REF_ROLE_DEFAULT:
+        reply["role_dropped"] = dropped
+    return reply
 
 
-def ref_pool(root, rev, op, data):
+def ref_pool(root, rev, op, data, *, smart_refs=False):
+    if smart_refs and op == "set_role":
+        name = drefs.check_ref_name(data.get("name"))
+        role = data.get("ref_role")
+        if role not in drefs.REF_ROLES:
+            raise _Reject(400, f"ref_role 은 {drefs.REF_ROLES} 중 하나여야 합니다")
+        folder = _refs_dir_for_write(store.load_manifest(root))
+
+        def mutate(d):
+            if not os.path.isfile(os.path.join(folder, name)):
+                raise FileNotFoundError(f"레퍼런스 파일이 없습니다: {name}")
+            files = d["files"]
+            key = _record_key(files, name) or name
+            if role == drefs.REF_ROLE_DEFAULT:
+                if key in files:
+                    files[key].pop("ref_role", None)
+                    if not files[key]:
+                        del files[key]
+            else:
+                files.setdefault(key, {})["ref_role"] = role
+            return drefs.ref_role_of(d, name)
+
+        effective, new_rev = _write_refs(root, rev, folder, mutate)
+        return {"ok": True, "rev": new_rev, "name": name, "ref_role": effective}
     if op == "delete":
         return _pool_delete(root, rev, data)
     if op == "undelete":
@@ -5529,7 +5573,7 @@ def ref_pool(root, rev, op, data):
                             entries.append(_pool_stage(root, rgba, stem, rec, f"그림{k}"))
                     finally:
                         _drop(part)
-        return _pool_commit(root, rev, entries)
+        return _pool_commit(root, rev, entries, smart_refs=smart_refs)
     finally:
         for item in entries:
             _drop(item["part"])
@@ -5624,10 +5668,10 @@ async def _pool_body(request):
     return data
 
 
-async def _pool_route(fn, *args):
+async def _pool_route(fn, *args, **kwargs):
     """새 refs 라우트는 예외에도 서버의 절대 경로를 보내지 않는다."""
     try:
-        return await asyncio.to_thread(fn, *args)
+        return await asyncio.to_thread(fn, *args, **kwargs)
     except (_Reject, ValueError, OSError) as e:
         _pool_raise(e)
 
@@ -5668,7 +5712,7 @@ def _cut_chain(root: str, req: dict) -> list[dict]:
     return chain
 
 
-def ref_save(root: str, rev: int | None, data: dict) -> dict:
+def ref_save(root: str, rev: int | None, data: dict, *, smart_refs=False) -> dict:
     """POST /refs/save(§5.6) {req, crop_id, role: main|aux, desc?, transform: {rotate, flip_h, scale, pad?}, confirm?}.
     끝난 컷(drefs.load_cut_request·load_cut_result) → drefs.apply_cut → transform_rgba → 이름 drefs.ref_file_name(지금 크롭 이름).
     대표 이름이 이미 있으면(drefs.same_name — NFD 이름 포함) 옛 파일을 _보류 로(hold_file — D5, held 기록), 보조 이름이 있으면 409(같은 설명). 그 이름이나
@@ -5685,7 +5729,7 @@ def ref_save(root: str, rev: int | None, data: dict) -> dict:
     → {ok, rev, file, size, bytes, held(옛 파일의 보류 이름 | null), crop, checks}."""
     req_id = _field(data, "req", _REQ_RE)
     if data.get("crop_id") is None:
-        return _ref_pool_save(root, rev, data)
+        return _ref_pool_save(root, rev, data, smart_refs=smart_refs)
     crop_id = _field(data, "crop_id", _CROP_ID_RE)
     role = data.get("role")
     if role not in ("main", "aux"):
@@ -5759,12 +5803,17 @@ def ref_save(root: str, rev: int | None, data: dict) -> dict:
                 ln["files"], ln["main"] = [name] + ln["files"], name
             else:
                 _add_name(ln, name)
-            okey = _record_key(d["files"], old) if held else None
-            if okey is not None:
+            okey = _record_key(d["files"], old or name)
+            ref_role = d["files"][okey].get("ref_role", drefs.REF_ROLE_DEFAULT) if okey else drefs.REF_ROLE_DEFAULT
+            if held and okey is not None:
                 d["files"][f"{drefs.HELD_DIR}/{held}"] = d["files"].pop(okey)
             if held:
                 d.setdefault("held", {})[held] = {"from": old, "crop": crop_id}
-            d["files"][name] = rec
+            if ref_role != drefs.REF_ROLE_DEFAULT:
+                # 파일만 사라진 경우에는 대소문자·정규형이 다른 기존 기록 키를 그대로 써서 역할을 중복시키지 않는다.
+                d["files"][name if held else okey] = {**rec, "ref_role": ref_role}
+            else:
+                d["files"][name] = rec
             sheet = {"path": req["sheet"], "layer": req["layer"], "view": req["rect"]}
             d["sheets"] = [sheet] + [s for s in d["sheets"] if (s.get("path"), s.get("layer")) != (sheet["path"], sheet["layer"])]
             del d["sheets"][drefs.MAX_SHEETS:]
@@ -5775,10 +5824,11 @@ def ref_save(root: str, rev: int | None, data: dict) -> dict:
             _undo(lambda: drefs.hold_file(refs_dir, name), unhold)
             raise
         nbytes = os.path.getsize(path)
-    return {"ok": True, "rev": new_rev, "file": name, "size": [w, h], "bytes": nbytes, "held": held, "transform": t, **_ref_reply(root, crop_id)}
+    return {"ok": True, "rev": new_rev, "file": name, "size": [w, h], "bytes": nbytes, "held": held, "transform": t,
+            **_ref_reply(root, crop_id, smart_refs=smart_refs)}
 
 
-def ref_link(root: str, rev: int | None, op, data: dict) -> dict:
+def ref_link(root: str, rev: int | None, op, data: dict, *, smart_refs=False) -> dict:
     """POST /refs/link(§5.7) {crop_id, name?, to?, confirm?}. op:
     fix(지금 이름 매칭으로 고정) · none(레퍼런스 없음으로 고정 — 고정된 크롭은 files 비움) · unfix(고정 풀기) · add(refs_dir 파일을 보조로) ·
     main(연결된 파일을 대표로 — 맨 앞) · move(to = 새 위치) · remove(연결 끊기, 파일은 그대로) ·
@@ -5791,8 +5841,12 @@ def ref_link(root: str, rev: int | None, op, data: dict) -> dict:
     relink(크롭이 사라진 연결 crop_id 를 크롭 to 로 — to 가 이미 고정이면 409).
     고정 안 된 크롭을 고치는 op(add·main·move·remove·hold·restore)는 먼저 지금 이름 매칭으로 why "edit" 고정한다(D1).
     → {ok, rev, crop(그 크롭의 GET /refs 행 — relink 는 to), checks} + hold 는 held(보류 이름), restore 는 file(되살린 이름)."""
-    if op not in _LINK_OPS:
-        raise _Reject(400, f"op 는 {', '.join(_LINK_OPS)} 중 하나여야 합니다")
+    ops = _LINK_OPS + ("set_send_all",) if smart_refs else _LINK_OPS
+    if op not in ops:
+        raise _Reject(400, f"op 는 {', '.join(ops)} 중 하나여야 합니다")
+    edit_send_all = smart_refs and (op == "set_send_all" or (op == "add" and "send_all" in data))
+    if edit_send_all and not isinstance(data.get("send_all"), bool):
+        raise _Reject(400, "send_all 은 true/false 여야 합니다")
     crop_id = _field(data, "crop_id", _CROP_ID_RE)
     m = store.load_manifest(root)
     refs_dir = _refs_dir_for_write(m)
@@ -5818,7 +5872,7 @@ def ref_link(root: str, rev: int | None, op, data: dict) -> dict:
                     rec["crop"] = to
 
         _r, new_rev = _write_refs(root, rev, refs_dir, mutate)
-        return {"ok": True, "rev": new_rev, **_ref_reply(root, to)}
+        return {"ok": True, "rev": new_rev, **_ref_reply(root, to, smart_refs=smart_refs)}
     crop = _crop_of(crops, crop_id)
     if op in ("hold", "restore"):
         name = drefs.check_ref_name(data.get("name"))
@@ -5880,7 +5934,7 @@ def ref_link(root: str, rev: int | None, op, data: dict) -> dict:
             except BaseException:
                 _undo(undo)
                 raise
-        return {"ok": True, "rev": new_rev, **extra, **_ref_reply(root, crop_id)}
+        return {"ok": True, "rev": new_rev, **extra, **_ref_reply(root, crop_id, smart_refs=smart_refs)}
     name = drefs.check_ref_name(data.get("name")) if op in ("add", "main", "move", "remove") else None
     if op == "add" and not os.path.isfile(os.path.join(refs_dir, name)):
         raise FileNotFoundError(f"레퍼런스 파일이 없습니다: {name}")
@@ -5893,6 +5947,11 @@ def ref_link(root: str, rev: int | None, op, data: dict) -> dict:
             d["links"].pop(crop_id, None)
             return
         ln = _touch(drefs.fix_link(d, refs_dir, crop, {"fix": "fix", "none": "none"}.get(op, "edit")))
+        if edit_send_all:
+            if data["send_all"] is True:
+                ln["send_all"] = True
+            else:
+                ln.pop("send_all", None)
         if op == "none":
             ln["files"], ln["main"] = [], None
         elif op == "add":
@@ -5915,7 +5974,7 @@ def ref_link(root: str, rev: int | None, op, data: dict) -> dict:
                 _drop_name(ln, f, crop["name"])
 
     _r, new_rev = _write_refs(root, rev, refs_dir, mutate)
-    return {"ok": True, "rev": new_rev, **_ref_reply(root, crop_id)}
+    return {"ok": True, "rev": new_rev, **_ref_reply(root, crop_id, smart_refs=smart_refs)}
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -6308,7 +6367,8 @@ def _import_pending(root: str, m: dict, settings: dict) -> list[str]:
             n = 0
             for c in m["crops"]:
                 r = drefs.resolve_refs(refs_dir, c, doc)
-                n += (list(c.get("refs_auto") or []), c.get("refs_main")) != (r["refs_auto"], r["refs_main"])
+                extras = drefs.link_extras(refs_dir, c, doc, r["refs_auto"])
+                n += not _refs_match_manifest(c, r, extras)
             if n:
                 out.append(f"레퍼런스 미반영({n}크롭)")
     stale, broken = [], []
@@ -7486,7 +7546,7 @@ async def refs_handler(request: web.Request) -> web.StreamResponse:
     raw = request.query.get("since")
     if raw not in (None, "") and not re.fullmatch(r"\d{1,12}", raw):
         raise _Reject(400, "since 는 0 이상의 정수여야 합니다")
-    return _json(await asyncio.to_thread(refs_state, root, int(raw) if raw else None))
+    return _json(await asyncio.to_thread(refs_state, root, int(raw) if raw else None, smart_refs=_smart_refs_enabled(request)))
 
 
 @_guard
@@ -7529,14 +7589,14 @@ async def refs_cut_state_handler(request: web.Request) -> web.StreamResponse:
 async def refs_save_handler(request: web.Request) -> web.StreamResponse:
     data = await _body(request)
     root = _root_param(data.get("root"))
-    return _json(await asyncio.to_thread(ref_save, root, _refs_rev(data), data))
+    return _json(await asyncio.to_thread(ref_save, root, _refs_rev(data), data, smart_refs=_smart_refs_enabled(request)))
 
 
 @_guard
 async def refs_link_handler(request: web.Request) -> web.StreamResponse:
     data = await _body(request)
     root = _root_param(data.get("root"))
-    return _json(await asyncio.to_thread(ref_link, root, _refs_rev(data), data.get("op"), data))
+    return _json(await asyncio.to_thread(ref_link, root, _refs_rev(data), data.get("op"), data, smart_refs=_smart_refs_enabled(request)))
 
 
 def _crop_override_counts(root: str) -> dict:
@@ -8484,7 +8544,8 @@ async def refs_pool_post_handler(request: web.Request) -> web.StreamResponse:
     root = await _pool_route(_root_param, data.get("root"))
     if server_mode() and data.get("op") == "sheet_add" and "path" in data:
         raise _Reject(400, "서버 모드에서는 그림 파일을 올려 주세요")
-    return _json(await _pool_route(ref_pool, root, None if data.get("op") == "sheet_add" else _refs_rev(data), data.get("op"), data))
+    return _json(await _pool_route(ref_pool, root, None if data.get("op") == "sheet_add" else _refs_rev(data), data.get("op"), data,
+                                   smart_refs=_smart_refs_enabled(request)))
 
 
 def _forge_source(value):
