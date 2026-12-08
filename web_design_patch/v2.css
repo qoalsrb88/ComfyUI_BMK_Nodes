@@ -646,6 +646,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .status-dot.running { background: var(--accent); opacity: 0.85; }
 .status-dot.idle { background: var(--muted); }
 .status-dot.warn { background: var(--warn); }
+.status-dot.err { background: var(--err); }
+.patch-item.has-failures {
+  border-left: 2px solid var(--err);
+}
 
 .patch-row-ctrls {
   display: flex;
@@ -1765,6 +1769,126 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .patch-tag-mini.warn { background: var(--warn-soft); color: var(--warn); }
 .patch-tag-mini.err { background: var(--err-soft); color: var(--err); }
 .patch-tag-mini.info { background: var(--accent-soft); color: var(--accent); }
+
+/* BL-46 (#C89): 생성 실패 까닭 · 1회성 다시 보내기 카드 */
+.run-failure-card {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: var(--err-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.run-failure-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.run-failure-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--err);
+  font-size: 12px;
+}
+.run-failure-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--err);
+  flex-shrink: 0;
+}
+.run-failure-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.run-failure-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  background: var(--panel);
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  border-radius: var(--r-md);
+  min-width: 0;
+}
+.run-failure-crop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.run-failure-crop-name {
+  font-size: 11.5px;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-failure-extra {
+  font-size: 10.5px;
+  color: var(--dim);
+  flex-shrink: 0;
+}
+.run-failure-error {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-strong);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.run-failure-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+.run-failure-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--r-xs);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.run-failure-badge.billed {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+.run-failure-badge.non-retryable {
+  background: var(--panel2);
+  color: var(--dim);
+  border: 1px solid var(--line);
+}
+.run-failure-hint {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--dim);
+}
+.run-failure-more {
+  font-size: 11px;
+  color: var(--dim);
+}
+.run-failure-more summary {
+  cursor: pointer;
+  padding: 2px 0;
+  user-select: none;
+}
+.run-failure-more[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 .fb-mini-btn.ratio-warn {
   border-color: rgba(245, 158, 11, 0.65);
   background: var(--warn-soft);

@@ -286,6 +286,18 @@
         </nav>
 
         <div class="inspector-body">
+          <!-- BL-46 (#C89): 생성 실패 까닭 · 1회성 다시 보내기 (지시·모델 / 후보 비교 탭 최상단) -->
+          <div class="card-block run-failure-card hidden" id="run-failure-card" role="region" aria-label="생성 실패 안내">
+            <div class="run-failure-head">
+              <div class="run-failure-title-wrap">
+                <span class="run-failure-dot" aria-hidden="true"></span>
+                <strong id="run-failure-title">생성 실패</strong>
+              </div>
+              <button type="button" class="mini-btn danger-outline" id="btn-retry-failed" title="실패한 요청을 현재 조건으로 한 번만 다시 보냅니다 (사내 사용량이 잡힙니다)">다시 보내기</button>
+            </div>
+            <div class="run-failure-list" id="run-failure-list"></div>
+          </div>
+
           <!-- TAB 1: 지시 · 모델 -->
           <div class="tab-pane" id="pane-instruct">
             <div class="empty-card hidden" id="instruct-empty">

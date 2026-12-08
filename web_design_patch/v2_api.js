@@ -371,9 +371,10 @@ window.DPV2Api = (() => {
       if (typeof mod.submitFree === "function") return mod.submitFree(stage, { root: options.root });
     }
     if (stage === "run") {
-      // §3.6: submitPaid("run", { root, only }) — 화면의 plan 은 넘기지 않음(모듈이 최신 계획을 직접 조회)
+      // §3.6 · BL-46 (#C89): submitPaid("run", { root, only[, retry] }) — 화면의 plan 은 넘기지 않음(모듈이 최신 계획을 직접 조회)
       const paidOpts = { root: options.root };
       if (options.only) paidOpts.only = options.only;
+      if (options.retry !== undefined) paidOpts.retry = options.retry;
       if (typeof mod.submitPaid === "function") return mod.submitPaid(stage, paidOpts);
     }
     if (stage === "draft" || stage === "reroll" || stage === "postprocess") {
