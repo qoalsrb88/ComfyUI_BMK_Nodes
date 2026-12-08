@@ -70880,6 +70880,40 @@ def _w1ar_legacy(dp, root):
     return tuple(hashlib.sha256(value).hexdigest() for value in (manifest, state))
 
 
+def _w1ar_ps_role(dp, out):
+    bd, rf = dp.board, dp.refs
+    root, _, apply = _w1ar_project(dp, out)
+    crop = apply()[0]
+    name = crop["refs_auto"][0]
+    manifest = Path(root, store.MANIFEST_NAME)
+    before = manifest.read_bytes()
+
+    def set_role(file, role):
+        rev = (rf.load_refs(root) or {}).get("rev")
+        return bd.ref_pool(root, rev, "set_role", {"name": file, "ref_role": role}, smart_refs=True)
+
+    expect_raises(lambda: set_role("absent.png", "design"), "W1R9 기본 역할도 파일 실존 확인", FileNotFoundError)
+    reply = set_role(name, "design")
+    state = bd.refs_state(root)
+    check(reply == {"ok": True, "rev": None, "name": name, "ref_role": "design"}
+          and not state["exists"] and state["rev"] is None and not Path(root, rf.REFS_NAME).exists()
+          and not Path(root, rf.REFS_HISTORY_DIR).exists(), "W1R9 문서 없는 기본 역할은 응답 rev가 null이고 파일·이력을 만들지 않음")
+    apply()
+    check(manifest.read_bytes() == before, "W1R9 기본 역할 요청 뒤 Import 매니페스트 바이트 유지")
+    reply = set_role(name, "style")
+    check(reply["rev"] == 0 and rf.load_refs(root)["files"] == {name: {"ref_role": "style"}}, "W1R9 첫 비기본 역할은 문서 생성")
+
+    for group in ("files", "unlinked"):
+        if group == "unlinked":
+            bd.ref_link(root, reply["rev"], "none", {"crop_id": crop["id"]})
+        for smart in (False, True):
+            view = bd.refs_state(root, smart_refs=True) if smart else bd.refs_state(root)
+            for rows in (view["crops"][0][group], view["all_files"]):
+                row = next(f for f in rows if f["name"] == name)
+                check(row["origin"] == "ps" and (row.get("ref_role") == "style" if smart else "ref_role" not in row),
+                      f"W1R9 역할만 있는 PS 파일 출처 {group}/{smart}/{row['role']}")
+
+
 def _w1ar_edits(dp, root, apply):
     bd, rf = dp.board, dp.refs
     one, two = apply()
@@ -70964,9 +70998,31 @@ def _w1ar_edits(dp, root, apply):
     check(added["rev"] == old_rev + 1 and not added["crop"]["send_all"] and "guide.png" in rf.load_refs(root)["links"][cid]["files"]
           and "guide.png" not in previous["links"][cid]["files"] and previous["links"][cid]["send_all"] is True,
           "W1R4 add의 파일과 다중 전송 값은 같은 rev와 이력에 반영")
+    refs_bytes = Path(root, rf.REFS_NAME).read_bytes()
+    expect_raises(lambda: bd.ref_link(root, old_rev, "set_send_all", {"crop_id": cid, "send_all": True}, smart_refs=True),
+                  "W1R10 set_send_all의 낡은 숫자 rev 충돌", rf.RefsConflict)
+    expect_raises(lambda: bd.ref_pool(root, old_rev, "set_role", {"name": name, "ref_role": "style"}, smart_refs=True),
+                  "W1R10 set_role의 낡은 숫자 rev 충돌", rf.RefsConflict)
+    check(Path(root, rf.REFS_NAME).read_bytes() == refs_bytes, "W1R10 충돌 뒤 refs.json 바이트 유지")
     link("set_send_all", send_all=True)
     rf.update_refs(root, lambda d: d["links"].update(orphan=d["links"].pop(cid)), expect_rev=rev())
     check(link("relink", crop_id="orphan", to=cid)["crop"]["send_all"], "W1R6 고아 연결의 send_all이 새 크롭으로 이동")
+    cleared = link("none")
+    doc = rf.load_refs(root)
+    empty_link = {"main": None, "files": []}
+    expected_sig = rf.refs_sig({**doc, "links": {cid: empty_link}}, doc["refs_dir"])
+    check("send_all" not in doc["links"][cid] and cleared["crop"]["send_all"] is False, "W1R11 none이 저장·응답 양쪽에서 다중 전송을 해제")
+    check(rf.refs_sig(doc, doc["refs_dir"]) == expected_sig and "refs_send_all" not in apply()[0],
+          "W1R11 none 뒤 지문과 Import에 다중 전송 값 없음")
+    check(not link("add", name=name)["crop"]["send_all"], "W1R11 none 뒤 add는 이전 전송 설정을 되살리지 않음")
+    link("set_send_all", send_all=True)
+    for op in ("remove", "hold"):
+        result = link(op, name=name)
+        check(result["crop"]["files"] == [] and result["crop"]["send_all"], f"W1R11 {op}로 마지막 파일을 빼도 편집 설정 유지")
+        if op == "hold":
+            link("restore", name=result["held"])
+        else:
+            link("add", name=name)
     check(not link("unfix")["crop"]["send_all"] and cid not in rf.load_refs(root)["links"], "W1R6 고정 해제는 표지도 제거")
     apply()
 
@@ -71004,6 +71060,9 @@ def _w1ar_preserve(dp, root, folder):
     check("ref_role" not in rf.load_refs(root)["files"][name] and role(rf.HELD_DIR + "/" + held) == "style",
           "W1R7 편집 기록은 남기고 새 파일 역할만 초기화")
     pool("set_role", name=name, ref_role="pose_guide")
+    for smart in (False, True):
+        rows = bd.refs_state(root, smart_refs=smart)["all_files"]
+        check(next(f["origin"] for f in rows if f["name"] == name) == "studio", f"W1R9 저장한 파일은 역할이 있어도 Studio 출처 {smart}")
     h = bd.ref_link(root, rev(), "hold", {"crop_id": cid, "name": name}, smart_refs=True)["held"]
     check(role(rf.HELD_DIR + "/" + h) == "pose_guide", "W1R7 연결 파일 보류")
     bd.ref_link(root, rev(), "restore", {"crop_id": cid, "name": h}, smart_refs=True)
@@ -71015,6 +71074,23 @@ def _w1ar_preserve(dp, root, folder):
     pool("set_role", name=aux, ref_role="design")
     check(all("ref_role" not in rec for key, rec in rf.load_refs(root)["files"].items() if rf.ref_key(key) == rf.ref_key(aux)),
           "W1R7 표기가 다른 중복 역할 기록 없이 초기화")
+
+    other = store.load_manifest(root)["crops"][1]
+    for position, desc in (("main", None), ("aux", "legacy")):
+        filename = rf.ref_file_name(other["name"], position, desc)
+        old_key, original = filename.upper(), {"tag": "old"}
+        rf.update_refs(root, lambda d: d["files"].update({old_key: original}), expect_rev=rev())
+        saved = save(crop_id=other["id"], role=position, desc=desc)
+        files = rf.load_refs(root)["files"]
+        record = files.get(filename, {})
+        check(saved["file"] == filename and record.get("for") == other["id"] and record.get("size") == saved["size"]
+              and record.get("cut", {}).get("steps") == [cut["req"]] and "ref_role" not in record,
+              f"W1R10 역할 없는 기록을 다시 저장하면 저장 이름에 새 기록 {position}")
+        if position == "main":
+            check(saved["held"] == filename and old_key not in files and files.get(rf.HELD_DIR + "/" + filename) == original,
+                  "W1R10 원본 파일이 있으면 옛 기록은 보류 파일로 이동")
+        else:
+            check(saved["held"] is None and files.get(old_key) == original, "W1R10 원본 파일만 없으면 다른 대소문자의 옛 기록 보존")
 
     saved = save(desc="pool")
     n = saved["file"]
@@ -71112,6 +71188,7 @@ def wave1a_refs_unit():
         _w1ar_schema(dp.refs, folder)
         _w1ar_edits(dp, root, apply)
         _w1ar_preserve(dp, root, folder)
+        _w1ar_ps_role(dp, out / "ps")
         asyncio.run(_w1ar_routes(dp, root, socket=False))
         asyncio.run(_w1ar_routes(dp, root, socket=True))
 
