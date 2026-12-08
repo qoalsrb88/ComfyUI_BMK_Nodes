@@ -170,6 +170,9 @@ PERSPECTIVE_MIN_AREA = 0.02
 PERSPECTIVE_IDENTITY = [[0, 0], [1, 0], [1, 1], [0, 1]]
 MAX_LINK_FILES = 64     # 크롭당 연결 파일 — seed(이름 매칭)를 자르지 않을 만큼(10/16 결정, 넘으면 seed_link)
 MAX_SHEETS = 8
+# Wave 1 묶음 1-A(D718): 레퍼런스 파일의 역할. refs.json files[<이름>].ref_role 에 적고, 기본값 "design" 은 적지 않는다.
+REF_ROLES = ("design", "style", "pose_guide")
+REF_ROLE_DEFAULT = "design"
 FIX_WHY = ("edit", "rename", "fix", "none")
 DESC_MAX = 24
 TRIM_PAD = 8
@@ -273,6 +276,20 @@ def _check_record_key(key: Any) -> str:
 def ref_key(name: str) -> str:
     """이름 비교 키: NFC · 역슬래시 → '/' · casefold. explicit_refs 의 키이고, 같은 파일을 가리키는지 볼 때 양쪽에 쓴다."""
     return unicodedata.normalize("NFC", str(name)).replace("\\", "/").casefold()
+
+
+def ref_role_of(doc: Any, name: str) -> str:
+    """refs.json 문서(doc — 없으면 None)에서 그 파일(refs_dir 기준 이름 — "_보류/<이름>" 포함)의 역할. 기록이 없거나 값이
+    REF_ROLES 밖이면 기본 "design". 키는 그대로 먼저, 없으면 ref_key 로 찾는다(기록 키와 디스크 이름의 대소문자·NFC 가 달라도)."""
+    files = doc.get("files") if isinstance(doc, dict) else None
+    if not isinstance(files, dict):
+        return REF_ROLE_DEFAULT
+    rec = files.get(name)
+    if rec is None:
+        k = ref_key(name)
+        rec = next((v for f, v in files.items() if ref_key(f) == k), None)
+    role = rec.get("ref_role") if isinstance(rec, dict) else None
+    return role if isinstance(role, str) and role in REF_ROLES else REF_ROLE_DEFAULT
 
 
 def norm_refs_dir(path: Any) -> str:

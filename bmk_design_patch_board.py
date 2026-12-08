@@ -399,11 +399,12 @@ LOCAL_CAPS = {"jobs": False, "export_download": False, "sam3": True, "local_qwen
               "path_input": True, "ps_mask": True, "agent_approve": True, "ui_default": "v1"}
 # UX v2 기능 플래그(V2-A D490). 로컬판은 모두 false — 서버 모드의 GET /env 가 열린 것만 true 로 바꾼다.
 V2_CAPS = ("ui_v2", "v2_spec_edit", "v2_forge_prompt", "v2_auto_prepare", "v2_crop_model", "v2_postprocess", "v2_psd_reimport",
-           "v2_mask_stack", "v2_project_home")
+           "v2_mask_stack", "v2_project_home", "v2_smart_refs")
 LOCAL_CAPS.update({name: False for name in V2_CAPS})
 MASK_STACK_ENABLED = web.AppKey("bmk_dp_mask_stack", bool)
 DEFAULT_UI = web.AppKey("bmk_dp_default_ui", str)
 PROJECT_HOME_ENABLED = web.AppKey("bmk_dp_project_home", bool)
+SMART_REFS_ENABLED = web.AppKey("bmk_dp_smart_refs", bool)  # Wave 1 묶음 1-A(D712) — 다중 레퍼런스 전송·역할 태그의 쓰기 op 와 GET /refs 의 추가 키
 _SCOPE: contextvars.ContextVar = contextvars.ContextVar("bmk_dp_scope", default=None)
 _ENV_PROVIDER: list = []           # set_env_provider — 서버 모드의 GET /env 본문을 만드는 함수(request → dict)
 _SCOPE_ROOTS: dict = {}            # 정규화한 계정 프로젝트 폴더 → (mtime_ns, {key: root}), 최근 256개
@@ -8163,6 +8164,12 @@ def _project_summary(root: str) -> dict:
 
 def _project_home_enabled(request) -> bool:
     return server_mode() and app_setting(request, PROJECT_HOME_ENABLED, False) is True
+
+
+def _smart_refs_enabled(request) -> bool:
+    """Wave 1 묶음 1-A(D712): 켜졌을 때만 새 쓰기 op(set_role · set_send_all · add 의 send_all)를 받고 GET /refs 에 새 키를 싣는다.
+    저장된 send_all·ref_role 을 반영·생성에 쓰는 길은 이 값을 보지 않는다(켰다 꺼도 계속 쓰인다). 로컬판은 늘 꺼짐."""
+    return server_mode() and app_setting(request, SMART_REFS_ENABLED, False) is True
 
 
 _PROJECT_TITLES = {}

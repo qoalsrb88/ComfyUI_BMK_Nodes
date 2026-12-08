@@ -70326,6 +70326,87 @@ def kv1_c_unit():
         expect_raises(lambda: pl.validate_section("prepare", _v2b_args(pl, new_name, quality="high")), "KC10 로컬판은 4.6 을 거절", contains="Forge 서버")
 
 
+# ══════════════════════════════════════════════════════════════════════
+# UX v2 Wave 1 묶음 1-A (STUDIO_UX_V2_SMART_REFS_SPEC §3 — 다중 레퍼런스 전송 · 역할 태그 · --only 이름 = 묶음)
+#   wave1a_core_unit       감독관 — 플래그 v2_smart_refs · 역할 상수 · ref_role_of
+#   wave1a_invariant_unit  갈래 I — 새 기능을 쓰지 않은 프로젝트의 바이트 불변(D747 — 구현 전 판 d47a9f6 의 다이제스트)
+#   wave1a_refs_unit       갈래 R — refs.json 검증 · refs_sig · Import 기록 · GET /refs · 쓰기 op(D716–D720 · §3.2)
+#   wave1a_prompt_unit     갈래 P — 다중 전송 · 역할 범례 · 해시 셋 분리 · GET /spec · 작성기(D721–D726)
+# 갈래마다 자기 묶음만 고친다(다른 갈래의 묶음·도우미는 건드리지 않는다). 도우미 이름은 _w1a<갈래 글자>_ 로 시작한다.
+# ══════════════════════════════════════════════════════════════════════
+def wave1a_core_unit():
+    """Wave 1 묶음 1-A 공용 자리(명세 D712·D718) — 플래그 v2_smart_refs(기본 꺼짐 · 설정 검사 · env · 로컬판 false) ·
+    역할 상수 · ref_role_of. --quick 포함."""
+    section("Wave 1 묶음 1-A — 공용 자리 (wave1a_core_unit)")
+    from tempfile import mkdtemp
+    from aiohttp.test_utils import TestClient, TestServer
+
+    dp = _dp_package()
+    bd, drefs = dp.board, importlib.import_module("_bmk_dp_pkg.bmk_design_patch_refs")
+    srv = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_server")
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="wave1a_core_", dir=OUT_ROOT.resolve()))
+
+    check(bd.V2_CAPS[-1] == "v2_smart_refs" and bd.LOCAL_CAPS["v2_smart_refs"] is False, "W1C1 플래그는 V2_CAPS 맨 뒤 · 로컬판 false")
+    check(srv.ServerConfig(str(out / "d0")).smart_refs is False, "W1C1 설정 기본값 꺼짐")
+    for invalid in (1, 0, None, "true", "1"):
+        expect_raises(lambda: srv.make_app(srv.ServerConfig(str(out / "bad"), dev_handoff=True, smart_refs=invalid)),
+                      f"W1C1 smart_refs 설정 거절 {invalid!r}", contains="smart_refs 는 true 또는 false 여야 합니다")
+
+    async def run():
+        for flag in (False, True):
+            app = srv.make_app(srv.ServerConfig(str(out / f"data_{int(flag)}"), dev_handoff=True, smart_refs=flag))
+            async with TestClient(TestServer(app)) as client:
+                caps = (await (await client.get(bd.API + "/env")).json())["caps"]
+                check(caps["v2_smart_refs"] is flag and app[bd.SMART_REFS_ENABLED] is flag, f"W1C2 env 의 v2_smart_refs = 설정값 {flag}")
+                check(all(caps[n] is False for n in bd.V2_CAPS if n not in ("ui_v2", "v2_spec_edit", "v2_auto_prepare", "v2_smart_refs")),
+                      f"W1C2 다른 v2 플래그는 이 설정에 묶이지 않음 {flag}")
+
+    old_mode = os.environ.get(bd.SERVER_ENV)
+    try:
+        asyncio.run(run())
+    finally:
+        bd.set_server_mode(old_mode == "1")
+
+    check(drefs.REF_ROLES == ("design", "style", "pose_guide") and drefs.REF_ROLE_DEFAULT == "design", "W1C3 역할 상수")
+    doc = {"files": {"a.png": {"ref_role": "style"}, "B.PNG": {"ref_role": "pose_guide", "for": "c1"}, "c.png": {"for": "c1"},
+                     "d.png": {"ref_role": "nope"}, "e.png": {"ref_role": 3}, "_보류/h.png": {"ref_role": "style"}, "f.png": "x"}}
+    got = [drefs.ref_role_of(doc, n) for n in ("a.png", "b.png", "c.png", "d.png", "e.png", "_보류/h.png", "f.png", "none.png")]
+    check(got == ["style", "pose_guide", "design", "design", "design", "style", "design", "design"], f"W1C3 ref_role_of: {got}")
+    check([drefs.ref_role_of(d, "a.png") for d in (None, {}, {"files": None}, {"files": []}, "x")] == ["design"] * 5,
+          "W1C3 ref_role_of — 문서가 없거나 꼴이 달라도 기본값")
+
+
+# ── 갈래 I ────────────────────────────────────────────────────────────
+# (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 I 의 자리: 기준 다이제스트 상수 · 도우미 _w1ai_* · wave1a_invariant_unit)
+# ──────────────────────────────────────────────────────────────────────
+def wave1a_invariant_unit():
+    """Wave 1 묶음 1-A 불변(명세 D747) — 구현 전 판의 다이제스트를 박아 둔 시험이다(갈래 R·P 의 완료 조건 · 갈래 R·P 는 이 묶음을
+    고치지 않는다). --quick 포함."""
+    section("Wave 1 묶음 1-A — 새 기능을 쓰지 않은 프로젝트의 불변 (wave1a_invariant_unit)")
+
+
+# ── 갈래 R ────────────────────────────────────────────────────────────
+# (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 R 의 자리: 도우미 _w1ar_* · wave1a_refs_unit)
+# ──────────────────────────────────────────────────────────────────────
+def wave1a_refs_unit():
+    """Wave 1 묶음 1-A 갈래 R(명세 D716–D720 · §3.2 ①–③) — refs.json 의 send_all·ref_role 검증 · refs_sig · Import 기록 ·
+    GET /refs 의 status 와 새 키 · 쓰기 op 셋 · 역할 보존. --quick 포함."""
+    section("Wave 1 묶음 1-A — 레퍼런스 데이터·라우트 (wave1a_refs_unit)")
+
+
+# ── 갈래 P ────────────────────────────────────────────────────────────
+# (이 줄 아래 ~ 묶음 끝 표지 위 = 갈래 P 의 자리: 도우미 _w1ap_* · wave1a_prompt_unit)
+# ──────────────────────────────────────────────────────────────────────
+def wave1a_prompt_unit():
+    """Wave 1 묶음 1-A 갈래 P(명세 D721–D726 · §3.2 ④) — 다중 레퍼런스 전송 · 역할 범례 후처리(본문·템플릿) · 해시 셋 분리 ·
+    GET /spec 의 조건부 키 · 픽셀 중복 사전 차단 · 작성기 글. --quick 포함."""
+    section("Wave 1 묶음 1-A — 프롬프트·작성 (wave1a_prompt_unit)")
+
+
+# ── Wave 1 묶음 1-A 끝 ────────────────────────────────────────────────
+
+
 def forge_models_unit():
     """Forge 2단계 공용 — 모델 표(bmk_design_patch_models)·생성 조건 키의 선택 재료 opts·응답 정본의 모델 절. 명세
     _proto/STUDIO_FORGE_MODELS_SPEC.md §3.1–§3.3. --quick 포함."""
@@ -81740,6 +81821,14 @@ if __name__ == "__main__":
         kv1_b_unit()
     if want("kv1_c_unit"):
         kv1_c_unit()
+    if want("wave1a_core_unit"):
+        wave1a_core_unit()
+    if want("wave1a_invariant_unit"):
+        wave1a_invariant_unit()
+    if want("wave1a_refs_unit"):
+        wave1a_refs_unit()
+    if want("wave1a_prompt_unit"):
+        wave1a_prompt_unit()
     if want("ux_v2c_post_pixels_unit"):
         ux_v2c_post_pixels_unit()
     if want("ux_v2c_post_unit"):

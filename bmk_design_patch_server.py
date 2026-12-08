@@ -113,6 +113,8 @@ def _validate_config(config):
         raise ValueError("default_ui 는 v1 또는 v2 여야 합니다")
     if type(config.project_home) is not bool:  # 라우트 등록(참·거짓)과 목록 쪽 판정(is True)이 갈리지 않게
         raise ValueError("project_home 은 true 또는 false 여야 합니다")
+    if type(config.smart_refs) is not bool:  # 쓰기 op 판정(is True)과 env 의 값이 갈리지 않게
+        raise ValueError("smart_refs 는 true 또는 false 여야 합니다")
     origin = _origin(config.public_origin) if config.public_origin else None
     if config.cookie_samesite not in ("Lax", "Strict", "None"):
         raise ValueError("cookie_samesite 는 Lax·Strict·None 중 하나여야 합니다")
@@ -654,6 +656,7 @@ class ServerConfig:
     postprocess: bool = False                  # 새 화면이 후보정 계약에 맞춘 뒤 켠다.
     default_ui: str = "v1"                     # ui 쿼리가 없을 때 주는 화면("v1"·"v2"). v2 여도 화면 파일이 없으면 v1 을 준다.
     project_home: bool = False
+    smart_refs: bool = False                   # 새 화면이 다중 레퍼런스·역할 계약(Wave 1 묶음 1-A)에 맞춘 뒤 켠다. 꺼도 저장된 값은 계속 쓰인다.
 
 
 class DevVerifier:
@@ -859,6 +862,8 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
             result["caps"]["v2_project_home"] = board.app_setting(request, board.PROJECT_HOME_ENABLED, config.project_home) is True
             result["caps"]["v2_mask_stack"] = config.mask_stack
             result["caps"]["v2_postprocess"] = config.postprocess and result["backend"] == "forge"
+            # 쓰기 op·GET /refs 의 판정(board._smart_refs_enabled)과 같은 값: 요청이 속한 앱의 설정
+            result["caps"]["v2_smart_refs"] = board.app_setting(request, board.SMART_REFS_ENABLED, config.smart_refs) is True
             if accounts is not None:
                 result["caps"]["v2_forge_prompt"] = result["backend"] == "forge"
                 result["caps"].update(forge_import=bool(forge_routes), forge_save=bool(forge_routes))
@@ -1080,6 +1085,7 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
             crop_routes = cropgen.routes()
         app[board.MASK_STACK_ENABLED] = config.mask_stack
         app[board.PROJECT_HOME_ENABLED] = config.project_home
+        app[board.SMART_REFS_ENABLED] = config.smart_refs
         home_routes = ()
         if config.project_home:
             try:
@@ -1208,6 +1214,7 @@ def main(argv=None) -> int:
     parser.add_argument("--assist-model")
     parser.add_argument("--crop-model", action="store_true")
     parser.add_argument("--project-home", action="store_true")
+    parser.add_argument("--smart-refs", action="store_true")
     parser.add_argument("--mask-stack", action="store_true")
     parser.add_argument("--postprocess", action="store_true")
     parser.add_argument("--default-ui", choices=("v1", "v2"), default="v1")
@@ -1247,7 +1254,7 @@ def main(argv=None) -> int:
                           dev_handoff=args.dev_handoff, dev_parent_port=args.dev_parent_port,
                           cookie_samesite=args.cookie_samesite, workers=args.workers, trusted_proxies=tuple(args.trusted_proxy),
                           forge=forge_config, assist_model=args.assist_model, crop_model=args.crop_model,
-                          project_home=args.project_home,
+                          project_home=args.project_home, smart_refs=args.smart_refs,
                           mask_stack=args.mask_stack, postprocess=args.postprocess, default_ui=args.default_ui)
     try:
         config = _validate_config(config)

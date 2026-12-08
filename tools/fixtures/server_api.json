@@ -59,7 +59,8 @@
         "v2_postprocess": false,
         "v2_psd_reimport": false,
         "v2_mask_stack": false,
-        "v2_project_home": false
+        "v2_project_home": false,
+        "v2_smart_refs": false
       }
     }
   },
@@ -94,7 +95,8 @@
         "v2_postprocess": false,
         "v2_psd_reimport": false,
         "v2_mask_stack": false,
-        "v2_project_home": false
+        "v2_project_home": false,
+        "v2_smart_refs": false
       },
       "backend": "mock"
     }
@@ -127,7 +129,8 @@
         "v2_postprocess": false,
         "v2_psd_reimport": false,
         "v2_mask_stack": false,
-        "v2_project_home": false
+        "v2_project_home": false,
+        "v2_smart_refs": false
       },
       "backend": "mock"
     }
@@ -415,6 +418,7 @@
         "v2_psd_reimport": false,
         "v2_mask_stack": false,
         "v2_project_home": false,
+        "v2_smart_refs": false,
         "forge_import": true,
         "forge_save": true
       },
