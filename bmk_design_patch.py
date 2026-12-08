@@ -2121,6 +2121,7 @@ class BMKDesignPatchPrepare:
                     sha_of[_abs(root, rel)], rel_of[_abs(root, rel)] = store.pixel_sha(rgb), rel
                     spec[key] = _abs(root, rel)
             ref_thumbs = []
+            flat_paths = {}
             for t in spec["targets"]:
                 flat = []
                 for r in t.get("refs") or []:
@@ -2131,6 +2132,7 @@ class BMKDesignPatchPrepare:
                     rel = store.save_png_ca(root, "inputs", rgb)
                     ap = _abs(root, rel)
                     sha_of[ap], rel_of[ap] = store.pixel_sha(rgb), rel
+                    flat_paths[r] = ap
                     flat.append(ap)
                     if ap not in [x[0] for x in ref_thumbs]:
                         ref_thumbs.append((ap, rgb))
@@ -2139,6 +2141,11 @@ class BMKDesignPatchPrepare:
                     spec["warnings"].append(f"{t['id']}: 레퍼런스 파일을 읽지 못해 self_restore 로 바꿈")
                     t["mode"] = "self_restore"
                     dprompt.normalize_guide_keys(t)  # 모드가 바뀌었으니 다시 — self_restore 는 가이드를 올리지 않는다
+            if "ref_roles" in spec:
+                old_roles = spec.pop("ref_roles")
+                flat_roles = {ap: old_roles[r] for r, ap in flat_paths.items() if r in old_roles}
+                if flat_roles:
+                    spec["ref_roles"] = flat_roles
             probs = dprompt.validate_spec(spec)
             x0, y0, x1, y1 = crop["rect"]
             if models.is_forge_only(crop_model):
@@ -2149,7 +2156,10 @@ class BMKDesignPatchPrepare:
                 W, H, sinfo = store.gpt_output_size(x1 - x0, y1 - y0, size_rule)
             opts = models.job_opts(crop_model, eff["opts"], src=(x1 - x0, y1 - y0))
             rendered_body = None
-            if v2 is not None:
+            blocked_why = None
+            if crop.get("refs_send_all") is True:
+                blocked_why = dprompt.send_all_problem(flat_paths, pixel_shas={r: sha_of[p] for r, p in flat_paths.items()})
+            if not blocked_why and v2 is not None:
                 state = dprompt.v2_state(v2, crop_model, input_roles, len(dprompt.render(spec)["images"]))
                 if state["state"] == "body" and dprompt.v2_layout(spec) != input_layout:
                     # 그림 수가 같아도 자리마다 맡은 역할이 달라졌으면(한쪽이 갈라지고 다른 쪽이 합쳐짐) 글의 @imageN 이 다른 그림이다
@@ -2160,11 +2170,13 @@ class BMKDesignPatchPrepare:
                     except ValueError as exc:
                         state = {"state": "blocked", "why": str(exc)}
                 if state["state"] == "blocked":
-                    blocked_crops += 1
-                    warn_lines.append(f"  {crop['id']} {crop['name']}: 작업 없음 - {state['why']}")
-                    tiles.append(_label_tile([_fit(canvas_rgb, _THUMB)], [_ascii(crop["id"]), "0 jobs: prompt not ready"],
-                                             (255, 140, 120)))
-                    continue
+                    blocked_why = state["why"]
+            if blocked_why:
+                blocked_crops += 1
+                warn_lines.append(f"  {crop['id']} {crop['name']}: 작업 없음 - {blocked_why}")
+                tiles.append(_label_tile([_fit(canvas_rgb, _THUMB)], [_ascii(crop["id"]), "0 jobs: prompt not ready"],
+                                         (255, 140, 120)))
+                continue
             if rendered_body is None:
                 template = dprompt.TEMPLATE_VERSION
                 chosen = dprompt.select_variants(dprompt.variants(spec), variants)
@@ -2174,6 +2186,9 @@ class BMKDesignPatchPrepare:
                 body_crops += 1
             crop_jobs, seen_prompts = [], {}
             for vname, v in chosen.items():
+                for warning in v.get("warnings", []):
+                    if warning not in spec["warnings"]:
+                        spec["warnings"].append(warning)
                 same = seen_prompts.get((v["prompt"], tuple(v["images"])))
                 if same:  # 예: detail 에 ';' 가 없으면 V4 체크리스트 = V1 → 같은 요청을 두 번 과금하지 않게
                     n_dup += 1
