@@ -656,7 +656,10 @@ window.DPV2Inspector = (() => {
           listEl.append(buildFailureRowEl(f, rowOpts));
         });
         if (restRows.length) {
-          const moreLabel = `이전 실패 ${restRows.length}건 더 보기${anyHiddenBilled ? " (사용량이 잡혔을 수 있음 포함)" : ""}`;
+          const moreHints = [];
+          if (anyHiddenBilled) moreHints.push("사용량이 잡혔을 수 있음");
+          if (anyHiddenNonRetry) moreHints.push("재시도 비권장 포함");
+          const moreLabel = `이전 실패 ${restRows.length}건 더 보기${moreHints.length ? ` (${moreHints.join(" · ")})` : ""}`;
           listEl.append(buildFailureMoreDetails(
             `single:${entry.patch.id}`,
             moreLabel,
@@ -3243,16 +3246,9 @@ window.DPV2Inspector = (() => {
     try {
       const quickRes = await Store.awaitPendingQuickSpecs();
       const failedQuickIds = new Set((quickRes && Array.isArray(quickRes.failedCropIds)) ? quickRes.failedCropIds : []);
-      // Codex #2: 진행 중인 레퍼런스 쓰기·재조회(/refs)가 완료된 뒤 최신 실패 대상을 확인한다
-      if (typeof Store.ensureFreshRefsAfterWrite === "function") {
-        const refsFresh = await Store.ensureFreshRefsAfterWrite();
-        if (!refsFresh) {
-          Store.toast("최신 레퍼런스 상태를 읽지 못했습니다 — 잠시 후 다시 눌러 주세요.", "err");
-          return { ok: false, reason: "refs_stale" };
-        }
-      }
 
-      const resolveTargets = () => initialIds
+      const resolveTargets = (allowedIds = null) => initialIds
+        .filter((id) => !allowedIds || allowedIds.has(id))
         .map((id) => Store.getPatch(id))
         .filter((p) => p && Array.isArray(p.failures) && p.failures.some((x) => x && typeof x === "object"));
 
@@ -3278,15 +3274,42 @@ window.DPV2Inspector = (() => {
         return { ok: true };
       };
 
-      const fresh1 = await loadFreshPlan();
-      if (!fresh1.ok) return { ok: false, reason: fresh1.reason };
+      // Codex #2 (BL-46·BL-53): 레퍼런스 쓰기(/refs)와 최신 계획 조회 사이 경합이 없도록
+      // 계획 조회 전후의 refsWriteEpoch 를 비교해 도중 시작된 레퍼런스 쓰기까지 대기·재동기화한다
+      const syncRefsAndPlan = async (allowedIds = null) => {
+        for (let round = 0; round < 3; round += 1) {
+          if (typeof Store.ensureFreshRefsAfterWrite === "function") {
+            const refsFresh = await Store.ensureFreshRefsAfterWrite();
+            if (!refsFresh) {
+              Store.toast("최신 레퍼런스 상태를 읽지 못했습니다 — 잠시 후 다시 눌러 주세요.", "err");
+              return { ok: false, reason: "refs_stale" };
+            }
+          }
+          const epochBefore = typeof Store.getRefsWriteEpoch === "function" ? Store.getRefsWriteEpoch() : 0;
+          const fresh = await loadFreshPlan();
+          if (!fresh.ok) return { ok: false, reason: fresh.reason };
+          const epochAfter = typeof Store.getRefsWriteEpoch === "function" ? Store.getRefsWriteEpoch() : 0;
+          const refBusyNow = typeof Store.hasActiveRefWrite === "function" ? Store.hasActiveRefWrite() : false;
+          if (epochAfter === epochBefore && !refBusyNow) {
+            return { ok: true, targets: resolveTargets(allowedIds) };
+          }
+        }
+        Store.toast("레퍼런스 변경이 진행 중입니다 — 완료된 뒤 다시 시도해 주세요.", "err");
+        return { ok: false, reason: "refs_stale" };
+      };
 
-      let validTargets = resolveTargets();
+      const sync1 = await syncRefsAndPlan(null);
+      if (!sync1.ok) return { ok: false, reason: sync1.reason };
+
+      let validTargets = sync1.targets;
       if (!validTargets.length) {
         Store.emit("state");
         Store.toast("다시 보낼 실패 요청이 없습니다 — 최신 상태로 갱신했습니다.");
         return { ok: false, reason: "nothing_to_approve" };
       }
+      // Codex #3 (BL-53): 1차 확인 시점의 실패 영역 집합을 고정해 확인창 대기 중 타 영역이 몰래 재진입하는 경로를 차단한다
+      const confirmedIds = new Set(validTargets.map((p) => p.id));
+
       const failedQuickTargets = validTargets.filter((p) => failedQuickIds.has(p.id) && !p.meta.needsApplyForSpec);
       if (failedQuickTargets.length) {
         const names = failedQuickTargets.map((p) => p.name).join(", ");
@@ -3320,16 +3343,9 @@ window.DPV2Inspector = (() => {
           Store.toast("생성이 이미 실행 중입니다 — 끝난 뒤 다시 시도해 주세요.", "err");
           return { ok: false, reason: "running" };
         }
-        if (typeof Store.ensureFreshRefsAfterWrite === "function") {
-          const refsFreshAfter = await Store.ensureFreshRefsAfterWrite();
-          if (!refsFreshAfter) {
-            Store.toast("최신 레퍼런스 상태를 읽지 못했습니다 — 잠시 후 다시 눌러 주세요.", "err");
-            return { ok: false, reason: "refs_stale" };
-          }
-        }
-        const fresh2 = await loadFreshPlan();
-        if (!fresh2.ok) return { ok: false, reason: fresh2.reason };
-        validTargets = resolveTargets();
+        const sync2 = await syncRefsAndPlan(confirmedIds);
+        if (!sync2.ok) return { ok: false, reason: sync2.reason };
+        validTargets = sync2.targets;
         if (!validTargets.length) {
           Store.emit("state");
           Store.toast("다시 보낼 실패 요청이 없습니다 — 최신 상태로 갱신했습니다.");
@@ -3346,8 +3362,9 @@ window.DPV2Inspector = (() => {
       if (res && res.ok) {
         Store.toast("선택한 영역의 재시도·생성 요청을 보냈습니다.", "ok");
         await Store.refreshAll(true);
-        if (Store.state.planBusyRetry && !(Store.state.S && Store.state.S.running)) {
-          if (typeof Store.loadPlanOnly === "function") await Store.loadPlanOnly({ resetRetry: true });
+        if (Store.state.planBusyRetry && !(Store.state.S && Store.state.S.running)
+            && (Store.state.planBusyRetryCount || 0) < 3) {
+          if (typeof Store.loadPlanOnly === "function") await Store.loadPlanOnly({ countRetry: true });
           else await Store.loadPipelineAndPlan();
           Store.emit("state");
         }
