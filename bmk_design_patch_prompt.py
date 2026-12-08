@@ -406,6 +406,29 @@ def _after_legend(rendered):
     return rendered["prompt"][len(prefix):]
 
 
+def _mark_user_image_numbers(spec):
+    """번호를 옮길 스펙 사본에서 사용자 글의 숫자만 잠시 표시한다. 경로는 그림 순서의 키이므로 보존한다."""
+    import json
+    source = json.dumps(spec, ensure_ascii=False, default=str)
+    used = set(source)
+    private_ranges = ((0xE000, 0xF900), (0xF0000, 0xFFFFE), (0x100000, 0x10FFFE))
+    marker = next((chr(n) for start, stop in private_ranges for n in range(start, stop) if chr(n) not in used), "\ue000")
+    while marker in source:  # 사설 영역을 전부 사용한 글도 원문을 보존한다.
+        marker *= 2
+
+    def mark(value):
+        if isinstance(value, str):
+            # 단일 타깃의 이름은 렌더러가 첫 글자를 대문자로 바꿀 수 있다.
+            return re.sub(r"(@image|\b[Ii]mage )(?=\d)", lambda m: m[0] + marker, value)
+        if isinstance(value, dict):
+            return {k: v if k in ("canvas", "guide", "before_paste", "refs") else mark(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value)(mark(v) for v in value)
+        return value
+
+    return mark(spec), marker
+
+
 def apply_role_legend(rendered, ref_roles=None, *, spec=None) -> dict:
     """본문은 범례만, 템플릿(spec 제공)은 디자인 그림만 가리키는 타깃 글까지 조립한다."""
     if not ref_roles:
@@ -431,13 +454,26 @@ def apply_role_legend(rendered, ref_roles=None, *, spec=None) -> dict:
                 warnings.append(f"{t['id']}: 디자인 레퍼런스가 없어(포즈·화풍 그림만 연결) 기본 글을 레퍼런스 없는 꼴로 씁니다"
                                 " — 지시문을 적으면 그 글이 쓰입니다")
             targets.append(t)
-        lean = render({**spec, "targets": targets})
-        tail = _after_legend(lean).partition("\n")[2]
+        lean_spec = {**spec, "targets": targets}
+        lean_images, _ = _plan_images(lean_spec)
         full_numbers = {p: i for i, p in enumerate(rendered["images"], 1)}
-        moved = {str(i): str(full_numbers[p]) for i, p in enumerate(lean["images"], 1) if i != full_numbers[p]}
+        moved = {str(i): str(full_numbers[p]) for i, p in enumerate(lean_images, 1) if i != full_numbers[p]}
+        if moved:
+            lean_spec, marker = _mark_user_image_numbers(lean_spec)
+        tail = _after_legend(render(lean_spec)).partition("\n")[2]
         if moved:
             tail = re.sub(r"(@image|\bImage )(\d+)\b", lambda m: m[1] + moved.get(m[2], m[2]), tail)
-        frame = frame.partition("\n")[0] + "\n" + tail
+            tail = tail.replace(marker, "")
+        canvas, _, full_tail = frame.partition("\n")
+        if full_tail.startswith("Guide: ") and not tail.startswith("Guide: "):
+            # 여기서는 full의 스케치 표시가 모두 빠졌다. 색 이름과 다중 타깃 ID의 줄바꿈도 원래 가이드 문장의 일부다.
+            marks = [t for t in spec["targets"] if t["mode"] == "sketch_guide"]
+            guide_lines = 1 + sum(str(t["guide_color"]).count("\n") for t in marks)
+            if len(targets) > 1:
+                guide_lines += sum(str(t["id"]).count("\n") for t in marks)
+            guide = "\n".join(full_tail.split("\n", guide_lines)[:-1])
+            tail = guide + "\n" + tail
+        frame = canvas + "\n" + tail
         if warnings:
             result["warnings"] = [*spec.get("warnings", []), *warnings]
     result["prompt"] = "\n".join([PROMPT_HEAD, *legend, "", frame])

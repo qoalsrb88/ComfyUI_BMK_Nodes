@@ -2143,7 +2143,14 @@ class BMKDesignPatchPrepare:
                     dprompt.normalize_guide_keys(t)  # 모드가 바뀌었으니 다시 — self_restore 는 가이드를 올리지 않는다
             if "ref_roles" in spec:
                 old_roles = spec.pop("ref_roles")
-                flat_roles = {ap: old_roles[r] for r, ap in flat_paths.items() if r in old_roles}
+                # 한 입력으로 합쳐진 모든 원본의 역할이 일치할 때만 비기본 범례를 쓴다.
+                by_path = {}
+                for r, ap in flat_paths.items():
+                    role = old_roles.get(r)
+                    if ap in by_path and by_path[ap] != role:
+                        role = None
+                    by_path[ap] = role
+                flat_roles = {ap: role for ap, role in by_path.items() if role is not None}
                 if flat_roles:
                     spec["ref_roles"] = flat_roles
             probs = dprompt.validate_spec(spec)

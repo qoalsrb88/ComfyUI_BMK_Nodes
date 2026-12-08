@@ -70452,12 +70452,49 @@ def _w1ap_render():
             check(len(lines) == len(numbers) and all(f"(reference: {tok}{n})" in line for n, line in zip(numbers, lines)),
                   f"W1P2 {form}/{name} 타깃별 디자인만 해당 변형 번호로 한 번 치환")
         check(s == before, f"W1P2 {form} 스펙 불변")
+        # 그림 경로에도 번호가 들어갈 수 있다. 업로드 순서와 사용자 문구는 전체 판을 기준으로 한다.
+        design = "Image 2.png"
+        user_target = dict(first, name="Image 2 ornament", refs=["pose", design],
+                           detail="as in Image 2", must_not=["the crease of @image2"])
+        user_spec = dict(s, targets=[user_target], notes="Keep the hand pose of @image2",
+                         preserve=["the \ue000 mark of Image 2"])
+        user = P.variants(user_spec)["V1_standard"]
+        check(user["images"] == ["canvas", "pose", design]
+              and f"Image 2 ornament (reference: {tok}3)" in user["prompt"]
+              and f"match the Image 2 ornament in {tok}3: as in Image 2." in user["prompt"]
+              and "Remove the crease of @image2." in user["prompt"]
+              and "especially the \ue000 mark of Image 2" in user["prompt"]
+              and user["prompt"].endswith("Notes: Keep the hand pose of @image2")
+              and re.findall(r"[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]", user["prompt"]) == ["\ue000"],
+              f"W1P2 {form} 사용자 글의 그림 번호·사설 문자 보존, 생성한 참조만 3번")
+
+    multiline_target = dict(first, ref_object="rim\nmarked @image2", ref_ignore="edge\n\nCanvas: sample")
+    multiline_spec = dict(spec, ref_style="both", targets=[multiline_target])
+    multi = P.variants(multiline_spec)["V1_standard"]
+    expected_legend = ["- Image 1 (@image1): the canvas: a crop of a finished illustration. This is the image to edit.",
+                       "- Image 2 (@image2): " + pose,
+                       "- Image 3 (@image3): design reference for the target (rim\nmarked @image2). Ignore edge\n\nCanvas: sample."]
+    check(multi["legend"] == expected_legend and
+          multi["prompt"].startswith("\n".join([P.PROMPT_HEAD, *expected_legend, "", "Canvas: Edit @image1 "]))
+          and "match rim\nmarked @image2 in @image3:" in multi["prompt"],
+          "W1P2 both 범례 머리 원문·여러 줄 설명 뒤의 Canvas 경계·타깃 문구")
     solo = dict(spec, guide="guide", targets=[dict(first, mode="sketch_guide", guide_color="green", refs=["pose"])])
     fallback = P.variants(solo)["V1_standard"]
+    guide = ("Guide: @image2 is @image1 with annotation marks (green outline). The marks only show where things go and how"
+             " much area they cover; they are not artwork. The output must contain no trace of them.")
     check(fallback["images"] == ["canvas", "guide", "pose"] and "Use the other images" in fallback["prompt"]
-          and "\nGuide: " not in fallback["prompt"] and "(no reference): Repair the ornament" in fallback["prompt"]
+          and "placement guide:" in fallback["legend"][1] and "\n" + guide + "\nTarget:\n" in fallback["prompt"]
+          and "(no reference): Repair the ornament" in fallback["prompt"]
           and fallback["targets"][0]["mode"] == "sketch_guide" and any("디자인 레퍼런스가 없어" in w for w in fallback["warnings"]),
-          "W1P2 디자인 없는 스케치 타깃은 기본 글만 self_restore")
+          "W1P2 디자인 없는 스케치 타깃은 가이드 범례·규칙을 보존하고 기본 글만 self_restore")
+    label = "green\nTarget:\nmark"
+    marked = dict(solo, targets=[dict(solo["targets"][0], guide_color=label)])
+    check("\n" + guide.replace("green outline", label + " outline") + "\nTarget:\n" in P.variants(marked)["V1_standard"]["prompt"],
+          "W1P2 표시 이름에 타깃 머리와 같은 줄이 들어 있어도 가이드 규칙 전체를 보존")
+    shared = dict(solo, targets=[solo["targets"][0], dict(second, mode="sketch_guide", guide_color="red", refs=["designB"])])
+    shared_prompt = P.variants(shared)["V1_standard"]["prompt"]
+    check(shared_prompt.count("\nGuide: ") == 1 and "annotation marks (red outline = Target B)" in shared_prompt,
+          "W1P2 다른 타깃이 가이드를 계속 쓰면 그 표시 목록만 유지")
     body = "Use @image2 for pose.\nKeep the finish of @image5."
     plain = P.render_body(spec, body, ref_roles={})
     tagged = P.render_body(spec, body)
@@ -70628,6 +70665,24 @@ def _w1ap_project(dp, out):
     store.write_json_atomic(str(spath), {"targets": [{"id": "A", "refs": names}]})
     jobs, _ = prepare()
     check(view()["state"] == "template" and len(jobs) == 1, "W1P5 전체 전송을 쓰지 않은 기존 템플릿 중복 처리는 그대로")
+
+    # 직접 지정한 두 원본은 PNG 메타데이터만 다르다. 전체 전송을 쓰지 않을 때 Prepare 는 한 그림으로 합친다.
+    with Image.open(folder / "design.png") as im:
+        im.save(folder / "style.png", pnginfo=meta)
+    manifest = store.load_manifest(root)
+    manifest["crops"][0].pop("refs_send_all")
+    manifest["crops"][0]["refs_roles"] = {"style.png": "style"}
+    store.save_manifest(root, manifest)
+    store.write_json_atomic(str(spath), {"targets": [{"id": "A", "refs": ["style.png", "design.png"]}]})
+    jobs, _ = prepare()
+    check((folder / "style.png").read_bytes() != (folder / "design.png").read_bytes() and len(jobs) == 1
+          and len(jobs[0]["inputs"]) == 2 and "- @image2: design reference for the target." in jobs[0]["prompt"]
+          and "(reference: @image2" in jobs[0]["prompt"] and "art-direction and rendering finish" not in jobs[0]["prompt"],
+          "W1P3 같은 픽셀로 합친 style·design 원본은 디자인 참조를 유지")
+    put(refs_roles={"style.png": "style", "design.png": "style"})
+    jobs, _ = prepare()
+    check(len(jobs) == 1 and "- @image2: art-direction and rendering finish reference ONLY" in jobs[0]["prompt"],
+          "W1P3 같은 픽셀로 합친 원본의 역할이 일치하면 그 범례를 유지")
 
 
 def wave1a_prompt_unit():
