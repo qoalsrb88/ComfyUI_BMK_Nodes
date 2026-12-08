@@ -2159,7 +2159,7 @@ class BMKDesignPatchPrepare:
                     if ap in by_path and by_path[ap] != role:
                         role = None
                     by_path[ap] = role
-                flat_roles = {ap: role for ap, role in by_path.items() if role is not None}
+                flat_roles = {p: by_path[p] for p in dprompt.ref_only_paths(spec) if by_path.get(p) is not None}
                 if flat_roles:
                     spec["ref_roles"] = flat_roles
             probs = dprompt.validate_spec(spec)

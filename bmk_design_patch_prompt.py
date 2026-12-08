@@ -410,10 +410,8 @@ def _mark_user_image_numbers(spec):
     """번호를 옮길 스펙 사본에서 사용자 글의 숫자만 잠시 표시한다. 경로는 그림 순서의 키이므로 보존한다."""
     import json
     source = json.dumps(spec, ensure_ascii=False, default=str)
-    used = set(source)
-    private_ranges = ((0xE000, 0xF900), (0xF0000, 0xFFFFE), (0x100000, 0x10FFFE))
-    marker = next((chr(n) for start, stop in private_ranges for n in range(start, stop) if chr(n) not in used), "\ue000")
-    while marker in source:  # 사설 영역을 전부 사용한 글도 원문을 보존한다.
+    marker = "␟"  # 목록·dict의 repr 안에서도 그대로 출력되는 문자
+    while marker in source:
         marker *= 2
 
     def mark(value):
@@ -421,19 +419,36 @@ def _mark_user_image_numbers(spec):
             # 단일 타깃의 이름은 렌더러가 첫 글자를 대문자로 바꿀 수 있다.
             return re.sub(r"(@image|\b[Ii]mage )(?=\d)", lambda m: m[0] + marker, value)
         if isinstance(value, dict):
-            return {k: v if k in ("canvas", "guide", "before_paste", "refs") else mark(v) for k, v in value.items()}
+            return {mark(k): mark(v) for k, v in value.items()}
         if isinstance(value, (list, tuple)):
             return type(value)(mark(v) for v in value)
         return value
 
-    return mark(spec), marker
+    def mark_fields(record, skip):
+        return {k: v if k in skip else mark(v) for k, v in record.items()}
+
+    marked = mark_fields(spec, ("canvas", "guide", "before_paste", "ref_roles", "targets"))
+    marked["targets"] = [mark_fields(t, ("refs",)) for t in spec["targets"]]
+    return marked, marker
 
 
-def apply_role_legend(rendered, ref_roles=None, *, spec=None) -> dict:
-    """본문은 범례만, 템플릿(spec 제공)은 디자인 그림만 가리키는 타깃 글까지 조립한다."""
+def ref_only_paths(spec):
+    """실제 업로드에서 레퍼런스 역할만 맡은 그림 경로."""
+    paths, uses = _plan_images(spec)
+    return [p for p in paths if all(kind == "ref" for kind, _ in uses[p])]
+
+
+def apply_role_legend(rendered, ref_roles=None, *, spec=None, legend_only=False) -> dict:
+    """본문은 범례만, 템플릿은 디자인 그림만 가리키는 타깃 글까지 조립한다."""
     if not ref_roles:
         return rendered
-    tagged = {p: role for p in rendered["images"] if isinstance(role := ref_roles.get(p), str) and role in _ROLE_LEGENDS}
+    if spec is not None:
+        paths = ref_only_paths(spec)
+    else:
+        # render 결과만 받은 호출에서는 기준 렌더러의 레퍼런스 범례가 같은 구분을 담고 있다.
+        paths = [p for p, line in zip(rendered["images"], rendered["legend"])
+                 if line.partition(": ")[2].startswith("design reference for ")]
+    tagged = {p: role for p in paths if isinstance(role := ref_roles.get(p), str) and role in _ROLE_LEGENDS}
     if not tagged:
         return rendered
     legend = []
@@ -443,7 +458,7 @@ def apply_role_legend(rendered, ref_roles=None, *, spec=None) -> dict:
         legend.append(line)
     frame = _after_legend(rendered)
     result = {**rendered, "legend": legend}
-    if spec is not None:
+    if spec is not None and not legend_only:
         targets, warnings = [], []
         for target in spec["targets"]:
             refs = [p for p in target.get("refs", []) if p not in tagged]
@@ -1055,7 +1070,9 @@ def render_body(spec: dict, body: str, *, ref_roles=None) -> dict:
     if any(isinstance(x, str) and ("\n" in x or "\r" in x) for x in between):
         raise ValueError("타깃 설명에 줄바꿈이 있어 직접 쓴 프롬프트를 넣을 자리를 정할 수 없습니다 — 타깃 설명을 한 줄로 고쳐 주세요")
     # 본문은 @imageN 으로만 그림을 가리킨다 — 틀도 같은 표기로 맞춘다(실행 설정의 ref_style 이 plain·both 여도. 본문 경로의 글만 달라진다).
-    rendered = apply_role_legend(render({**spec, "ref_style": "at"}), spec.get("ref_roles") if ref_roles is None else ref_roles)
+    body_spec = {**spec, "ref_style": "at"}
+    roles = spec.get("ref_roles") if ref_roles is None else ref_roles
+    rendered = apply_role_legend(render(body_spec), roles, spec=body_spec, legend_only=True)
     lines = rendered["prompt"].split("\n")
     start = next((i for i, line in enumerate(lines) if line in _TARGET_HEADS), None)
     end = next((i for i, line in enumerate(lines) if start is not None and i > start and line.startswith("Preserve: ")), None)
