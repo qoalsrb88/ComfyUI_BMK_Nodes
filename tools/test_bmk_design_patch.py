@@ -70376,6 +70376,136 @@ def wave1a_core_unit():
     check([drefs.ref_role_of(d, "a.png") for d in (None, {}, {"files": None}, {"files": []}, "x")] == ["design"] * 5,
           "W1C3 ref_role_of — 문서가 없거나 꼴이 달라도 기본값")
 
+    token = bd.set_scope(_fj_scope(out))
+    try:
+        with _v2b_env(dp, out):
+            _w1c_end_to_end(dp, out)
+    finally:
+        bd.reset_scope(token)
+
+
+def _w1c_end_to_end(dp, out):
+    """W1C4 통합(갈래 R → 갈래 P): 편집 op 가 refs.json 에 쓴 값이 Import 를 거쳐 매니페스트 → 스펙 → 프롬프트 · GET /spec ·
+    Prepare 작업 · 작성기 글까지 닿고, 기본으로 되돌리면 생성 조건이 처음과 같아진다. 유료 0(Prepare 까지만)."""
+    v2 = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_v2")
+    assist = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_assist")
+    bd, rf, p = dp.board, dp.refs, dp.dprompt
+    handle, root = _fx_project(dp, out, "e2e", [("001_panel | A: panel", [0, 0, 64, 64]), ("002_hat", [64, 0, 128, 64])],
+                               texture(64, 128, 7))
+    folder, psd = Path(root, "refs"), Path(root, "cached.psd")
+    folder.mkdir()
+    psd.write_bytes(b"cached")
+    for i, name in enumerate(["001_panel_t.png", "pose.png", "style.png", "002_hat_t.png"]):
+        Image.new("RGB", (8, 8), (i * 60 + 10, 20, 40)).save(folder / name)
+    args = dict(psd_path=str(psd), crop_group="auto", clean_plate_layer="auto", base_layer="auto", crop_pixels_group="auto",
+                refs_dir=str(folder), glossary_path="")
+    m = store.load_manifest(root)
+    m["source"].update({k: args[k] for k in ("crop_group", "clean_plate_layer", "base_layer", "crop_pixels_group")})
+    m["source"].update(psd=psd.as_posix(), fingerprint=store.file_fingerprint(psd))
+    store.save_manifest(root, m)
+    model = "ideogram-4.5"
+    pargs = _v2b_args(bd.pl, model, variants="V1", ref_style="at")
+    bd.pl.update(root, 0, "prepare", pargs)
+    same = ("prompt", "images", "kinds", "hash")
+
+    def rev():
+        return (rf.load_refs(root) or {}).get("rev")
+
+    def read():
+        m = store.load_manifest(root)
+        crop = m["crops"][0]
+        spec = p.spec_from_manifest(crop, None, str(folder), store.project_glossary(root, m),
+                                    store.load_spec_override(root, crop["id"]))
+        first = next(iter(p.variants(spec).values()))
+        roles = p.v2_roles(spec, root)
+        view = v2.spec_view(root, crop["id"])
+        return {"crop": {k: crop[k] for k in ("refs_auto", "refs_main", "refs_send_all", "refs_roles") if k in crop},
+                "sig": m["source"].get("refs_links"), "prompt": first["prompt"], "images": [os.path.basename(x) for x in first["images"]],
+                "kinds": [k for k, _ in roles], "seen": view["seen"], "view": view,
+                "hash": [p.v2_input_hash(p.v2_of({"_v2": {}}), model, roles, manual=x) for x in (False, True)]}
+
+    def prepare():
+        dp.BMKDesignPatchPrepare().run(handle, **pargs)
+        return [j for j in store.load_manifest(root)["jobs"] if j["crop_id"] == cid]
+
+    dp.BMKDesignPatchImportPSD().run(handle, **args)
+    base = read()
+    cid = store.load_manifest(root)["crops"][0]["id"]
+    base_jobs = prepare()
+    check(base["crop"] == {"refs_auto": ["001_panel_t.png"]} and base["sig"] is None and base["kinds"] == ["ref"]
+          and "send_all" not in base["view"] and len(base_jobs) == 1 and len(base_jobs[0]["inputs"]) == 2, "W1C4 기준 — 새 키·표지 없음")
+
+    # 편집 op(플래그 켠 서버가 받는 꼴) — 반영 전에는 매니페스트·프롬프트·작성 해시가 그대로이고 편집 토큰만 달라진다
+    reply = bd.ref_link(root, rev(), "add", {"crop_id": cid, "name": "pose.png", "send_all": True}, smart_refs=True)
+    bd.ref_link(root, rev(), "add", {"crop_id": cid, "name": "style.png"}, smart_refs=True)
+    bd.ref_pool(root, rev(), "set_role", {"name": "pose.png", "ref_role": "pose_guide"}, smart_refs=True)
+    bd.ref_pool(root, rev(), "set_role", {"name": "style.png", "ref_role": "style"}, smart_refs=True)
+    row = bd.refs_state(root, smart_refs=True)["crops"][0]
+    check(reply["crop"]["send_all"] is True and row["status"] == "pending" and row["send_all"] is True
+          and row["manifest"] == {"refs_auto": ["001_panel_t.png"], "refs_main": None, "send_all": False, "roles": {}}
+          and [(f["name"], f["role"], f["ref_role"]) for f in row["files"]]
+          == [("001_panel_t.png", "main", "design"), ("pose.png", "aux", "pose_guide"), ("style.png", "aux", "style")],
+          "W1C4 편집 뒤 GET /refs 행 — 지금 값과 마지막 Import 값이 따로 보임")
+    pre = read()
+    check({k: pre[k] for k in ("crop", "sig") + same} == {k: base[k] for k in ("crop", "sig") + same} and pre["seen"] != base["seen"],
+          "W1C4 반영 전 — 생성 조건은 그대로 · 편집 토큰만 바뀜")
+    check(any(s.startswith("레퍼런스 미반영(1크롭)") for s in bd._import_pending(root, store.load_manifest(root), bd.pl.defaults(root))),
+          "W1C4 반영 전 — 미반영 안내")
+
+    # Import → 매니페스트 → 스펙 → 프롬프트 · GET /spec · Prepare · 작성기 글
+    dp.BMKDesignPatchImportPSD().run(handle, **args)
+    got = read()
+    check(got["crop"] == {"refs_auto": ["001_panel_t.png", "pose.png", "style.png"], "refs_main": "001_panel_t.png",
+                          "refs_send_all": True, "refs_roles": {"pose.png": "pose_guide", "style.png": "style"}}
+          and got["sig"] == rf.refs_sig(rf.load_refs(root), str(folder)) and got["sig"] is not None,
+          "W1C4 Import — 매니페스트 크롭의 refs_send_all · refs_roles · source.refs_links")
+    lines, below = got["prompt"].split("\n"), got["prompt"].split("\n\n", 1)[1]
+    check(got["images"][1:] == ["001_panel_t.png", "pose.png", "style.png"] and got["kinds"] == ["ref", "ref_pose", "ref_style"]
+          and lines[2] == "- @image2: design reference for the target."
+          and lines[3].startswith("- @image3: pose and structural guide ONLY")
+          and lines[4].startswith("- @image4: art-direction and rendering finish reference ONLY")
+          and "- Panel (reference: @image2): Correct the panel in @image1 to match the panel in @image2" in below
+          and "@image3" not in below and "@image4" not in below,
+          "W1C4 프롬프트 — 역할 범례 · 타깃 글은 디자인 그림만 가리킴")
+    check(below == base["prompt"].split("\n\n", 1)[1], "W1C4 프롬프트 — 범례 아래는 기준 글과 같음")
+    view = got["view"]
+    check(view["state"] == "template" and view["send_all"] is True
+          and [(r["token"], r["role"], r["label"], r.get("ref_role")) for r in view["images"]]
+          == [("@image1", "canvas", "001_panel", None), ("@image2", "ref", "001_panel_t.png", None),
+              ("@image3", "ref", "pose.png", "pose_guide"), ("@image4", "ref", "style.png", "style")],
+          "W1C4 GET /spec — send_all · images[].ref_role(비-기본만)")
+    check(got["hash"][0] != base["hash"][0] and got["hash"][1] != base["hash"][1] and got["seen"] != pre["seen"],
+          "W1C4 그림이 늘면 작성 해시 둘 · 편집 토큰이 달라짐")
+    jobs = prepare()
+    check(len(jobs) == 1 and jobs[0]["prompt"] == got["prompt"]
+          and [i["role"] for i in jobs[0]["inputs"]] == ["canvas", "ref", "ref", "ref"]
+          and jobs[0]["cell_key"] != base_jobs[0]["cell_key"], "W1C4 Prepare — 입력 4장 · 프롬프트 = 변형 글 · 생성 조건 키가 달라짐")
+    row = bd.refs_state(root, smart_refs=True)["crops"][0]
+    off = bd.refs_state(root)["crops"][0]
+    check(row["status"] == "same" and row["manifest"]["send_all"] is True and row["manifest"]["roles"] == got["crop"]["refs_roles"]
+          and "send_all" not in off and off["manifest"] == {"refs_auto": got["crop"]["refs_auto"], "refs_main": "001_panel_t.png"}
+          and off["status"] == "same" and all("ref_role" not in f for f in off["files"]),
+          "W1C4 반영 뒤 — 켠 응답의 manifest 키 · 꺼진 응답에는 새 키 없음(데이터는 그대로 적용)")
+    writer, _image = assist._writer_input(root, view, "detail", "@참조1 을 @참조2 자세에 맞춰")
+    check("Instruction (Korean, from the user): @image2 을 @image3 자세에 맞춰" in writer
+          and "- @image3: a pose and structural guide only" in writer
+          and "- @image4: an art-direction and rendering finish reference only" in writer
+          and "reconstruct occluded costume/equipment parts from the design reference while keeping the guide's pose" in writer,
+          "W1C4 작성기 글 — 역할별 그림 줄 · 포즈+디자인 힌트")
+
+    # 기본으로 되돌리기 — 연결 3장은 남지만(대표만 전송) 생성 조건은 처음과 같다
+    bd.ref_pool(root, rev(), "set_role", {"name": "pose.png", "ref_role": "design"}, smart_refs=True)
+    bd.ref_pool(root, rev(), "set_role", {"name": "style.png", "ref_role": "design"}, smart_refs=True)
+    bd.ref_link(root, rev(), "set_send_all", {"crop_id": cid, "send_all": False}, smart_refs=True)
+    dp.BMKDesignPatchImportPSD().run(handle, **args)
+    back = read()
+    doc = rf.load_refs(root)
+    check(back["crop"] == {"refs_auto": ["001_panel_t.png", "pose.png", "style.png"], "refs_main": "001_panel_t.png"}
+          and doc["files"] == {} and "send_all" not in doc["links"][cid]
+          and {k: back[k] for k in same} == {k: base[k] for k in same}
+          and "send_all" not in back["view"] and prepare()[0]["cell_key"] == base_jobs[0]["cell_key"],
+          "W1C4 되돌림 — 기록·표지가 지워지고 프롬프트·해시·생성 조건 키가 기준과 같음")
+
 
 # ── 갈래 I ────────────────────────────────────────────────────────────
 # (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 I 의 자리: 기준 다이제스트 상수 · 도우미 _w1ai_* · wave1a_invariant_unit)
