@@ -19,8 +19,8 @@ Design Patch(가제 Multi Layer Crop Edit)는 일러스트의 크롭마다 GPT �
     images = 업로드 순서(Image 1 = canvas → guide → before_paste → 타깃 순서 refs, 중복 제거). prompt 의 @imageN 과 1:1.
 - variants(spec) -> {name: variant}
     이름: V1_standard / V2_isolate_<id>(타깃 2개 이상) / V3_freer_shape(ref_correct·fix 타깃이 있을 때) / V4_checklist.
-    variant = 변형 스펙 dict + render 결과 키(prompt / images / legend). 스펙으로 써도(render(v) 는 같은 결과 —
-    렌더러는 이 세 키를 읽지 않음) 렌더 결과로 써도(v["prompt"]) 시제품 variants() 와 같은 문자열이 나온다.
+    variant = 변형 스펙 dict + 렌더 결과 키(prompt / images / legend). 파일 역할이 있으면 apply_role_legend 로
+    각 변형의 범례와 타깃 글을 조립한다. 역할이 없으면 render(v) 와 같은 결과다.
 - variant_specs(spec) -> {name: spec}            렌더 결과 키가 없는 순수 변형 스펙.
 - select_variants(all_variants, wanted) -> dict  "V1,V4" 로 고름(V2 → V2_isolate_* 전부, 없는 변형은 건너뜀).
 - validate_spec(spec) -> list[str]               렌더 전 점검(빈 목록 = 문제 없음). render 는 시제품처럼 검사하지 않는다.
@@ -72,7 +72,8 @@ spec_from_manifest 규칙 (최소 스펙)
 - target: 매니페스트 타깃 dict 하나, 또는 None(크롭의 모든 타깃 → 다중 타깃 스펙).
 - 이름: overrides 타깃 name → target.name_en → store.translate(label, glossary) → label 그대로(+경고).
 - refs: self_restore 면 늘 비운다(스펙·매니페스트에 refs 가 남아 있어도 올리지 않는다). 그 밖에는
-  overrides 타깃 refs → target.refs → crop.refs_auto 에서 1개 선택(+경고):
+  overrides 타깃 refs → target.refs → crop.refs_auto 순서로 고른다. refs_send_all 이 True 면 대표부터 중복 없이
+  refs_auto 전체를 사용한다. 기본값에서는 1장을 고른다(+경고):
   crop.refs_main(Studio S2 가 고정한 대표)이 refs_auto 안이면 그것, 아니면 자동 선택(auto_pick_ref) —
   크롭 이름으로 시작 → `_t` 컷아웃 → 크롭 이름과 공통 접두 길이 → refs_auto 순서.
   refs_dir 가 있으면 상대 경로를 refs_dir 기준으로 합치고, 없는 파일은 경고.
@@ -382,10 +383,116 @@ def variant_specs(spec: dict) -> dict:
 
 def variants(spec: dict) -> dict:
     """{이름: 변형 스펙 + render 결과 키(prompt / images / legend)} — 모듈 docstring 참조."""
-    out = {}
-    for name, s in variant_specs(spec).items():
-        out[name] = {**s, **render(s)}
-    return out
+    return {name: {**s, **apply_role_legend(render(s), s.get("ref_roles"), spec=s)}
+            for name, s in variant_specs(spec).items()}
+
+
+_ROLE_LEGENDS = {
+    "style": "art-direction and rendering finish reference ONLY. Take only line quality, shading, material rendering, "
+             "color mood, and finish; NEVER copy its pose, composition, subject, or layout.",
+    "pose_guide": "pose and structural guide ONLY (3D blocking, sketch, or anatomy crop). Match ONLY pose, perspective, "
+                  "proportions, and anatomical connection; NEVER paste it as an extra person/object or copy its raw untextured shading.",
+}
+_REF_KINDS = {"style": "ref_style", "pose_guide": "ref_pose"}
+
+
+def ref_kind(role):
+    return _REF_KINDS.get(role, "ref")
+
+
+def _after_legend(rendered):
+    # 설명에 줄바꿈이 들어 있어도 render 가 돌려준 전체 범례 바로 뒤에서 끊는다.
+    prefix = "\n".join([PROMPT_HEAD, *rendered["legend"], "", ""])
+    return rendered["prompt"][len(prefix):]
+
+
+def _mark_user_image_numbers(spec):
+    """번호를 옮길 스펙 사본에서 사용자 글의 숫자만 잠시 표시한다. 경로는 그림 순서의 키이므로 보존한다."""
+    import json
+    source = json.dumps(spec, ensure_ascii=False, default=str)
+    marker = "␟"  # 목록·dict의 repr 안에서도 그대로 출력되는 문자
+    while marker in source:
+        marker *= 2
+
+    def mark(value):
+        if isinstance(value, str):
+            # 단일 타깃의 이름은 렌더러가 첫 글자를 대문자로 바꿀 수 있다.
+            return re.sub(r"(@image|\b[Ii]mage )(?=\d)", lambda m: m[0] + marker, value)
+        if isinstance(value, dict):
+            return {mark(k): mark(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value)(mark(v) for v in value)
+        return value
+
+    def mark_fields(record, skip):
+        return {k: v if k in skip else mark(v) for k, v in record.items()}
+
+    marked = mark_fields(spec, ("canvas", "guide", "before_paste", "ref_roles", "targets"))
+    marked["targets"] = [mark_fields(t, ("refs",)) for t in spec["targets"]]
+    return marked, marker
+
+
+def ref_only_paths(spec):
+    """실제 업로드에서 레퍼런스 역할만 맡은 그림 경로."""
+    paths, uses = _plan_images(spec)
+    return [p for p in paths if all(kind == "ref" for kind, _ in uses[p])]
+
+
+def apply_role_legend(rendered, ref_roles=None, *, spec=None, legend_only=False) -> dict:
+    """본문은 범례만, 템플릿은 디자인 그림만 가리키는 타깃 글까지 조립한다."""
+    if not ref_roles:
+        return rendered
+    if spec is not None:
+        paths = ref_only_paths(spec)
+    else:
+        # render 결과만 받은 호출에서는 기준 렌더러의 레퍼런스 범례가 같은 구분을 담고 있다.
+        paths = [p for p, line in zip(rendered["images"], rendered["legend"])
+                 if line.partition(": ")[2].startswith("design reference for ")]
+    tagged = {p: role for p in paths if isinstance(role := ref_roles.get(p), str) and role in _ROLE_LEGENDS}
+    if not tagged:
+        return rendered
+    legend = []
+    for path, line in zip(rendered["images"], rendered["legend"]):
+        if path in tagged:
+            line = line.partition(": ")[0] + ": " + _ROLE_LEGENDS[tagged[path]]
+        legend.append(line)
+    frame = _after_legend(rendered)
+    result = {**rendered, "legend": legend}
+    if spec is not None and not legend_only:
+        targets, warnings = [], []
+        for target in spec["targets"]:
+            refs = [p for p in target.get("refs", []) if p not in tagged]
+            t = {**target, "refs": refs}
+            if t["mode"] in ("ref_correct", "sketch_guide") and not refs:
+                t["mode"] = "self_restore"
+                normalize_guide_keys(t)
+                warnings.append(f"{t['id']}: 디자인 레퍼런스가 없어(포즈·화풍 그림만 연결) 기본 글을 레퍼런스 없는 꼴로 씁니다"
+                                " — 지시문을 적으면 그 글이 쓰입니다")
+            targets.append(t)
+        lean_spec = {**spec, "targets": targets}
+        lean_images, _ = _plan_images(lean_spec)
+        full_numbers = {p: i for i, p in enumerate(rendered["images"], 1)}
+        moved = {str(i): str(full_numbers[p]) for i, p in enumerate(lean_images, 1) if i != full_numbers[p]}
+        if moved:
+            lean_spec, marker = _mark_user_image_numbers(lean_spec)
+        tail = _after_legend(render(lean_spec)).partition("\n")[2]
+        if moved:
+            tail = re.sub(r"(@image|\bImage )(\d+)\b", lambda m: m[1] + moved.get(m[2], m[2]), tail)
+            tail = tail.replace(marker, "")
+        canvas, _, full_tail = frame.partition("\n")
+        if full_tail.startswith("Guide: ") and not tail.startswith("Guide: "):
+            # 여기서는 full의 스케치 표시가 모두 빠졌다. 색 이름과 다중 타깃 ID의 줄바꿈도 원래 가이드 문장의 일부다.
+            marks = [t for t in spec["targets"] if t["mode"] == "sketch_guide"]
+            guide_lines = 1 + sum(str(t["guide_color"]).count("\n") for t in marks)
+            if len(targets) > 1:
+                guide_lines += sum(str(t["id"]).count("\n") for t in marks)
+            guide = "\n".join(full_tail.split("\n", guide_lines)[:-1])
+            tail = guide + "\n" + tail
+        frame = canvas + "\n" + tail
+        if warnings:
+            result["warnings"] = [*spec.get("warnings", []), *warnings]
+    result["prompt"] = "\n".join([PROMPT_HEAD, *legend, "", frame])
+    return result
 
 
 def select_variants(all_variants: dict, wanted) -> dict:
@@ -568,6 +675,14 @@ def spec_from_manifest(crop: dict, target, refs_dir: str, glossary, overrides) -
 
     ov_t = {str(t.get("id")): t for t in ov.get("targets") or [] if isinstance(t, dict)}
     refs_auto = [str(r) for r in crop.get("refs_auto") or [] if r]
+    main = crop.get("refs_main")
+    roles = crop.get("refs_roles")
+    role_paths = {}
+    if isinstance(roles, dict):
+        for name, role in roles.items():
+            if isinstance(name, str) and isinstance(role, str) and role in _ROLE_LEGENDS:
+                path = os.path.join(refs_dir, name) if refs_dir and not os.path.isabs(name) else name
+                role_paths[path] = role
     for t in chosen:
         tid = str(t.get("tid") or t.get("id") or "A")
         o = ov_t.get(tid, {})
@@ -591,6 +706,10 @@ def spec_from_manifest(crop: dict, target, refs_dir: str, glossary, overrides) -
             refs = [str(r) for r in o["refs"] or []]
         elif t.get("refs"):
             refs = [str(r) for r in t["refs"]]
+        elif crop.get("refs_send_all") is True and refs_auto:
+            refs = list(dict.fromkeys(([main] if main in refs_auto else []) + refs_auto))
+            primary = f"(대표 {os.path.basename(main)})" if main in refs_auto else ""
+            warnings.append(f"{tid}: 연결된 레퍼런스 {len(refs)}장을 모두 보냅니다{primary}")
         elif refs_auto and crop.get("refs_main") in refs_auto:
             refs = [crop["refs_main"]]
             warnings.append(f"{tid}: 대표 레퍼런스: {os.path.basename(refs[0])} (Studio 연결, 후보 {len(refs_auto)}개)")
@@ -623,6 +742,9 @@ def spec_from_manifest(crop: dict, target, refs_dir: str, glossary, overrides) -
         normalize_guide_keys(tt)
         spec["targets"].append(tt)
 
+    used_roles = {p: role_paths[p] for t in spec["targets"] for p in t["refs"] if p in role_paths}
+    if used_roles:
+        spec["ref_roles"] = used_roles
     ids = [t["id"] for t in spec["targets"]]
     if len(set(ids)) != len(ids):
         raise ValueError(f"크롭 {crop_name!r}: 타깃 id 가 중복됩니다: {ids}")
@@ -663,6 +785,7 @@ _WIDE = re.compile("[\uff00-\uffef]")  # 전각·반각 꼴 문자 — 영문 �
 # 보이지 않는 서식 문자 + 줄·문단 구분 문자(U+2028·2029 — 줄바꿈으로 보이지만 줄 머리 검사의 줄 경계가 아니다)
 _INVISIBLE = re.compile("[\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff]")
 _FILE_SHA: dict = {}
+_REF_PIXEL_SHA: dict = {}
 
 
 def text_problem(text, limit: int, what: str, *, empty_ok: bool = True) -> str | None:
@@ -774,30 +897,68 @@ def v2_update(overrides, *, purpose=None, user_instruction_ko=None, ai_auto=None
     return out
 
 
-def _file_sha(path: str) -> str:
-    """파일 내용의 sha256(없거나 못 읽으면 "missing"). (경로·크기·수정 시각)이 같으면 기억한 값."""
+def _cached_sha(path, cache, read):
     try:
         st = os.stat(path)
         key = (os.path.normcase(os.path.abspath(path)), st.st_size, st.st_mtime_ns)
-        value = _FILE_SHA.get(key)
+        value = cache.get(key)
         if value is None:
-            import hashlib
-            digest = hashlib.sha256()
-            with open(path, "rb") as f:
-                for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            value = digest.hexdigest()
-            if len(_FILE_SHA) > 4096:  # 다른 스레드가 비워도 이 호출은 지역 값(value)을 돌려준다
-                _FILE_SHA.clear()
-            _FILE_SHA[key] = value
+            value = read(path)
+            if len(cache) > 4096:  # 다른 스레드가 비워도 이 호출은 지역 값(value)을 돌려준다
+                cache.clear()
+            cache[key] = value
         return value
     except OSError:
         return "missing"
 
 
+def _read_file_sha(path):
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _file_sha(path: str) -> str:
+    """파일 내용의 sha256(없거나 못 읽으면 "missing"). (경로·크기·수정 시각)이 같으면 기억한 값."""
+    return _cached_sha(path, _FILE_SHA, _read_file_sha)
+
+
+def _read_ref_pixel_sha(path):
+    try:
+        with Image.open(path) as im:
+            return store.pixel_sha(flatten_ref(im))
+    except (ValueError, SyntaxError, Image.DecompressionBombError):
+        return "missing"
+
+
+DUPLICATE_REF = "같은 레퍼런스 그림이 두 번 연결되어 프롬프트의 그림 번호가 달라집니다 — 겹친 연결을 정리해 주세요"
+DUPLICATE_REF_PIXELS = "같은 내용의 레퍼런스 그림이 두 번 연결되어 있습니다 — 겹친 연결을 정리해 주세요"
+
+
+def send_all_problem(paths, *, pixel_shas=None):
+    """다중 전송의 서로 다른 레퍼런스 파일만 대조한다. Prepare 는 방금 평탄화한 지문을 넘긴다."""
+    paths = list(dict.fromkeys(paths))
+    if len(paths) < 2:
+        return None
+    existing = {p: sha for p in paths if (sha := _file_sha(p)) != "missing"}
+    if len(existing) != len(set(existing.values())):
+        return DUPLICATE_REF
+    seen = set()
+    for p in existing:
+        sha = pixel_shas[p] if pixel_shas is not None else _cached_sha(p, _REF_PIXEL_SHA, _read_ref_pixel_sha)
+        if sha != "missing":
+            if sha in seen:
+                return DUPLICATE_REF_PIXELS
+            seen.add(sha)
+    return None
+
+
 def v2_roles(spec: dict, root: str = "") -> list:
     """레퍼런스 구성 = 크롭(@image1) 뒤에 올라갈 그림들의 [역할, 파일 지문] 목록(업로드 순서 — _plan_images). 역할 = "guide" /
-    "before" / "ref". spec = spec_from_manifest 결과 그대로(평탄화 전 — guide·before_paste 는 root 기준 상대 경로일 수 있다).
+    "before" / "ref" / "ref_style" / "ref_pose". spec = spec_from_manifest 결과 그대로(평탄화 전 — guide·before_paste 는 root 기준 상대 경로일 수 있다).
     크롭 자신은 넣지 않는다(크롭을 조금 옮겨도 쓴 글은 유효하다)."""
     order, roles = _plan_images(spec)
     out = []
@@ -805,6 +966,8 @@ def v2_roles(spec: dict, root: str = "") -> list:
         kind = roles[path][0][0]
         # Prepare 가 여는 파일 그대로: 가이드·붙이기 전은 프로젝트 폴더 기준, 레퍼런스는 스펙의 경로 그대로(레퍼런스 폴더가 붙은 절대 경로)
         full = path if os.path.isabs(path) or kind == "ref" else os.path.join(root, path)
+        if kind == "ref":
+            kind = ref_kind(spec.get("ref_roles", {}).get(path))
         out.append([kind, _file_sha(full)])
     return out
 
@@ -815,9 +978,9 @@ def roles_problem(roles: list, image_count: int | None = None) -> str | None:
     image_count = 실제로 올라갈 그림 수(Prepare 가 평탄화 뒤에 준다): 크롭 1 + 레퍼런스 구성의 수와 다르면 겹치거나 빠진 것이다."""
     if any(sha == "missing" for _, sha in roles):
         return "레퍼런스·가이드 파일이 없어 프롬프트의 그림 번호가 달라집니다 — 레퍼런스 연결을 확인해 주세요"
-    refs = [sha for role, sha in roles if role == "ref"]
+    refs = [sha for role, sha in roles if role == "ref" or role in _REF_KINDS.values()]
     if len(set(refs)) != len(refs):
-        return "같은 레퍼런스 그림이 두 번 연결되어 프롬프트의 그림 번호가 달라집니다 — 겹친 연결을 정리해 주세요"
+        return DUPLICATE_REF
     if image_count is not None and image_count != 1 + len(roles):
         return "올라갈 그림 수가 프롬프트를 쓸 때와 다릅니다(같은 그림이 겹치거나 빠짐) — 레퍼런스 연결을 정리해 주세요"
     return None
@@ -846,15 +1009,18 @@ def v2_images(spec: dict) -> list:
     return [(path, names[roles[path][0][0]]) for path in order]
 
 
-def v2_input_hash(v2: dict, model: str, roles: list, *, manual: bool = False) -> str:
-    """쓴 글이 어떤 입력으로 쓰였는지의 지문(sha256 앞 24자). AI 작성본 = 목적·지시문·생성 모델·레퍼런스 구성·판, 직접 입력 글 =
-    레퍼런스 구성·판(지시문이 바뀌어도 사람이 쓴 글은 유효 — D505). 생성 서버의 지침 개정은 넣지 않는다."""
+def _roles_hash(roles, **fields):
     import hashlib
     import json
-    material = {"v": ASSIST_VERSION, "roles": [[str(r), str(s)] for r, s in roles]}
-    if not manual:
-        material.update(purpose=v2["purpose"], instruction=v2["user_instruction_ko"].strip(), model=str(model))
+    material = {"v": ASSIST_VERSION, "roles": [[str(r), str(s)] for r, s in roles], **fields}
     return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
+
+
+def v2_input_hash(v2: dict, model: str, roles: list, *, manual: bool = False) -> str:
+    """직접 입력 글의 지문에는 그림 순서만, AI 작성본에는 역할·목적·지시문·생성 모델도 담는다."""
+    if manual:
+        return _roles_hash([("ref" if r in _REF_KINDS.values() else r, s) for r, s in roles])
+    return _roles_hash(roles, purpose=v2["purpose"], instruction=v2["user_instruction_ko"].strip(), model=str(model))
 
 
 def v2_state(v2, model: str, roles: list, image_count: int | None = None) -> dict:
@@ -892,9 +1058,9 @@ def v2_state(v2, model: str, roles: list, image_count: int | None = None) -> dic
     return {"state": "template", "why": None, "body": None, "source": None, "input_hash": current}
 
 
-def render_body(spec: dict, body: str) -> dict:
+def render_body(spec: dict, body: str, *, ref_roles=None) -> dict:
     """본문 경로의 프롬프트 = render(spec) 의 틀 + 본문. Target… 줄부터 Preserve 줄 앞(Integration 줄 포함)까지를 "Request:" 줄과
-    본문으로 바꾼다. 반환은 render 와 같은 키(prompt / images / legend) — images·legend 는 render 그대로."""
+    본문으로 바꾼다. 그림 순서는 render 그대로이며, 범례에는 파일별 역할을 반영한다."""
     # 틀은 줄 단위로 자른다 — 범례·타깃 줄에 들어가는 글에 줄바꿈이 있으면 경계(Target…·Preserve 줄)를 잘못 짚을 수 있어 받지 않는다.
     # (preserve·notes 는 Preserve 줄 뒤라 경계에 닿지 않는다.)
     between = [spec.get("style_note"), spec.get("ref_style")]
@@ -904,7 +1070,9 @@ def render_body(spec: dict, body: str) -> dict:
     if any(isinstance(x, str) and ("\n" in x or "\r" in x) for x in between):
         raise ValueError("타깃 설명에 줄바꿈이 있어 직접 쓴 프롬프트를 넣을 자리를 정할 수 없습니다 — 타깃 설명을 한 줄로 고쳐 주세요")
     # 본문은 @imageN 으로만 그림을 가리킨다 — 틀도 같은 표기로 맞춘다(실행 설정의 ref_style 이 plain·both 여도. 본문 경로의 글만 달라진다).
-    rendered = render({**spec, "ref_style": "at"})
+    body_spec = {**spec, "ref_style": "at"}
+    roles = spec.get("ref_roles") if ref_roles is None else ref_roles
+    rendered = apply_role_legend(render(body_spec), roles, spec=body_spec, legend_only=True)
     lines = rendered["prompt"].split("\n")
     start = next((i for i, line in enumerate(lines) if line in _TARGET_HEADS), None)
     end = next((i for i, line in enumerate(lines) if start is not None and i > start and line.startswith("Preserve: ")), None)

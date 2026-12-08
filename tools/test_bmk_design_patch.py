@@ -70326,6 +70326,1290 @@ def kv1_c_unit():
         expect_raises(lambda: pl.validate_section("prepare", _v2b_args(pl, new_name, quality="high")), "KC10 로컬판은 4.6 을 거절", contains="Forge 서버")
 
 
+# ══════════════════════════════════════════════════════════════════════
+# UX v2 Wave 1 묶음 1-A (STUDIO_UX_V2_SMART_REFS_SPEC §3 — 다중 레퍼런스 전송 · 역할 태그 · --only 이름 = 묶음)
+#   wave1a_core_unit       감독관 — 플래그 v2_smart_refs · 역할 상수 · ref_role_of
+#   wave1a_invariant_unit  갈래 I — 새 기능을 쓰지 않은 프로젝트의 바이트 불변(D747 — 구현 전 판 d47a9f6 의 다이제스트)
+#   wave1a_refs_unit       갈래 R — refs.json 검증 · refs_sig · Import 기록 · GET /refs · 쓰기 op(D716–D720 · §3.2)
+#   wave1a_prompt_unit     갈래 P — 다중 전송 · 역할 범례 · 해시 셋 분리 · GET /spec · 작성기(D721–D726)
+# 갈래마다 자기 묶음만 고친다(다른 갈래의 묶음·도우미는 건드리지 않는다). 도우미 이름은 _w1a<갈래 글자>_ 로 시작한다.
+# ══════════════════════════════════════════════════════════════════════
+def wave1a_core_unit():
+    """Wave 1 묶음 1-A 공용 자리(명세 D712·D718) — 플래그 v2_smart_refs(기본 꺼짐 · 설정 검사 · env · 로컬판 false) ·
+    역할 상수 · ref_role_of. --quick 포함."""
+    section("Wave 1 묶음 1-A — 공용 자리 (wave1a_core_unit)")
+    from tempfile import mkdtemp
+    from aiohttp.test_utils import TestClient, TestServer
+
+    dp = _dp_package()
+    bd, drefs = dp.board, importlib.import_module("_bmk_dp_pkg.bmk_design_patch_refs")
+    srv = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_server")
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="wave1a_core_", dir=OUT_ROOT.resolve()))
+
+    check(bd.V2_CAPS[-1] == "v2_smart_refs" and bd.LOCAL_CAPS["v2_smart_refs"] is False, "W1C1 플래그는 V2_CAPS 맨 뒤 · 로컬판 false")
+    check(srv.ServerConfig(str(out / "d0")).smart_refs is False, "W1C1 설정 기본값 꺼짐")
+    for invalid in (1, 0, None, "true", "1"):
+        expect_raises(lambda: srv.make_app(srv.ServerConfig(str(out / "bad"), dev_handoff=True, smart_refs=invalid)),
+                      f"W1C1 smart_refs 설정 거절 {invalid!r}", contains="smart_refs 는 true 또는 false 여야 합니다")
+
+    async def run():
+        for flag in (False, True):
+            app = srv.make_app(srv.ServerConfig(str(out / f"data_{int(flag)}"), dev_handoff=True, smart_refs=flag))
+            async with TestClient(TestServer(app)) as client:
+                caps = (await (await client.get(bd.API + "/env")).json())["caps"]
+                check(caps["v2_smart_refs"] is flag and app[bd.SMART_REFS_ENABLED] is flag, f"W1C2 env 의 v2_smart_refs = 설정값 {flag}")
+                check(all(caps[n] is False for n in bd.V2_CAPS if n not in ("ui_v2", "v2_spec_edit", "v2_auto_prepare", "v2_smart_refs")),
+                      f"W1C2 다른 v2 플래그는 이 설정에 묶이지 않음 {flag}")
+
+    old_mode = os.environ.get(bd.SERVER_ENV)
+    try:
+        asyncio.run(run())
+    finally:
+        bd.set_server_mode(old_mode == "1")
+
+    check(drefs.REF_ROLES == ("design", "style", "pose_guide") and drefs.REF_ROLE_DEFAULT == "design", "W1C3 역할 상수")
+    doc = {"files": {"a.png": {"ref_role": "style"}, "B.PNG": {"ref_role": "pose_guide", "for": "c1"}, "c.png": {"for": "c1"},
+                     "d.png": {"ref_role": "nope"}, "e.png": {"ref_role": 3}, "_보류/h.png": {"ref_role": "style"}, "f.png": "x"}}
+    got = [drefs.ref_role_of(doc, n) for n in ("a.png", "b.png", "c.png", "d.png", "e.png", "_보류/h.png", "f.png", "none.png")]
+    check(got == ["style", "pose_guide", "design", "design", "design", "style", "design", "design"], f"W1C3 ref_role_of: {got}")
+    check([drefs.ref_role_of(d, "a.png") for d in (None, {}, {"files": None}, {"files": []}, "x")] == ["design"] * 5,
+          "W1C3 ref_role_of — 문서가 없거나 꼴이 달라도 기본값")
+
+    token = bd.set_scope(_fj_scope(out))
+    try:
+        with _v2b_env(dp, out):
+            _w1c_end_to_end(dp, out)
+    finally:
+        bd.reset_scope(token)
+
+
+def _w1c_end_to_end(dp, out):
+    """W1C4 통합(갈래 R → 갈래 P): 편집 op 가 refs.json 에 쓴 값이 Import 를 거쳐 매니페스트 → 스펙 → 프롬프트 · GET /spec ·
+    Prepare 작업 · 작성기 글까지 닿고, 기본으로 되돌리면 생성 조건이 처음과 같아진다. 유료 0(Prepare 까지만)."""
+    v2 = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_v2")
+    assist = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_assist")
+    bd, rf, p = dp.board, dp.refs, dp.dprompt
+    handle, root = _fx_project(dp, out, "e2e", [("001_panel | A: panel", [0, 0, 64, 64]), ("002_hat", [64, 0, 128, 64])],
+                               texture(64, 128, 7))
+    folder, psd = Path(root, "refs"), Path(root, "cached.psd")
+    folder.mkdir()
+    psd.write_bytes(b"cached")
+    for i, name in enumerate(["001_panel_t.png", "pose.png", "style.png", "002_hat_t.png"]):
+        Image.new("RGB", (8, 8), (i * 60 + 10, 20, 40)).save(folder / name)
+    args = dict(psd_path=str(psd), crop_group="auto", clean_plate_layer="auto", base_layer="auto", crop_pixels_group="auto",
+                refs_dir=str(folder), glossary_path="")
+    m = store.load_manifest(root)
+    m["source"].update({k: args[k] for k in ("crop_group", "clean_plate_layer", "base_layer", "crop_pixels_group")})
+    m["source"].update(psd=psd.as_posix(), fingerprint=store.file_fingerprint(psd))
+    store.save_manifest(root, m)
+    model = "ideogram-4.5"
+    pargs = _v2b_args(bd.pl, model, variants="V1", ref_style="at")
+    bd.pl.update(root, 0, "prepare", pargs)
+    same = ("prompt", "images", "kinds", "hash")
+
+    def rev():
+        return (rf.load_refs(root) or {}).get("rev")
+
+    def read():
+        m = store.load_manifest(root)
+        crop = m["crops"][0]
+        spec = p.spec_from_manifest(crop, None, str(folder), store.project_glossary(root, m),
+                                    store.load_spec_override(root, crop["id"]))
+        first = next(iter(p.variants(spec).values()))
+        roles = p.v2_roles(spec, root)
+        view = v2.spec_view(root, crop["id"])
+        return {"crop": {k: crop[k] for k in ("refs_auto", "refs_main", "refs_send_all", "refs_roles") if k in crop},
+                "sig": m["source"].get("refs_links"), "prompt": first["prompt"], "images": [os.path.basename(x) for x in first["images"]],
+                "kinds": [k for k, _ in roles], "seen": view["seen"], "view": view,
+                "hash": [p.v2_input_hash(p.v2_of({"_v2": {}}), model, roles, manual=x) for x in (False, True)]}
+
+    def prepare():
+        dp.BMKDesignPatchPrepare().run(handle, **pargs)
+        return [j for j in store.load_manifest(root)["jobs"] if j["crop_id"] == cid]
+
+    dp.BMKDesignPatchImportPSD().run(handle, **args)
+    base = read()
+    cid = store.load_manifest(root)["crops"][0]["id"]
+    base_jobs = prepare()
+    check(base["crop"] == {"refs_auto": ["001_panel_t.png"]} and base["sig"] is None and base["kinds"] == ["ref"]
+          and "send_all" not in base["view"] and len(base_jobs) == 1 and len(base_jobs[0]["inputs"]) == 2, "W1C4 기준 — 새 키·표지 없음")
+
+    # 편집 op(플래그 켠 서버가 받는 꼴) — 반영 전에는 매니페스트·프롬프트·작성 해시가 그대로이고 편집 토큰만 달라진다
+    reply = bd.ref_link(root, rev(), "add", {"crop_id": cid, "name": "pose.png", "send_all": True}, smart_refs=True)
+    bd.ref_link(root, rev(), "add", {"crop_id": cid, "name": "style.png"}, smart_refs=True)
+    bd.ref_pool(root, rev(), "set_role", {"name": "pose.png", "ref_role": "pose_guide"}, smart_refs=True)
+    bd.ref_pool(root, rev(), "set_role", {"name": "style.png", "ref_role": "style"}, smart_refs=True)
+    row = bd.refs_state(root, smart_refs=True)["crops"][0]
+    check(reply["crop"]["send_all"] is True and row["status"] == "pending" and row["send_all"] is True
+          and row["manifest"] == {"refs_auto": ["001_panel_t.png"], "refs_main": None, "send_all": False, "roles": {}}
+          and [(f["name"], f["role"], f["ref_role"]) for f in row["files"]]
+          == [("001_panel_t.png", "main", "design"), ("pose.png", "aux", "pose_guide"), ("style.png", "aux", "style")],
+          "W1C4 편집 뒤 GET /refs 행 — 지금 값과 마지막 Import 값이 따로 보임")
+    pre = read()
+    check({k: pre[k] for k in ("crop", "sig") + same} == {k: base[k] for k in ("crop", "sig") + same} and pre["seen"] != base["seen"],
+          "W1C4 반영 전 — 생성 조건은 그대로 · 편집 토큰만 바뀜")
+    check(any(s.startswith("레퍼런스 미반영(1크롭)") for s in bd._import_pending(root, store.load_manifest(root), bd.pl.defaults(root))),
+          "W1C4 반영 전 — 미반영 안내")
+
+    # Import → 매니페스트 → 스펙 → 프롬프트 · GET /spec · Prepare · 작성기 글
+    dp.BMKDesignPatchImportPSD().run(handle, **args)
+    got = read()
+    check(got["crop"] == {"refs_auto": ["001_panel_t.png", "pose.png", "style.png"], "refs_main": "001_panel_t.png",
+                          "refs_send_all": True, "refs_roles": {"pose.png": "pose_guide", "style.png": "style"}}
+          and got["sig"] == rf.refs_sig(rf.load_refs(root), str(folder)) and got["sig"] is not None,
+          "W1C4 Import — 매니페스트 크롭의 refs_send_all · refs_roles · source.refs_links")
+    lines, below = got["prompt"].split("\n"), got["prompt"].split("\n\n", 1)[1]
+    check(got["images"][1:] == ["001_panel_t.png", "pose.png", "style.png"] and got["kinds"] == ["ref", "ref_pose", "ref_style"]
+          and lines[2] == "- @image2: design reference for the target."
+          and lines[3].startswith("- @image3: pose and structural guide ONLY")
+          and lines[4].startswith("- @image4: art-direction and rendering finish reference ONLY")
+          and "- Panel (reference: @image2): Correct the panel in @image1 to match the panel in @image2" in below
+          and "@image3" not in below and "@image4" not in below,
+          "W1C4 프롬프트 — 역할 범례 · 타깃 글은 디자인 그림만 가리킴")
+    check(below == base["prompt"].split("\n\n", 1)[1], "W1C4 프롬프트 — 범례 아래는 기준 글과 같음")
+    view = got["view"]
+    check(view["state"] == "template" and view["send_all"] is True
+          and [(r["token"], r["role"], r["label"], r.get("ref_role")) for r in view["images"]]
+          == [("@image1", "canvas", "001_panel", None), ("@image2", "ref", "001_panel_t.png", None),
+              ("@image3", "ref", "pose.png", "pose_guide"), ("@image4", "ref", "style.png", "style")],
+          "W1C4 GET /spec — send_all · images[].ref_role(비-기본만)")
+    check(got["hash"][0] != base["hash"][0] and got["hash"][1] != base["hash"][1] and got["seen"] != pre["seen"],
+          "W1C4 그림이 늘면 작성 해시 둘 · 편집 토큰이 달라짐")
+    jobs = prepare()
+    check(len(jobs) == 1 and jobs[0]["prompt"] == got["prompt"]
+          and [i["role"] for i in jobs[0]["inputs"]] == ["canvas", "ref", "ref", "ref"]
+          and jobs[0]["cell_key"] != base_jobs[0]["cell_key"], "W1C4 Prepare — 입력 4장 · 프롬프트 = 변형 글 · 생성 조건 키가 달라짐")
+    row = bd.refs_state(root, smart_refs=True)["crops"][0]
+    off = bd.refs_state(root)["crops"][0]
+    check(row["status"] == "same" and row["manifest"]["send_all"] is True and row["manifest"]["roles"] == got["crop"]["refs_roles"]
+          and "send_all" not in off and off["manifest"] == {"refs_auto": got["crop"]["refs_auto"], "refs_main": "001_panel_t.png"}
+          and off["status"] == "same" and all("ref_role" not in f for f in off["files"]),
+          "W1C4 반영 뒤 — 켠 응답의 manifest 키 · 꺼진 응답에는 새 키 없음(데이터는 그대로 적용)")
+    writer, _image = assist._writer_input(root, view, "detail", "@참조1 을 @참조2 자세에 맞춰")
+    check("Instruction (Korean, from the user): @image2 을 @image3 자세에 맞춰" in writer
+          and "- @image3: a pose and structural guide only" in writer
+          and "- @image4: an art-direction and rendering finish reference only" in writer
+          and "reconstruct occluded costume/equipment parts from the design reference while keeping the guide's pose" in writer,
+          "W1C4 작성기 글 — 역할별 그림 줄 · 포즈+디자인 힌트")
+
+    # 기본으로 되돌리기 — 연결 3장은 남지만(대표만 전송) 생성 조건은 처음과 같다
+    bd.ref_pool(root, rev(), "set_role", {"name": "pose.png", "ref_role": "design"}, smart_refs=True)
+    bd.ref_pool(root, rev(), "set_role", {"name": "style.png", "ref_role": "design"}, smart_refs=True)
+    bd.ref_link(root, rev(), "set_send_all", {"crop_id": cid, "send_all": False}, smart_refs=True)
+    dp.BMKDesignPatchImportPSD().run(handle, **args)
+    back = read()
+    doc = rf.load_refs(root)
+    check(back["crop"] == {"refs_auto": ["001_panel_t.png", "pose.png", "style.png"], "refs_main": "001_panel_t.png"}
+          and doc["files"] == {} and "send_all" not in doc["links"][cid]
+          and {k: back[k] for k in same} == {k: base[k] for k in same}
+          and "send_all" not in back["view"] and prepare()[0]["cell_key"] == base_jobs[0]["cell_key"],
+          "W1C4 되돌림 — 기록·표지가 지워지고 프롬프트·해시·생성 조건 키가 기준과 같음")
+
+    # W1C5 ① 다른 창이 연결된 그림의 역할을 바꾸면, 반영 전이라도 낡은 화면의 지시문 저장은 409(D724 의 편집 토큰)
+    stale = back["view"]
+    bd.ref_pool(root, rev(), "set_role", {"name": "pose.png", "ref_role": "pose_guide"}, smart_refs=True)
+    body = {"raw_prompt_override": "Repair the panel in @image1 using @image2."}
+    try:
+        v2._save(root, {k: stale[k] for k in ("crop_id", "seen", "crop_sig")} | body)
+        check(False, "W1C5 낡은 토큰 저장이 거절되지 않음")
+    except bd._Reject as e:
+        check(e.status == 409 and "다른 곳에서 바뀌었습니다" in e.message, f"W1C5 역할이 바뀐 뒤 낡은 토큰 저장 → 409 ({e.status})")
+    fresh = v2.spec_view(root, cid)
+    saved = v2._save(root, {k: fresh[k] for k in ("crop_id", "seen", "crop_sig")} | body)
+    check(fresh["seen"] != stale["seen"] and saved["state"] == "body", "W1C5 새로 읽은 토큰으로는 저장됨")
+
+    # W1C5 ② 전부 보내기로 모델의 입력 상한을 넘으면 요청 전에 막힌다(D725 — 기존 blocked_reason 그대로)
+    handle2, root2 = _fx_project(dp, out, "max", [("001_panel | A: panel", [0, 0, 64, 64])], texture(64, 64, 7))
+    folder2 = Path(root2, "refs")
+    folder2.mkdir()
+    names = ["001_panel_t.png"] + [f"extra{i}.png" for i in range(5)]
+    for i, name in enumerate(names):
+        Image.new("RGB", (8, 8), (i * 40 + 10, 20, 40)).save(folder2 / name)
+    m = store.load_manifest(root2)
+    m["source"] = dict(m.get("source") or {}, refs_dir=str(folder2))
+    m["crops"][0].update(refs_auto=names, refs_main=names[0], refs_send_all=True)
+    store.save_manifest(root2, m)
+    bd.pl.update(root2, 0, "prepare", pargs)
+    for name, expected in ((model, "입력 이미지는 5장까지 보낼 수 있습니다."), ("seedream-5.5", None)):
+        dp.BMKDesignPatchPrepare().run(handle2, **_v2b_args(bd.pl, name, variants="V1", ref_style="at"))
+        jobs2 = store.load_manifest(root2)["jobs"]
+        check(len(jobs2) == 1 and len(jobs2[0]["inputs"]) == 7 and dp.runner.blocked_reason(jobs2[0], backend="forge") == expected,
+              f"W1C5 입력 7장 · {name} — 상한 초과 차단 문구 {expected!r}")
+
+
+# ── 갈래 I ────────────────────────────────────────────────────────────
+# (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 I 의 자리: 기준 다이제스트 상수 · 도우미 _w1ai_* · wave1a_invariant_unit)
+# ──────────────────────────────────────────────────────────────────────
+# 구현 전 판 d47a9f6 의 값 — 이 표는 고치지 않는다.
+W1A_PINNED_ENV = "d2d8c9067aa5f900"
+W1A_PINNED_WRITTEN = {
+    "manual": "131e97ea378a574f6831b095",
+    "gpt-image-2.6-sunburst": "1b377f23515509b90710e0a2",
+    "gpt-image-2.5-sunburst": "64cdab04def93208d9896fe6",
+    "nano-banana-2.1": "61c1636a8d0c8f603f4c6078",
+}
+W1A_PINNED = {
+    "refs.json": "ad12dd6882fb6b1ee2400264e61abeb30c0caed33e9ae0a33f912b7b00037c91",
+    "refs_sig": "6809233ef536e722b46061e00e95a14947dfc9452f7d7d2878fc0f4e68c6efea",
+    "import.crops": "b237e37044ca64f00baa5818c831394ff70d6821760f8705c7560812b5f505ec",
+    "refs_state": "620aedd5fcaebff7fb8cbe4046122675309e4f0a17b1b7ecb454ad7d20782dab",
+    "refs_state.since": "8ec2c5cd16145190befff4ca6cbaf62397dbee5f200ce027d9641aedef1a26e6",
+    "pool": "cc7f88b409d2678da746c77057be3740a91455268f86229154d105a6b879f48f",
+    "spec_from_manifest": "78e209e9ef44f954a0117b653e11c220b19d05aa49a5b41342a8d3725da94316",
+    "render": "0fe433c1c90650455048040986519bce3011113c8fb1b163c8a824e9bad840ff",
+    "variants": "1d072db6f2ed6df93072810f03be05cbe2c372b2ecbe254a2e0c023221c62290",
+    "render_body": "dbd8797b612112f44d74c2380b8cbaeadb0bce917a9810c14521d0a8af96c686",
+    "v2_roles": "c6245986bdb448188c3ca89ada09680aaf23305e77554e2ff353920696973335",
+    "v2_layout": "8af8c457251dd6fea75cba7e24d54622dd7c55557885110d36be22d01f76cc8f",
+    "v2_input_hash": "6a48be94518dbdec9b3079dc64b4664c1d24cbb1971076d5d9c98b7c501a2bdd",
+    "v2_state": "8edb40560ab1d0b6e7b03c7a8a9bd26085983687f533804522251edfe05a2538",
+    "spec_view": "82fda5a6d651a5e061e9bd68f32eadd141438a2f22fc48aac71867c87c22a94d",
+    "_token": "95434f081031c91a5aa2dfaec839374ea74c1ba943d7daf9f10f77cf2e6371da",
+    "_writer_input": "3d345ab411c0892028d6abfe9f5612af79e5d161e6825c895c4f8d3360d2713d",
+    "prepare.local-gpt-image-2.6-sunburst": "2144ea585b10c6e29144d00a20b66d5a2e304ddbf99f66dc0bab7d1d3e07cd2a",
+    "op.fix": "f7a50800f47655d4656123459c4b549c88d6ce99b47d9fc655c0e8ec723da6f2",
+    "op.add": "2214097233b15c72291acbe7cb4b246edb903de2dfd8d1b05af5d96928c71eef",
+    "op.main": "87de7aa7650e7274122fbacdcd99e9902b2f805660bbe9c655d70ae24c54f1f7",
+    "op.remove": "d3429c5c42118307777f68ba59da3e2db89bca8213b36f6f2f874f96b0800af7",
+    "op.unfix": "2bb2093ecc0ca20a7f1827e413fd884c14c8d9919a554456dfdcbca656a2df31",
+    "op.rename": "c9595c7517796dccc1abb3311d39475f2870b0c2e9322d8fe3ba148cb6aef2c7",
+    "prepare.local-gpt-image-2.5-sunburst": "c107cc36539393d0c2a2b14a2b13a32689ec76061bdbbace55226308c6d8c77d",
+    "prepare.server-gpt-image-2.6-sunburst": "2144ea585b10c6e29144d00a20b66d5a2e304ddbf99f66dc0bab7d1d3e07cd2a",
+    "prepare.server-nano-banana-2.1": "f6ab89cf04db4fae4da6e048c86754366964dcbc7a9423e15999acfffb0412eb",
+}
+W1A_PINNED_PIXEL = {
+    "local-gpt-image-2.6-sunburst": "0f226cd575d72c6efbc65b02de4da7a45fd8a5b1d5772c5b9758de50f38641fb",
+    "local-gpt-image-2.5-sunburst": "ddc58f80280846fb8a8495d82fad438d546d3ac4ae9660b13bb2bcdc942e234e",
+    "server-gpt-image-2.6-sunburst": "0f226cd575d72c6efbc65b02de4da7a45fd8a5b1d5772c5b9758de50f38641fb",
+    "server-nano-banana-2.1": "a41db9406a38e174b7ca628098586ef0385bed26561e9ac019b51e4f1826995b",
+}
+
+
+def _w1ai_refs(dp, root, crops):
+    folder = Path(root, "refs")
+    # 원본 PNG 바이트도 v2_roles 와 썸네일 URL 의 입력이다. 인코더 판과 무관한 3×2 표본(001_c는 반투명).
+    samples = {
+        "001_a.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNk0DjBAAZMEIqBgQEAEFQA9EE/EkkAAAAASUVORK5CYII=",
+        "001_b.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGMU0TzOAAZMEIqBgQEAEdEBCKVZrUYAAAAASUVORK5CYII=",
+        "001_c.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAFElEQVR4nGPU0DqWxwAFTDAGiAYAI2QBis3/mEwAAAAASUVORK5CYII=",
+        "002_a.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGO00T7KAAZMEIqBgQEAFMsBMI4xBNQAAAAASUVORK5CYII=",
+        "002_b_t.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGMM0DnCAAZMEIqBgQEAFkgBRPN9c+8AAAAASUVORK5CYII=",
+        "003_spare.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNM0T3MAAZMEIqBgQEAF8UBWATkBJAAAAAASUVORK5CYII=",
+        "004_panel.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGOs0DvEAAZMEIqBgQEAGUIBbFdXTaAAAAAASUVORK5CYII=",
+        "ref_spare_t.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGPs0T/IAAZMEIqBgQEAGr8BgALlrLUAAAAASUVORK5CYII=",
+        "_보류/001_old.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNcYHCAAQyYIBQDAwMAHDwBlBOb4z0AAAAASUVORK5CYII=",
+        "_보류/ref_old_t.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGPcYrifAQyYIBQDAwMAHbkBqCVJAOQAAAAASUVORK5CYII=",
+    }
+    (folder / "_보류").mkdir(parents=True, exist_ok=True)
+    for name, data in samples.items():
+        path = folder / name
+        path.write_bytes(base64.b64decode(data))
+        os.utime(path, (1600000000, 1600000000))
+
+    def create(doc):
+        doc.update(dp.refs.new_refs(folder))
+        link = dp.refs.fix_link(doc, folder, crops[0], "edit")
+        link.update(main="001_c.png", files=["001_c.png", "001_a.png", "001_b.png"])
+        dp.refs.fix_link(doc, folder, crops[2], "none")
+        dp.refs.fix_link(doc, folder, crops[3], "fix")
+        for name, owner in [("001_c.png", crops[0]["id"]), ("_보류/001_old.png", crops[0]["id"]),
+                            ("ref_spare_t.png", None), ("_보류/ref_old_t.png", None)]:
+            with Image.open(folder / name) as im:
+                doc["files"][name] = {"for": owner, "size": list(im.size), "sha": store.pixel_sha(im.convert("RGBA")),
+                                      "at": "2020-09-13 12:26:40"}
+        doc["held"] = {"001_old.png": {"from": "001_old.png", "crop": crops[0]["id"]},
+                       "ref_old_t.png": {"from": "ref_old_t.png", "crop": None}}
+
+    dp.refs.update_refs(root, create, create=True, expect_rev=None)
+    return folder
+
+
+def _w1ai_project(dp, out, name, model, style):
+    # 실제 PSD·레이아웃으로 Import 하여 refs_auto·refs_main·source.refs_links 를 쓰는 경로를 거친다.
+    names = ["001_badge | A: crest; B: rim;", "002_sleeve", "003_cloth", "004_panel", "005_trim"]
+    rects = [(n, [i * 32, 0, (i + 1) * 32, 32]) for i, n in enumerate(names)]
+    yy, xx = np.indices((40, 160))
+    base = np.stack([xx, yy * 5, (xx + yy) % 128], axis=2).astype(np.uint8)
+    h, root = _fx_project(dp, out, name, rects, base)
+    dp.board.layout_start(root)
+    psd = Path(root, "canvas.psd")
+    _layout_node_psd(psd, base)
+    folder = _w1ai_refs(dp, root, store.load_manifest(root)["crops"])
+    h, _, _ = dp.BMKDesignPatchImportPSD().run(h, str(psd), "auto", "none", "auto", "none", str(folder), "")
+    crops = store.load_manifest(root)["crops"]
+    specs = Path(root, "specs")
+    if style:
+        store.write_json_atomic(str(specs / "_project.json"), {"style_note": "Keep soft ink edges."})
+
+    def write(crop, ov):
+        path = specs / (crop["id"] + ".json")
+        store.write_json_atomic(str(path), ov)
+        os.utime(path, (1600000000, 1600000000))  # seen 토큰의 파일 지문도 실제 값 그대로 비교
+
+    p = dp.dprompt
+    write(crops[0], {"targets": [{"id": "A", "detail": "round center; narrow rim"}]})
+    for crop, ov, purpose, instruction, source, body in [
+        (crops[1], {"guide": "refs/001_b.png", "targets": [{"id": "A", "mode": "sketch_guide", "guide_color": "red"}]},
+         "correct", "@참조1의 소매를 @원본에 맞춰 줘", "manual", "Match the sleeve in @image1 to @image3."),
+        (crops[3], {}, "detail", "패널 가장자리를 선명하게", "assist", "Sharpen the panel edge in @image1 using @image2."),
+    ]:
+        ov = p.v2_update(ov, purpose=purpose, user_instruction_ko=instruction)
+        written = {"source": source, "body_en": body, "summary_ko": "" if source == "manual" else "패널 정리",
+                   "input_hash": W1A_PINNED_WRITTEN["manual" if source == "manual" else model],
+                   "written_at": "2020-09-13T12:26:40Z"}
+        write(crop, p.v2_update(ov, prompt=written))
+    write(crops[4], p.v2_update({}, purpose="remove", user_instruction_ko="끈을 지워 줘"))
+    return h, root
+
+
+def _w1ai_normalize(value, root):
+    # 절대 폴더와 URL 안의 프로젝트 키만 치환한다. 배열·객체의 순서, 문구, URL의 나머지 인자는 보존한다.
+    prefix = Path(root).as_posix()
+    key = "root=" + store.root_key(root)
+
+    def norm(obj):
+        if isinstance(obj, str):
+            obj = obj.replace(root, "<root>").replace(prefix, "<root>").replace(key, "root=<key>")
+            return obj.replace("\\", "/") if obj.startswith("<root>") else obj
+        if isinstance(obj, (tuple, list)):
+            return [norm(v) for v in obj]
+        if isinstance(obj, dict):
+            return {k: norm(v) for k, v in obj.items()}
+        return obj
+
+    return norm(value)
+
+
+def _w1ai_refs_bytes(root):
+    # 파싱·재직렬화하면 들여쓰기, 키 순서, 마지막 LF 변경을 놓친다.
+    data = Path(root, "refs.json").read_bytes()
+    path = json.dumps(Path(root, "refs").as_posix(), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(data.replace(path, b'"<root>/refs"')).hexdigest()
+
+
+def _w1ai_get_refs(bd, root):
+    """GET 처리기를 직접 호출한다. 파일 조회를 같은 스레드에서 끝내 이벤트 루프의 내부 소켓도 열지 않는다."""
+    from unittest.mock import patch
+    async def inline(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    request = types.SimpleNamespace(query={"root": store.root_key(root)}, app={})
+    with patch.object(bd, "_root_param", return_value=root), patch.object(asyncio, "to_thread", inline):
+        with contextlib.closing(bd.refs_handler(request)) as call:
+            try:
+                call.send(None)
+            except StopIteration as done:
+                return done.value
+            raise AssertionError("W1I GET /refs 처리기가 비동기 입출력을 기다립니다")
+
+
+def _w1ai_read(dp, root, model, pin):
+    from unittest.mock import patch
+    v2 = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_v2")
+    assist = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_assist")
+    p, bd, refs = dp.dprompt, dp.board, dp.refs
+    m = store.load_manifest(root)
+    folder, doc = m["source"]["refs_dir"], refs.load_refs(root)
+    pin("refs.json", [doc, refs.validate_refs(doc), _w1ai_refs_bytes(root)])
+    # refs_sig 는 절대 경로까지 해시한다. 실제 Import 결과를 먼저 대조하고, 같은 함수에 고정 경로 재료를 주어 기준값을 뽑는다.
+    actual = refs.refs_sig(doc, folder)
+    check(m["source"]["refs_links"] == actual, "W1I Import source.refs_links = refs_sig")
+    with patch.object(refs, "norm_refs_dir", return_value="refs"):
+        pin("refs_sig", refs.refs_sig(doc, folder))
+    rows = [[cid, ln["main"], ln["files"]] for cid, ln in sorted(doc["links"].items())]
+    material = json.dumps([os.path.normcase(Path(folder).as_posix()), rows], ensure_ascii=False, separators=(",", ":"))
+    check(actual == hashlib.sha256(material.encode("utf-8")).hexdigest()[:16], "W1I refs_sig 실제 폴더와 연결 재료")
+    pin("import.crops", m["crops"])
+    state = bd.refs_state(root)
+    pin("refs_state", state)
+    pin("refs_state.since", bd.refs_state(root, since=doc["rev"]))
+    response = _w1ai_get_refs(bd, root)
+    payload = json.loads(response.body)
+    check(response.status == 200 and payload == state, "W1I GET /refs 기본 응답 전체")
+    pin("pool", [payload["pool"], payload["pool_held"], payload["pool_deleted"]])
+
+    for crop in m["crops"]:
+        cid = crop["id"]
+        ov = store.load_spec_override(root, cid)
+        spec = p.spec_from_manifest(crop, None, folder, store.project_glossary(root, m), ov)
+        rendered = p.render(spec)
+        pin("spec_from_manifest", spec)
+        pin("render", rendered)
+        pin("variants", p.variants(spec))
+        roles = p.v2_roles(spec, root)
+        fields = p.v2_of(ov)
+        defaults = fields or p.v2_of({"_v2": {}})
+        body = (defaults["prompt"] or {}).get("body_en", "Clean the edge in @image1.")
+        pin("render_body", p.render_body(spec, body))
+        pin("v2_roles", roles)
+        pin("v2_layout", p.v2_layout(spec))
+        pin("v2_input_hash", [p.v2_input_hash(defaults, model, roles, manual=manual) for manual in (False, True)])
+        pin("v2_state", p.v2_state(fields, model, roles, len(rendered["images"])))
+        view = v2.spec_view(root, cid)
+        pin("spec_view", view)
+        pin("_token", v2._token(bd._vlm(), root, cid, roles))
+        writer, _image = assist._writer_input(root, view, defaults["purpose"], defaults["user_instruction_ko"])
+        pin("_writer_input", writer)
+        if crop["nnn"] == "002":
+            check("@image3" in writer.split("Images:")[0], "W1I 작성기 지시의 @참조1은 가이드 뒤 @image3")
+
+
+def _w1ai_ops(dp, root, pin):
+    bd = dp.board
+    cid = store.load_manifest(root)["crops"][1]["id"]
+    rev = dp.refs.load_refs(root)["rev"]
+    for op, name in [("fix", None), ("add", "ref_spare_t.png"), ("main", "ref_spare_t.png"),
+                     ("remove", "ref_spare_t.png"), ("unfix", None)]:
+        data = {"crop_id": cid}
+        if name:
+            data["name"] = name
+        reply = bd.ref_link(root, rev, op, data)
+        rev = reply["rev"]
+        pin("op." + op, [reply, dp.refs.load_refs(root), _w1ai_refs_bytes(root)])
+    reply = bd.ref_pool(root, rev, "rename", {"name": "ref_spare_t.png", "desc": "sample"})
+    pin("op.rename", [reply, dp.refs.load_refs(root), _w1ai_refs_bytes(root)])
+
+
+def wave1a_invariant_unit():
+    """D747 — 새 키가 없는 프로젝트의 연결·생성·작성·화면 응답을 구현 전 판과 대조한다."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    section("Wave 1 묶음 1-A — 새 기능을 쓰지 않은 프로젝트의 불변 (wave1a_invariant_unit)")
+    dp = _dp_package()
+    pl = dp.board.pl
+    baseline = "gpt-image-2.6-sunburst"
+    cases = [(False, baseline), (False, "gpt-image-2.5-sunburst"), (True, baseline), (True, "nano-banana-2.1")]
+    text, pixel = {}, {}
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="w1ai_", dir=OUT_ROOT.resolve()) as tmp:
+        out = Path(tmp)
+        for server, model in cases:
+            name = ("server-" if server else "local-") + model
+            with _v2b_env(dp, out, server=server), patch.object(dp.board, "_SAM3_CKPTS", ["sam3-fixture"]), \
+                    patch.object(dp.refs, "_now", return_value="2020-09-13 12:26:40"):
+                h, root = _w1ai_project(dp, out, name, model, style=server)
+
+                def pin(label, value):
+                    text.setdefault(label, []).append(_w1ai_normalize(value, root))
+
+                if model == baseline:
+                    _w1ai_read(dp, root, model, pin)
+                _, _, report = dp.BMKDesignPatchPrepare().run(h, **_v2b_args(pl, model))
+                m = store.load_manifest(root)
+                pixel[name] = _v2b_pack(m, report)
+                # 평탄화 지문·그 지문에서 나온 cell_key와 승인 해시까지 위에서 비교한다. 환경이 달라도 작업 글·입력 순서·보고 문구는 잠근다.
+                jobs = copy.deepcopy(m["jobs"])
+                for job in jobs:
+                    job["cell_key"] = "<cell>"
+                    for inp in job["inputs"]:
+                        inp.update(file="<file>", sha="<sha>")
+                approval = dp.runner.split_approval(dp.runner.plan_calls(m, root), "", backend=dp.runner.backend_name(root))
+                digest = approval["pending_hash"]
+                pin("prepare." + name, [jobs, m["prepare_settings"], report.replace(digest, "<approval>") if digest else report])
+                if model == baseline:
+                    _w1ai_ops(dp, root, pin)
+
+    # 여러 크롭·모드에서 같은 검사를 한 순서대로 묶는다. 분야별 실패 이름으로 변경 지점을 찾을 수 있다.
+    text = {k: hashlib.sha256(json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+            for k, v in text.items()}
+    canary = _v2c_env_canary()
+    if os.environ.get("DP_W1A_PRINT") == "1":
+        print("W1A_PIN", json.dumps({"text": text, "pixel": pixel, "canary": canary}, ensure_ascii=False))
+    check(text.keys() == W1A_PINNED.keys(), "W1I 글 대조 항목 전체")
+    for k, v in text.items():
+        check(v == W1A_PINNED.get(k), f"W1I {k} 기준 바이트")
+    if canary == W1A_PINNED_ENV:
+        check(pixel.keys() == W1A_PINNED_PIXEL.keys(), "W1I Prepare 모델·모드 전체")
+        for k, v in pixel.items():
+            check(v == W1A_PINNED_PIXEL.get(k), f"W1I Prepare 전체 바이트 {k}")
+    else:
+        skip(f"W1I Prepare 픽셀 의존 다이제스트 — 환경 지문 {canary} (기준 {W1A_PINNED_ENV})")
+
+
+# ── 갈래 R ────────────────────────────────────────────────────────────
+# (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 R 의 자리: 도우미 _w1ar_* · wave1a_refs_unit)
+# ──────────────────────────────────────────────────────────────────────
+def _w1ar_schema(rf, folder):
+    crop = {"id": "c1", "name": "001_panel"}
+    name, other = "A.png", "B.png"
+    held = rf.HELD_DIR + "/" + name
+    doc = rf.new_refs(folder)
+    doc["links"]["c1"] = link = {"main": name, "files": [name]}
+    rows = [["c1", name, [name]]]
+    prefix = [os.path.normcase(rf.norm_refs_dir(folder)), rows]
+
+    def digest(parts):
+        return hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()[:16]
+
+    base = digest(prefix)
+    check(rf.validate_refs(doc) == [] and rf.refs_sig(doc, folder) == base, "W1R1 선택 키 없는 검증과 기준 지문")
+    for invalid in (0, 1, "true", None):
+        link["send_all"] = invalid
+        expect_raises(lambda: rf.validate_refs(doc), f"W1R1 send_all 형식 {invalid!r}", contains="send_all")
+    for value in (True, False):
+        link["send_all"] = value
+        check(rf.validate_refs(doc) == [] and rf.refs_sig(doc, folder) == (digest(prefix + [{"send_all": ["c1"]}]) if value else base),
+              f"W1R1 불리언 허용과 지문 {value}")
+    del link["send_all"]
+    for key in (name, other, held):
+        for role in rf.REF_ROLES:
+            doc["files"][key] = {"ref_role": role}
+            expected = base if role == "design" or key == held else digest(prefix + [{"roles": {key.casefold(): role}}])
+            check(rf.validate_refs(doc) == [] and rf.refs_sig(doc, folder) == expected, f"W1R1 역할 검증과 지문 {key} {role}")
+        for invalid in (None, [], "unknown"):
+            doc["files"][key]["ref_role"] = invalid
+            expect_raises(lambda: rf.validate_refs(doc), f"W1R1 잘못된 파일 역할 {key}", contains="ref_role")
+        del doc["files"][key]
+    doc["deleted"] = {name: {"from": name, "at": "now", "record": {"ref_role": "unknown"}}}
+    expect_raises(lambda: rf.validate_refs(doc), "W1R1 삭제 기록의 잘못된 역할", contains="ref_role")
+    doc["deleted"][name]["record"]["ref_role"] = "style"
+    check(rf.validate_refs(doc) == [] and rf.refs_sig(doc, folder) == base, "W1R1 삭제 기록 역할은 지문에서 제외")
+    doc["files"] = {other: {"ref_role": "pose_guide"}, name: {"ref_role": "style"}}
+    link["send_all"] = True
+    check(rf.refs_sig(doc, folder) == digest(prefix + [{"send_all": ["c1"], "roles": {"a.png": "style", "b.png": "pose_guide"}}]),
+          "W1R1 두 선택 키가 있는 지문의 키 정렬")
+    auto = ["b.PNG", "a.PNG", "default.png"]
+    send, roles = rf.link_extras(folder, crop, doc, auto)
+    check(send and list(roles.items()) == [("b.PNG", "pose_guide"), ("a.PNG", "style")], "W1R2 해석 이름 표기·순서 유지")
+    check(rf.link_extras(folder / "other", crop, doc, auto) == rf.link_extras(folder, crop, None, auto) == (False, {}),
+          "W1R2 문서와 폴더가 다르거나 문서가 없으면 선택 값 없음")
+
+
+def _w1ar_project(dp, out):
+    """PSD를 다시 읽을 필요가 없는 합성 프로젝트에서 Import의 레퍼런스 해석만 실행한다."""
+    handle, root = _fx_project(dp, out, "smart-refs", [("001_panel", [0, 0, 16, 16]), ("002_hat", [16, 0, 32, 16])],
+                               np.full((16, 32, 3), 128, np.uint8))
+    folder = Path(root, "refs")
+    folder.mkdir()
+    psd = Path(root, "cached.psd")
+    psd.write_bytes(b"cached")
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNoAAAAggCBd81ytgAAAABJRU5ErkJggg==")
+    for name in ("001_panel_t.png", "002_hat_t.png", "guide.png"):
+        (folder / name).write_bytes(png)
+    for path in [psd, *folder.iterdir()]:
+        os.utime(path, (1700000000, 1700000000))
+    args = dict(psd_path=str(psd), crop_group="auto", clean_plate_layer="auto", base_layer="auto", crop_pixels_group="auto",
+                refs_dir=str(folder), glossary_path="")
+    m = store.load_manifest(root)
+    m["source"].update({k: args[k] for k in ("crop_group", "clean_plate_layer", "base_layer", "crop_pixels_group")})
+    m["source"].update(psd=psd.as_posix(), fingerprint=store.file_fingerprint(psd))
+    store.save_manifest(root, m)
+
+    def apply():
+        dp.BMKDesignPatchImportPSD().run(handle, **args)
+        return store.load_manifest(root)["crops"]
+
+    return root, folder, apply
+
+
+def _w1ar_legacy(dp, root):
+    # 기준 판 ee3f84c. 임시 루트 경로와 그 경로에서 파생한 프로젝트 키만 고정한다.
+    prefix = Path(root).as_posix().encode()
+    manifest = Path(root, store.MANIFEST_NAME).read_bytes().replace(prefix, b"<root>")
+    state = dp.board._json(dp.board.refs_state(root)).body.replace(prefix, b"<root>").replace(store.root_key(root).encode(), b"<key>")
+    return tuple(hashlib.sha256(value).hexdigest() for value in (manifest, state))
+
+
+def _w1ar_ps_role(dp, out):
+    bd, rf = dp.board, dp.refs
+    root, _, apply = _w1ar_project(dp, out)
+    crop = apply()[0]
+    name = crop["refs_auto"][0]
+    manifest = Path(root, store.MANIFEST_NAME)
+    before = manifest.read_bytes()
+
+    def set_role(file, role):
+        rev = (rf.load_refs(root) or {}).get("rev")
+        return bd.ref_pool(root, rev, "set_role", {"name": file, "ref_role": role}, smart_refs=True)
+
+    expect_raises(lambda: set_role("absent.png", "design"), "W1R9 기본 역할도 파일 실존 확인", FileNotFoundError)
+    expect_raises(lambda: bd.ref_pool(root, 0, "set_role", {"name": name, "ref_role": "design"}, smart_refs=True),
+                  "W1R9 문서가 없으면 기본 역할 요청의 숫자 rev도 충돌", rf.RefsConflict)
+    check(not Path(root, rf.REFS_NAME).exists() and not Path(root, rf.REFS_HISTORY_DIR).exists(),
+          "W1R9 문서 없는 숫자 rev 충돌 뒤 파일·이력 없음")
+    reply = set_role(name, "design")
+    state = bd.refs_state(root)
+    check(reply == {"ok": True, "rev": None, "name": name, "ref_role": "design"}
+          and not state["exists"] and state["rev"] is None and not Path(root, rf.REFS_NAME).exists()
+          and not Path(root, rf.REFS_HISTORY_DIR).exists(), "W1R9 문서 없는 기본 역할은 응답 rev가 null이고 파일·이력을 만들지 않음")
+    apply()
+    check(manifest.read_bytes() == before, "W1R9 기본 역할 요청 뒤 Import 매니페스트 바이트 유지")
+    reply = set_role(name, "style")
+    check(reply["rev"] == 0 and rf.load_refs(root)["files"] == {name: {"ref_role": "style"}}, "W1R9 첫 비기본 역할은 문서 생성")
+
+    for group in ("files", "unlinked"):
+        if group == "unlinked":
+            bd.ref_link(root, reply["rev"], "none", {"crop_id": crop["id"]})
+        for smart in (False, True):
+            view = bd.refs_state(root, smart_refs=True) if smart else bd.refs_state(root)
+            for rows in (view["crops"][0][group], view["all_files"]):
+                row = next(f for f in rows if f["name"] == name)
+                check(row["origin"] == "ps" and (row.get("ref_role") == "style" if smart else "ref_role" not in row),
+                      f"W1R9 역할만 있는 PS 파일 출처 {group}/{smart}/{row['role']}")
+
+
+def _w1ar_edits(dp, root, apply):
+    bd, rf = dp.board, dp.refs
+    one, two = apply()
+    cid, name, matched = one["id"], one["refs_auto"][0], two["refs_auto"][0]
+    check(_w1ar_legacy(dp, root) == ("ee57aa209e450e0ce1e51c3a6f9a74f1b02c71228bf224cfb5067c7ffbc438c5",
+                                    "3f47adadd95bcda4b4e1f4db7cbc80de5a9ae530ea921a3e29dc257a7632c48d"),
+          "W1R3 기존 매니페스트 파일과 GET /refs 전체 응답 바이트")
+    before = Path(root, store.MANIFEST_NAME).read_bytes()
+    apply()
+    check(Path(root, store.MANIFEST_NAME).read_bytes() == before, "W1R3 선택 값 없는 Import 재실행은 파일 바이트 유지")
+
+    def rev():
+        return (rf.load_refs(root) or {}).get("rev")
+
+    def link(op, *, smart=True, **data):
+        return bd.ref_link(root, rev(), op, {"crop_id": cid, **data}, smart_refs=smart)
+
+    def pool(op, **data):
+        return bd.ref_pool(root, rev(), op, data, smart_refs=True)
+
+    def status():
+        return [r["status"] for r in bd.refs_state(root)["crops"]]
+
+    def rejected(call, message):
+        try:
+            call()
+        except bd._Reject as e:
+            check(e.status == 400 and e.message == message, f"W1R4 400 문구 {e.message}")
+        else:
+            check(False, f"W1R4 거절 누락 {message}")
+
+    rejected(lambda: link("set_send_all", smart=False, send_all=True),
+             "op 는 fix, none, unfix, add, main, move, remove, hold, restore, relink 중 하나여야 합니다")
+    rejected(lambda: bd.ref_pool(root, None, "set_role", {"name": name}), "알 수 없는 보관함 작업입니다")
+    for op, fields in (("set_send_all", {}), ("set_send_all", {"send_all": 1}), ("add", {"name": name, "send_all": None})):
+        rejected(lambda: link(op, **fields), "send_all 은 true/false 여야 합니다")
+    rejected(lambda: pool("set_role", name=name, ref_role=[]), f"ref_role 은 {rf.REF_ROLES} 중 하나여야 합니다")
+    for bad_name in (rf.HELD_DIR + "/" + name, rf.DELETED_DIR + "/" + name):
+        expect_raises(lambda: pool("set_role", name=bad_name, ref_role="style"), "W1R4 보류·삭제 경로 거절", contains="경로")
+    expect_raises(lambda: pool("set_role", name="absent.png", ref_role="style"), "W1R4 없는 파일", FileNotFoundError)
+    check(rev() is None and status() == ["same", "same"], "W1R4 잘못된 요청은 문서를 만들지 않음")
+
+    reply = link("set_send_all", send_all=True)
+    check(reply["crop"]["send_all"] and reply["rev"] == 0 and rf.load_refs(root)["links"][cid]["fixed"]["why"] == "edit",
+          "W1R4 set_send_all 최초 편집 고정")
+    for op, call in (("set_send_all", lambda: bd.ref_link(root, None, "set_send_all", {"crop_id": cid, "send_all": False}, smart_refs=True)),
+                     ("add", lambda: bd.ref_link(root, None, "add", {"crop_id": cid, "name": name, "send_all": False}, smart_refs=True)),
+                     ("set_role", lambda: bd.ref_pool(root, None, "set_role", {"name": name, "ref_role": "style"}, smart_refs=True))):
+        expect_raises(call, f"W1R4 낡은 rev {op}", rf.RefsConflict)
+    legacy_add = link("add", smart=False, name=name, send_all="ignored")
+    check(legacy_add["rev"] == 0 and "send_all" not in legacy_add["crop"] and link("add", name=name)["crop"]["send_all"],
+          "W1R4 꺼진 add의 값 · 켜진 add의 생략은 저장값 유지")
+    apply()
+    check(status() == ["same", "same"] and link("add", name=name, send_all=False)["crop"]["status"] == "pending",
+          "W1R5 파일 목록이 같은 add · send_all만 끄면 미반영")
+    check("send_all" not in rf.load_refs(root)["links"][cid] and "refs_send_all" not in apply()[0], "W1R5 기본 키 제거")
+    link("add", name=name, send_all=True)
+    apply()
+    pool("set_role", name=name, ref_role="style")
+    ans = pool("set_role", name=matched, ref_role="pose_guide")
+    check(ans == {"ok": True, "rev": rev(), "name": matched, "ref_role": "pose_guide"}, "W1R4 역할 저장 응답")
+    pool("set_role", name="guide.png", ref_role="style")
+    check(status() == ["pending", "pending"] and "레퍼런스 미반영(2크롭)" in bd._import_pending(root, store.load_manifest(root), bd.pl.defaults(root)),
+          "W1R5 연결·이름 매칭의 역할만 바뀌어도 두 미반영 판정에 반영")
+    legacy = bd.refs_state(root)
+    check(all(token not in bd._json(legacy).body for token in (b'"send_all"', b'"ref_role"', b'"roles"')), "W1R5 꺼진 응답의 추가 키 없음")
+    view = bd.refs_state(root, smart_refs=True)
+    a, b = view["crops"]
+    check(a["send_all"] and a["manifest"]["send_all"] and a["manifest"]["roles"] == {} and not b["send_all"]
+          and a["files"][0]["ref_role"] == "style" and b["files"][0]["ref_role"] == "pose_guide"
+          and view["pool"][0]["ref_role"] == "style", "W1R5 현재 역할과 마지막 Import 값 구별")
+    one, two = apply()
+    check(status() == ["same", "same"] and one["refs_send_all"] is True and one["refs_roles"] == {name: "style"}
+          and "refs_send_all" not in two and two["refs_roles"] == {matched: "pose_guide"}, "W1R5 재반영 · 이름 매칭 역할")
+    for file in (name, matched, "guide.png"):
+        pool("set_role", name=file, ref_role="design")
+    check(not rf.load_refs(root)["files"] and all("refs_roles" not in c for c in apply()), "W1R5 기본 역할로 복귀하면 최소 기록과 역할 키 제거")
+    check(all(f["ref_role"] == "design" for f in bd.refs_state(root, smart_refs=True)["all_files"]), "W1R5 전체 파일 행의 기본 역할")
+    old_rev = rev()
+    added = link("add", name="guide.png", send_all=False)
+    previous = json.loads(Path(root, rf.REFS_HISTORY_DIR, f"r{old_rev}.json").read_bytes())
+    check(added["rev"] == old_rev + 1 and not added["crop"]["send_all"] and "guide.png" in rf.load_refs(root)["links"][cid]["files"]
+          and "guide.png" not in previous["links"][cid]["files"] and previous["links"][cid]["send_all"] is True,
+          "W1R4 add의 파일과 다중 전송 값은 같은 rev와 이력에 반영")
+    refs_bytes = Path(root, rf.REFS_NAME).read_bytes()
+    expect_raises(lambda: bd.ref_link(root, old_rev, "set_send_all", {"crop_id": cid, "send_all": True}, smart_refs=True),
+                  "W1R10 set_send_all의 낡은 숫자 rev 충돌", rf.RefsConflict)
+    expect_raises(lambda: bd.ref_pool(root, old_rev, "set_role", {"name": name, "ref_role": "style"}, smart_refs=True),
+                  "W1R10 set_role의 낡은 숫자 rev 충돌", rf.RefsConflict)
+    check(Path(root, rf.REFS_NAME).read_bytes() == refs_bytes, "W1R10 충돌 뒤 refs.json 바이트 유지")
+    link("set_send_all", send_all=True)
+    rf.update_refs(root, lambda d: d["links"].update(orphan=d["links"].pop(cid)), expect_rev=rev())
+    check(link("relink", crop_id="orphan", to=cid)["crop"]["send_all"], "W1R6 고아 연결의 send_all이 새 크롭으로 이동")
+    cleared = link("none")
+    doc = rf.load_refs(root)
+    empty_link = {"main": None, "files": []}
+    expected_sig = rf.refs_sig({**doc, "links": {cid: empty_link}}, doc["refs_dir"])
+    check("send_all" not in doc["links"][cid] and cleared["crop"]["send_all"] is False, "W1R11 none이 저장·응답 양쪽에서 다중 전송을 해제")
+    check(rf.refs_sig(doc, doc["refs_dir"]) == expected_sig and "refs_send_all" not in apply()[0],
+          "W1R11 none 뒤 지문과 Import에 다중 전송 값 없음")
+    check(not link("add", name=name)["crop"]["send_all"], "W1R11 none 뒤 add는 이전 전송 설정을 되살리지 않음")
+    link("set_send_all", send_all=True)
+    for op in ("remove", "hold"):
+        result = link(op, name=name)
+        check(result["crop"]["files"] == [] and result["crop"]["send_all"], f"W1R11 {op}로 마지막 파일을 빼도 편집 설정 유지")
+        if op == "hold":
+            link("restore", name=result["held"])
+        else:
+            link("add", name=name)
+    check(not link("unfix")["crop"]["send_all"] and cid not in rf.load_refs(root)["links"], "W1R6 고정 해제는 표지도 제거")
+    apply()
+
+
+def _w1ar_preserve(dp, root, folder):
+    from unittest.mock import patch
+    bd, rf = dp.board, dp.refs
+    crop = store.load_manifest(root)["crops"][0]
+    cid, name = crop["id"], crop["refs_auto"][0]
+    sheet = Path(root, "sheet.png")
+    Image.new("RGB", (256, 256), "red").save(sheet)
+    cut = bd.ref_cut(root, {"sheet": sheet.name, "rect": [0, 0, 128, 128], "method": "rect"})
+
+    def rev():
+        return rf.load_refs(root)["rev"]
+
+    def pool(op, **data):
+        return bd.ref_pool(root, rev(), op, data, smart_refs=True)
+
+    def role(key):
+        return rf.ref_role_of(rf.load_refs(root), key)
+
+    def save(**data):
+        return bd.ref_save(root, rev(), {"req": cut["req"], "transform": {}, **data}, smart_refs=True)
+
+    # 디스크 이름과 기록 키가 다를 때도 기존 메타데이터와 역할을 같은 기록에서 옮긴다.
+    rf.update_refs(root, lambda d: d["files"].update({name.upper(): {"tag": "before"}}), expect_rev=rev())
+    pool("set_role", name=name, ref_role="style")
+    check(rf.load_refs(root)["files"] == {name.upper(): {"tag": "before", "ref_role": "style"}}, "W1R7 기존 키와 다른 필드 보존")
+    saved = save(crop_id=cid, role="main")
+    held = saved["held"]
+    check(saved["file"] == name and role(name) == role(rf.HELD_DIR + "/" + held) == "style"
+          and saved["crop"]["held"][0]["ref_role"] == "style", "W1R7 교체한 대표와 보류 원본의 역할")
+    pool("set_role", name=name, ref_role="design")
+    check("ref_role" not in rf.load_refs(root)["files"][name] and role(rf.HELD_DIR + "/" + held) == "style",
+          "W1R7 편집 기록은 남기고 새 파일 역할만 초기화")
+    pool("set_role", name=name, ref_role="pose_guide")
+    for smart in (False, True):
+        rows = bd.refs_state(root, smart_refs=smart)["all_files"]
+        check(next(f["origin"] for f in rows if f["name"] == name) == "studio", f"W1R9 저장한 파일은 역할이 있어도 Studio 출처 {smart}")
+    h = bd.ref_link(root, rev(), "hold", {"crop_id": cid, "name": name}, smart_refs=True)["held"]
+    check(role(rf.HELD_DIR + "/" + h) == "pose_guide", "W1R7 연결 파일 보류")
+    bd.ref_link(root, rev(), "restore", {"crop_id": cid, "name": h}, smart_refs=True)
+    check(role(name) == "pose_guide", "W1R7 연결 파일 복원")
+    aux = rf.ref_file_name(crop["name"], "aux", "extra")
+    rf.update_refs(root, lambda d: d["files"].update({aux.upper(): {"ref_role": "style"}}), expect_rev=rev())
+    saved = save(crop_id=cid, role="aux", desc="extra")
+    check(saved["file"] == aux and role(aux) == "style", "W1R7 파일만 사라진 역할 기록의 편집 저장")
+    pool("set_role", name=aux, ref_role="design")
+    check(all("ref_role" not in rec for key, rec in rf.load_refs(root)["files"].items() if rf.ref_key(key) == rf.ref_key(aux)),
+          "W1R7 표기가 다른 중복 역할 기록 없이 초기화")
+
+    other = store.load_manifest(root)["crops"][1]
+    for position, desc in (("main", None), ("aux", "legacy")):
+        filename = rf.ref_file_name(other["name"], position, desc)
+        old_key, original = filename.upper(), {"tag": "old"}
+        rf.update_refs(root, lambda d: d["files"].update({old_key: original}), expect_rev=rev())
+        saved = save(crop_id=other["id"], role=position, desc=desc)
+        files = rf.load_refs(root)["files"]
+        record = files.get(filename, {})
+        check(saved["file"] == filename and record.get("for") == other["id"] and record.get("size") == saved["size"]
+              and record.get("cut", {}).get("steps") == [cut["req"]] and "ref_role" not in record,
+              f"W1R10 역할 없는 기록을 다시 저장하면 저장 이름에 새 기록 {position}")
+        if position == "main":
+            check(saved["held"] == filename and old_key not in files and files.get(rf.HELD_DIR + "/" + filename) == original,
+                  "W1R10 원본 파일이 있으면 옛 기록은 보류 파일로 이동")
+        else:
+            check(saved["held"] is None and files.get(old_key) == original, "W1R10 원본 파일만 없으면 다른 대소문자의 옛 기록 보존")
+
+    saved = save(desc="pool")
+    n = saved["file"]
+    check(saved["pool"][0]["ref_role"] == "design", "W1R7 보관함 저장 응답의 기본 역할")
+    pool("set_role", name=n, ref_role="pose_guide")
+    renamed = pool("rename", name=n, desc="guide")["file"]
+    check(role(renamed) == "pose_guide", "W1R7 보관함 이름 변경")
+    held = pool("hold", name=renamed)["file"]
+    check(role(rf.HELD_DIR + "/" + held) == "pose_guide" and bd.refs_state(root, smart_refs=True)["pool_held"][0]["ref_role"] == "pose_guide",
+          "W1R7 보관함 보류")
+    restored = pool("restore", name=held)["file"]
+    check(role(restored) == "pose_guide", "W1R7 보관함 복원")
+    with patch.object(bd, "_project_roots", return_value=[]):
+        deleted = pool("delete", items=[{"name": restored}])["deleted"][0]
+        check(rf.load_refs(root)["deleted"][deleted]["record"]["ref_role"] == "pose_guide", "W1R7 보관함 삭제 기록")
+        restored = pool("undelete", name=deleted)
+        check("role_dropped" not in restored and role(restored["file"]) == "pose_guide", "W1R7 보관함 되살리기")
+        deleted = pool("delete", items=[{"name": restored["file"]}])["deleted"][0]
+        Image.new("RGBA", (17, 16), "green").save(folder / rf.DELETED_DIR / deleted)
+        restored = bd.ref_pool(root, rev(), "undelete", {"name": deleted})
+        check(restored.get("role_dropped") == "pose_guide" and restored["file"] not in rf.load_refs(root)["files"],
+              "W1R7 픽셀이 바뀌어 기록을 버리면 플래그가 꺼져도 사라진 역할을 알림")
+
+
+async def _w1ar_route_checks(dp, root, request, enabled):
+    crop = store.load_manifest(root)["crops"][0]
+    cid, name = crop["id"], crop["refs_auto"][0]
+    key = store.root_key(root)
+    status, state = await request("GET", "/refs?root=" + key)
+    rev = state["rev"]
+    check(status == 200 and ("send_all" in state["crops"][0]) == enabled, "W1R8 GET /refs 앱 설정")
+    status, link = await request("POST", "/refs/link", {"root": key, "rev": rev, "crop_id": cid, "op": "set_send_all", "send_all": True})
+    if enabled:
+        check(status == 200 and link["crop"]["send_all"], "W1R8 편집 응답까지 설정 전달")
+        rev = link["rev"]
+    else:
+        check(status == 400 and "set_send_all" not in link["error"], "W1R8 꺼진 연결 op 문구")
+    body = {"root": key, "rev": rev, "name": name, "op": "set_role", "ref_role": "style"}
+    status, result = await request("POST", "/refs/pool", body)
+    if enabled:
+        check(status == 200 and result["ref_role"] == "style", "W1R8 보관함 앱 설정 전달")
+        status, _ = await request("POST", "/refs/pool", dict(body, rev=rev - 1))
+        check(status == 409, "W1R8 보관함 낡은 rev → 409")
+        for op in ("set_send_all", "add"):
+            status, _ = await request("POST", "/refs/link", {"root": key, "rev": rev - 1, "crop_id": cid, "op": op, "name": name, "send_all": False})
+            check(status == 409, f"W1R8 {op} 낡은 rev → 409")
+    else:
+        check(status == 400 and result["error"] == "알 수 없는 보관함 작업입니다", "W1R8 꺼진 보관함 op 문구")
+    doc = dp.refs.load_refs(root)
+    body = {"root": key, "rev": doc["rev"], "req": doc["files"][name]["cut"]["steps"][-1], "transform": {}}
+    status, result = await request("POST", "/refs/save", dict(body, crop_id=cid, role="main"))
+    check(status == 200 and ("send_all" in result["crop"]) == enabled, "W1R8 크롭 저장 응답의 앱 설정")
+    status, result = await request("POST", "/refs/save", dict(body, rev=result["rev"], desc="route"))
+    check(status == 200 and ("ref_role" in result["pool"][0]) == enabled, "W1R8 보관함 저장 응답의 앱 설정")
+
+
+async def _w1ar_routes(dp, root, *, socket):
+    from unittest.mock import AsyncMock, patch
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+    bd = dp.board
+    with patch.object(bd, "_root_param", return_value=root):
+        for server, flag in ((True, False), (False, True), (True, True)):
+            app = web.Application()
+            app[bd.SMART_REFS_ENABLED] = flag
+            app.router.add_get("/refs", bd.refs_handler)
+            app.router.add_post("/refs/link", bd.refs_link_handler)
+            app.router.add_post("/refs/pool", bd.refs_pool_post_handler)
+            app.router.add_post("/refs/save", bd.refs_save_handler)
+            with patch.object(bd, "server_mode", return_value=server):
+                if socket:
+                    async with TestClient(TestServer(app)) as client:
+                        async def request(method, url, data=None):
+                            async with client.request(method, url, json=data) as response:
+                                return response.status, await response.json()
+                        await _w1ar_route_checks(dp, root, request, server and flag)
+                else:
+                    async def request(method, url, data=None):
+                        req = make_mocked_request(method, url, headers={"Content-Type": "application/json"}, app=app)
+                        req.read = AsyncMock(return_value=json.dumps(data).encode())
+                        response = await (await app.router.resolve(req)).handler(req)
+                        return response.status, json.loads(response.body)
+                    await _w1ar_route_checks(dp, root, request, server and flag)
+
+
+def wave1a_refs_unit():
+    """Wave 1 묶음 1-A 갈래 R — 선택 키의 바이트 호환성·Import·편집·역할 보존."""
+    section("Wave 1 묶음 1-A — 레퍼런스 데이터·라우트 (wave1a_refs_unit)")
+    from tempfile import mkdtemp
+    dp = _dp_package()
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="wave1a_refs_", dir=OUT_ROOT.resolve()))
+    with _v2b_env(dp, out):
+        root, folder, apply = _w1ar_project(dp, out)
+        _w1ar_schema(dp.refs, folder)
+        _w1ar_edits(dp, root, apply)
+        _w1ar_preserve(dp, root, folder)
+        _w1ar_ps_role(dp, out / "ps")
+        asyncio.run(_w1ar_routes(dp, root, socket=False))
+        asyncio.run(_w1ar_routes(dp, root, socket=True))
+
+
+# ── 갈래 P ────────────────────────────────────────────────────────────
+# (이 줄 아래 ~ 묶음 끝 표지 위 = 갈래 P 의 자리: 도우미 _w1ap_* · wave1a_prompt_unit)
+# ──────────────────────────────────────────────────────────────────────
+def _w1ap_render():
+    target = {"tid": "A", "name_en": "ornament"}
+    crop = {"id": "c1", "source": "canvas", "targets": [target],
+            "refs_auto": ["pose", "design", "style", "pose"], "refs_main": "design"}
+    ov = {"targets": [{"id": "A", "detail": "gold rim"}]}
+    tags = {"pose": "pose_guide", "style": "style", "design": "design", "unused": "style", "odd": []}
+
+    def build(c, t=None, folder="", overrides=ov):
+        return P.spec_from_manifest(c, t, folder, {}, overrides)
+
+    old = build(crop)
+    expected = {"crop_id": "c1", "canvas": "canvas", "guide": None, "before_paste": None, "ref_style": "at",
+                "style_note": "", "preserve": [], "notes": "", "targets": [
+                    {"id": "A", "name": "ornament", "mode": "ref_correct", "refs": ["design"], "detail": "gold rim"}],
+                "warnings": ["A: 대표 레퍼런스: design (Studio 연결, 후보 4개)"]}
+    check(old == expected == build(dict(crop, refs_roles=tags, refs_send_all=1)), "W1P1 기본 선택·경고·스펙 불변")
+    all_refs = dict(crop, refs_send_all=True, refs_roles=tags)
+    check(build(all_refs)["targets"][0]["refs"] == ["design", "pose", "style"]
+          and build(dict(all_refs, refs_main="gone"))["targets"][0]["refs"] == ["pose", "design", "style"],
+          "W1P1 전체 전송은 대표 먼저·중복 제거·대표가 없으면 원래 순서")
+    explicit = build(all_refs, dict(target, refs=["style", "odd"]), "folder")
+    check(explicit["ref_roles"] == {os.path.join("folder", "style"): "style"} and len(explicit["targets"][0]["refs"]) == 2,
+          "W1P1 타깃 refs 우선·실제 쓰는 비기본 역할에만 폴더를 붙임")
+    override = build(all_refs, dict(target, refs=["style"]), overrides={"targets": [{"id": "A", "refs": ["pose"]}]})
+    restore = build(all_refs, dict(target, mode="self_restore", refs=["style"]))
+    check(override["ref_roles"] == {"pose": "pose_guide"} and override["targets"][0]["refs"] == ["pose"]
+          and restore["targets"][0]["refs"] == [] and "ref_roles" not in restore, "W1P1 오버라이드 우선·self_restore 0장")
+
+    first = dict(old["targets"][0], refs=["pose", "designA"])
+    second = dict(first, id="B", name="strap", refs=["designB", "style", "pose"])
+    spec = dict(old, targets=[first, second], ref_roles={"style": "style", "pose": "pose_guide"})
+    style = ("art-direction and rendering finish reference ONLY. Take only line quality, shading, material rendering, "
+             "color mood, and finish; NEVER copy its pose, composition, subject, or layout.")
+    pose = ("pose and structural guide ONLY (3D blocking, sketch, or anatomy crop). Match ONLY pose, perspective, proportions, "
+            "and anatomical connection; NEVER paste it as an extra person/object or copy its raw untextured shading.")
+    for form in ("at", "both", "plain"):
+        s = dict(spec, ref_style=form)
+        before = copy.deepcopy(s)
+        full = P.render(s)
+        check(all(P.apply_role_legend(full, roles, spec=s) is full for roles in (None, {}, {"designA": "design"}, {"absent": "style"})),
+              f"W1P2 {form} 범례가 그대로면 같은 객체")
+        variants = P.variants(s)
+        v = variants["V1_standard"]
+        check(v["images"] == ["canvas", "pose", "designA", "designB", "style"] and v["images"] == full["images"]
+              and v["legend"] == [line.partition(": ")[0] + ": " + {1: pose, 4: style}[i] if i in (1, 4) else line
+                                   for i, line in enumerate(full["legend"])]
+              and v["legend"] == v["prompt"].splitlines()[1:6], f"W1P2 {form} 업로드 순서·역할별 범례 원문")
+        tok = "Image " if form == "plain" else "@image"
+        for name, variant in variants.items():
+            numbers = [3] if name == "V2_isolate_A" else ([2] if name == "V2_isolate_B" else [3, 4])
+            lines = [line for line in variant["prompt"].splitlines() if "(reference:" in line]
+            check(len(lines) == len(numbers) and all(f"(reference: {tok}{n})" in line for n, line in zip(numbers, lines)),
+                  f"W1P2 {form}/{name} 타깃별 디자인만 해당 변형 번호로 한 번 치환")
+        check(s == before, f"W1P2 {form} 스펙 불변")
+        # 그림 경로에도 번호가 들어갈 수 있다. 업로드 순서와 사용자 문구는 전체 판을 기준으로 한다.
+        design = "Image 2.png"
+        user_target = dict(first, name="Image 2 ornament", refs=["pose", design],
+                           detail="as in Image 2", must_not=["the crease of @image2"])
+        user_spec = dict(s, targets=[user_target], notes="Keep the hand pose of @image2",
+                         preserve=["the \ue000 mark of Image 2"])
+        user = P.variants(user_spec)["V1_standard"]
+        check(user["images"] == ["canvas", "pose", design]
+              and f"Image 2 ornament (reference: {tok}3)" in user["prompt"]
+              and f"match the Image 2 ornament in {tok}3: as in Image 2." in user["prompt"]
+              and "Remove the crease of @image2." in user["prompt"]
+              and "especially the \ue000 mark of Image 2" in user["prompt"]
+              and user["prompt"].endswith("Notes: Keep the hand pose of @image2")
+              and re.findall(r"[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]", user["prompt"]) == ["\ue000"],
+              f"W1P2 {form} 사용자 글의 그림 번호·사설 문자 보존, 생성한 참조만 3번")
+
+    lowercase = dict(spec, targets=[dict(first, name="image 2 ornament")])
+    lower_prompt = P.variants(lowercase)["V1_standard"]["prompt"]
+    check("- Image 2 ornament (reference: @image3)" in lower_prompt and "Correct the image 2 ornament" in lower_prompt,
+          "W1P2 소문자 이름의 첫 글자를 대문자로 바꿔도 사용자 번호 보존")
+    for notes in (["Keep the hand of @image2", "x"],
+                  {"Image 2": {"refs": "use @image2", "literal": r"\ue000 ␟"}}):
+        data = dict(spec, targets=[first], notes=notes)
+        full_notes = P.render(data)["prompt"].partition("\nNotes: ")[2]
+        actual = P.variants(data)["V1_standard"]["prompt"]
+        check(actual.partition("\nNotes: ")[2] == full_notes and "(reference: @image3)" in actual,
+              f"W1P2 {type(notes).__name__} 원문 표기 보존·임시 표지 제거")
+        if isinstance(notes, list):
+            check(not re.search(r"\\[uU]|[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]", actual),
+                  "W1P2 목록을 출력한 전체 프롬프트에 사설 영역 문자와 유니코드 이스케이프 없음")
+
+    for path, role, fields, target in (
+            ("canvas", "style", {}, first),
+            ("guide", "pose_guide", {"guide": "guide"}, dict(first, mode="sketch_guide", guide_color="red")),
+            ("before", "style", {"before_paste": "before"}, dict(first, mode="paste_harmonize"))):
+        roles = {path: role, "finish": "style"}
+        collision = dict(old, **fields, targets=[dict(target, refs=[path, "finish"])], ref_roles=roles)
+        full = P.render(collision)
+        index = full["images"].index(path)
+        for route, result in (("템플릿", P.variants(collision)["V1_standard"]),
+                              ("본문", P.render_body(collision, "Repair @image1.")),
+                              ("범례", P.apply_role_legend(full, roles))):
+            check(result["legend"][index] == full["legend"][index] and full["legend"][index] in result["prompt"]
+                  and result["legend"][-1].endswith(style), f"W1P2 {route} {path} 겸용 그림은 기준 범례, 전용 참조만 화풍 범례")
+
+    multiline_target = dict(first, ref_object="rim\nmarked @image2", ref_ignore="edge\n\nCanvas: sample")
+    multiline_spec = dict(spec, ref_style="both", targets=[multiline_target])
+    multi = P.variants(multiline_spec)["V1_standard"]
+    expected_legend = ["- Image 1 (@image1): the canvas: a crop of a finished illustration. This is the image to edit.",
+                       "- Image 2 (@image2): " + pose,
+                       "- Image 3 (@image3): design reference for the target (rim\nmarked @image2). Ignore edge\n\nCanvas: sample."]
+    check(multi["legend"] == expected_legend and
+          multi["prompt"].startswith("\n".join([P.PROMPT_HEAD, *expected_legend, "", "Canvas: Edit @image1 "]))
+          and "match rim\nmarked @image2 in @image3:" in multi["prompt"],
+          "W1P2 both 범례 머리 원문·여러 줄 설명 뒤의 Canvas 경계·타깃 문구")
+    solo = dict(spec, guide="guide", targets=[dict(first, mode="sketch_guide", guide_color="green", refs=["pose"])])
+    fallback = P.variants(solo)["V1_standard"]
+    guide = ("Guide: @image2 is @image1 with annotation marks (green outline). The marks only show where things go and how"
+             " much area they cover; they are not artwork. The output must contain no trace of them.")
+    check(fallback["images"] == ["canvas", "guide", "pose"] and "Use the other images" in fallback["prompt"]
+          and "placement guide:" in fallback["legend"][1] and "\n" + guide + "\nTarget:\n" in fallback["prompt"]
+          and "(no reference): Repair the ornament" in fallback["prompt"]
+          and fallback["targets"][0]["mode"] == "sketch_guide" and any("디자인 레퍼런스가 없어" in w for w in fallback["warnings"]),
+          "W1P2 디자인 없는 스케치 타깃은 가이드 범례·규칙을 보존하고 기본 글만 self_restore")
+    label = "green\nTarget:\nmark"
+    marked = dict(solo, targets=[dict(solo["targets"][0], guide_color=label)])
+    check("\n" + guide.replace("green outline", label + " outline") + "\nTarget:\n" in P.variants(marked)["V1_standard"]["prompt"],
+          "W1P2 표시 이름에 타깃 머리와 같은 줄이 들어 있어도 가이드 규칙 전체를 보존")
+    shared = dict(solo, targets=[solo["targets"][0], dict(second, mode="sketch_guide", guide_color="red", refs=["designB"])])
+    shared_prompt = P.variants(shared)["V1_standard"]["prompt"]
+    check(shared_prompt.count("\nGuide: ") == 1 and "annotation marks (red outline = Target B)" in shared_prompt,
+          "W1P2 다른 타깃이 가이드를 계속 쓰면 그 표시 목록만 유지")
+    two_guided = dict(solo, targets=[dict(solo["targets"][0], id="A\na"),
+                                     dict(solo["targets"][0], id="B\nb", guide_color="red")])
+    two_prompt = P.variants(two_guided)["V1_standard"]["prompt"]
+    two_rule = guide.replace("green outline", "green outline = Target A\na and red outline = Target B\nb")
+    check("\n" + two_rule + "\nTargets (change only these):\n" in two_prompt,
+          "W1P2 여러 스케치 타깃 ID 속 줄바꿈까지 가이드 규칙 전체 복원")
+    body = "Use @image2 for pose.\nKeep the finish of @image5."
+    plain = P.render_body(spec, body, ref_roles={})
+    tagged = P.render_body(spec, body)
+    check(tagged["prompt"] == plain["prompt"].replace(plain["legend"][1], "- @image2: " + pose, 1)
+          .replace(plain["legend"][4], "- @image5: " + style, 1) and tagged["images"] == plain["images"]
+          and tagged["legend"] == tagged["prompt"].splitlines()[1:6], "W1P2 본문·틀은 바이트 보존, 범례 두 줄만 바뀜")
+
+
+async def _w1ap_blocked_assist(dp, assist, view, root):
+    from aiohttp.test_utils import make_mocked_request
+    from unittest.mock import AsyncMock, Mock, patch
+
+    accounts, client = Mock(), Mock()
+    accounts.ensure_access = AsyncMock()
+    accounts.context.return_value = {"client": client, "token_of": lambda: "fixture"}
+    method, path, handler = assist.routes(accounts)[0]
+    req = make_mocked_request(method, path, headers={"Content-Type": "application/json"})
+    data = {k: view[k] for k in ("crop_id", "crop_sig", "seen")} | {"root": store.root_key(root)}
+    req.read = AsyncMock(return_value=json.dumps(data).encode())
+    with patch.object(dp.runner, "mock_enabled", return_value=False):
+        response = await handler(req)
+    check(response.status == 409 and json.loads(response.body) == {"error": view["why"], "reason": "bad_spec"}
+          and not client.mock_calls and accounts.ensure_access.await_count == 0, "W1P5 중복은 작성 라우트가 계정 확인·Forge 호출 전에 거절")
+
+
+def _w1ap_project(dp, out):
+    from PIL.PngImagePlugin import PngInfo
+    from unittest.mock import patch
+
+    specs = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_v2")
+    assist = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_assist")
+    model = "ideogram-4.5"
+    args = _v2b_args(dp.board.pl, model, variants="V1", ref_style="at")
+    handle, root = _fx_project(dp, out, "smart", [("001_panel | A: panel", [0, 0, 64, 64])], texture(64, 64, 7))
+    m = store.load_manifest(root)
+    crop = m["crops"][0]
+    cid = crop["id"]
+    folder = Path(root, "refs")
+    folder.mkdir(exist_ok=True)
+    names = ["pose.png", "design.png", "style.png"]
+    for i, name in enumerate(names):
+        Image.new("RGB", (8, 8), (i * 70, 20, 40)).save(folder / name)
+    m["source"] = dict(m.get("source") or {}, refs_dir=str(folder))
+    crop.update(refs_auto=names, refs_main=names[1])
+    store.save_manifest(root, m)
+    dp.board.pl.update(root, 0, "prepare", args)
+    spath = Path(root, "specs", cid + ".json")
+
+    def view():
+        return specs.spec_view(root, cid)
+
+    def prepare():
+        _, _, report = dp.BMKDesignPatchPrepare().run(handle, **args)
+        return store.load_manifest(root)["jobs"], report
+
+    def put(**fields):
+        manifest = store.load_manifest(root)
+        manifest["crops"][0].update(fields)
+        store.save_manifest(root, manifest)
+
+    def manual(v, body):
+        return specs._save(root, {k: v[k] for k in ("crop_id", "seen", "crop_sig")} | {"raw_prompt_override": body})
+
+    body = "Repair the panel in @image1 using @image2."
+    for source in ("template", "body"):
+        if source == "body":
+            manual(view(), body)
+        baseline, _ = prepare()
+        put(refs_send_all=False, refs_roles={names[1]: "design"})
+        default, _ = prepare()
+        check(json.dumps(default).encode() == json.dumps(baseline).encode() and len(default) == 1
+              and view()["state"] == source, f"W1P3 {source} 기본값과 키 생략의 작업·cell_key 바이트 불변")
+        manifest = store.load_manifest(root)
+        del manifest["crops"][0]["refs_send_all"], manifest["crops"][0]["refs_roles"]
+        store.save_manifest(root, manifest)
+    base_view = view()
+    writer, base_image = assist._writer_input(root, base_view, "detail", "@참조1")
+    check("send_all" not in base_view and all("ref_role" not in row for row in base_view["images"])
+          and writer == "<user_prompt>\nPurpose: Repair details of the specified target.\nInstruction (Korean, from the user): @image2"
+                        "\nImages:\n- @image1: the original crop to edit (attached)\n- @image2: a visual design reference (not attached)"
+                        "\nTargets in this crop: panel\n</user_prompt>", "W1P4 기본 화면 키 생략·작성기 글 바이트 불변")
+    manual(base_view, None)
+    put(refs_send_all=True, refs_roles={names[0]: "pose_guide", names[2]: "style"})
+    tagged = view()
+    manifest = store.load_manifest(root)
+    spec = P.spec_from_manifest(manifest["crops"][0], None, str(folder), {}, {})
+    check(P.v2_roles(spec, root) == [[kind, hashlib.sha256((folder / name).read_bytes()).hexdigest()]
+                                     for kind, name in zip(("ref", "ref_pose", "ref_style"), (names[1], names[0], names[2]))],
+          "W1P4 실제 구성은 파일 역할·업로드 순서·평탄화 전 바이트 지문")
+    check(tagged["send_all"] is True and tagged["images"][1:] == [
+        {"token": "@image2", "role": "ref", "label": names[1]},
+        {"token": "@image3", "role": "ref", "label": names[0], "ref_role": "pose_guide"},
+        {"token": "@image4", "role": "ref", "label": names[2], "ref_role": "style"}], "W1P4 조건부 태그와 참조 번호")
+    writer, image = assist._writer_input(root, tagged, "detail", "@참조3, @원본, @참조1, @참조2")
+    check("from the user): @image4, @image1, @image2, @image3" in writer and image == base_image
+          and "- @image2: a visual design reference (not attached)" in writer
+          and "- @image3: a pose and structural guide only" in writer and "- @image4: an art-direction and rendering finish" in writer
+          and "reconstruct occluded costume/equipment parts from the design reference while keeping the guide's pose" in writer,
+          "W1P4 역할별 작성기 글·가려진 부분 힌트·참조 치환 순번·첨부 크롭 동일")
+    for source in ("template", "body"):
+        v = tagged if source == "template" else manual(view(), body)
+        jobs, _ = prepare()
+        check(len(jobs) == 1 and jobs[0]["prompt"] == v["prompt_en"] and "art-direction and rendering finish reference ONLY" in v["prompt_en"]
+              and "pose and structural guide ONLY" in v["prompt_en"] and v["state"] == source
+              and [i["role"] for i in jobs[0]["inputs"]] == ["canvas", "ref", "ref", "ref"], f"W1P3 {source} 평탄화 뒤 실제 글·화면 일치")
+    manual(view(), None)
+    put(refs_roles={names[0]: "pose_guide", names[1]: "style", names[2]: "style"})
+    jobs, report = prepare()
+    check(len(jobs) == 1 and "(no reference)" in jobs[0]["prompt"] and "디자인 레퍼런스가 없어" in report,
+          "W1P3 디자인 없는 타깃은 작업 유지·보고에 경고")
+    # 합성 문서의 미반영 역할·연결 변경과 다른 파일의 편집을 구분한다.
+    refs = dp.board.drefs
+    refs.update_refs(root, lambda d: d.update(refs.new_refs(str(folder))), expect_rev=None, create=True)
+    seen = view()
+    refs.update_refs(root, lambda d: d["files"].update({"other.png": {"ref_role": "style"}}), expect_rev=None)
+    check(view()["seen"] == seen["seen"], "W1P4 관계없는 파일 편집은 토큰 유지")
+    refs.update_refs(root, lambda d: d["files"].update({names[0]: {"ref_role": "style"}}), expect_rev=None)
+    check(view()["seen"] != seen["seen"], "W1P4 연결 없으면 매니페스트 refs_auto의 현재 파일 역할로 충돌 감지")
+    try:
+        manual(seen, body)
+        check(False, "W1P4 미반영 역할 편집 뒤 옛 seen 거절")
+    except dp.board._Reject as exc:
+        check(exc.status == 409 and exc.extra["reason"] == "stale", "W1P4 미반영 역할 편집 뒤 옛 seen 거절")
+    refs.update_refs(root, lambda d: d["links"].update({cid: {"files": [names[1]], "main": names[1]}}), expect_rev=None)
+    seen = view()
+    refs.update_refs(root, lambda d: d["files"][names[0]].update(ref_role="pose_guide"), expect_rev=None)
+    check(view()["seen"] == seen["seen"], "W1P4 명시 연결 밖의 역할은 토큰 유지")
+    refs.update_refs(root, lambda d: d["links"][cid].update(send_all=True), expect_rev=None)
+    check(view()["seen"] != seen["seen"], "W1P4 미반영 send_all 변경은 토큰 변경")
+    try:
+        manual(seen, body)
+        check(False, "W1P4 미반영 send_all 편집 뒤 옛 seen 거절")
+    except dp.board._Reject as exc:
+        check(exc.status == 409 and exc.extra["reason"] == "stale", "W1P4 미반영 send_all 편집 뒤 옛 seen 거절")
+
+    extra = ["extra1.png", "extra2.png", "extra3.png"]
+    for i, name in enumerate(extra):
+        Image.new("RGB", (8, 8), (10, 20, i)).save(folder / name)
+    put(refs_auto=names + extra)
+    jobs, _ = prepare()
+    check(len(jobs) == 1 and len(jobs[0]["inputs"]) == 7
+          and dp.runner.blocked_reason(jobs[0], backend="forge") == "입력 이미지는 5장까지 보낼 수 있습니다.",
+          "W1P6 다중 전송 입력 7장을 기존 효과 모델 상한이 과금 전 차단")
+
+    meta = PngInfo()
+    meta.add_text("fixture", "same pixels")
+    with Image.open(folder / names[0]) as im:
+        im.save(folder / names[2], pnginfo=meta)
+    put(refs_auto=names)
+    why = "같은 내용의 레퍼런스 그림이 두 번 연결되어 있습니다 — 겹친 연결을 정리해 주세요"
+    with patch.object(dp.dprompt, "flatten_ref", wraps=dp.dprompt.flatten_ref) as flatten:
+        blocked = view()
+        calls = flatten.call_count
+        check(calls == 1 and view() == blocked and flatten.call_count == calls,
+              "W1P5 변경한 파일만 다시 평탄화·반복 미리보기는 픽셀 지문 재사용")
+    for source in ("template", "body"):
+        v = blocked if source == "template" else manual(blocked, body)
+        jobs, report = prepare()
+        check(v["state"] == "blocked" and v["why"] == why and not v["prompt_en"] and jobs == [] and why in report,
+              f"W1P5 {source} 파일은 다르고 픽셀이 같으면 미리보기와 Prepare 차단")
+    # 지시문이 있는, 작성 가능한 크롭에서도 Forge 접근 전 거절하는지 확인한다.
+    store.write_json_atomic(str(spath), P.v2_update({}, purpose="detail", user_instruction_ko="테두리 정리"))
+    asyncio.run(_w1ap_blocked_assist(dp, assist, view(), root))
+    (folder / names[2]).write_bytes((folder / names[0]).read_bytes())
+    check(view()["why"] == P.roles_problem([["ref_style", "a"], ["ref_pose", "a"]]) != why,
+          "W1P5 파일 지문도 같은 중복은 기존 문구")
+    put(refs_send_all=False)
+    store.write_json_atomic(str(spath), {"targets": [{"id": "A", "refs": names}]})
+    jobs, _ = prepare()
+    check(view()["state"] == "template" and len(jobs) == 1, "W1P5 전체 전송을 쓰지 않은 기존 템플릿 중복 처리는 그대로")
+
+    # 직접 지정한 두 원본은 PNG 메타데이터만 다르다. 전체 전송을 쓰지 않을 때 Prepare 는 한 그림으로 합친다.
+    with Image.open(folder / "design.png") as im:
+        im.save(folder / "style.png", pnginfo=meta)
+    manifest = store.load_manifest(root)
+    manifest["crops"][0].pop("refs_send_all")
+    manifest["crops"][0]["refs_roles"] = {"style.png": "style"}
+    store.save_manifest(root, manifest)
+    store.write_json_atomic(str(spath), {"targets": [{"id": "A", "refs": ["style.png", "design.png"]}]})
+    jobs, _ = prepare()
+    check((folder / "style.png").read_bytes() != (folder / "design.png").read_bytes() and len(jobs) == 1
+          and len(jobs[0]["inputs"]) == 2 and "- @image2: design reference for the target." in jobs[0]["prompt"]
+          and "(reference: @image2" in jobs[0]["prompt"] and "art-direction and rendering finish" not in jobs[0]["prompt"],
+          "W1P3 같은 픽셀로 합친 style·design 원본은 디자인 참조를 유지")
+    put(refs_roles={"style.png": "style", "design.png": "style"})
+    jobs, _ = prepare()
+    check(len(jobs) == 1 and "- @image2: art-direction and rendering finish reference ONLY" in jobs[0]["prompt"],
+          "W1P3 같은 픽셀로 합친 원본의 역할이 일치하면 그 범례를 유지")
+    store.write_json_atomic(str(spath), {"targets": [{"id": "A", "refs": ["design.png", "style.png"]}]})
+    for roles in ({"style.png": "style"}, {"design.png": "pose_guide", "style.png": "style"}):
+        put(refs_roles=roles)
+        jobs, _ = prepare()
+        check(len(jobs) == 1 and len(jobs[0]["inputs"]) == 2
+              and "- @image2: design reference for the target." in jobs[0]["prompt"]
+              and "(reference: @image2" in jobs[0]["prompt"], f"W1P3 역순 평탄화에서 섞인 역할은 디자인 범례 {roles}")
+
+    with Image.open(Path(root, crop["source"])) as im:
+        im.convert("RGB").save(folder / "crop_copy.png")
+    store.write_json_atomic(str(spath), {})
+    for send_all in (False, True):
+        put(refs_send_all=send_all, refs_roles={"crop_copy.png": "style"}, refs_auto=["crop_copy.png"], refs_main="crop_copy.png")
+        with patch.object(dp.dprompt, "variants", wraps=dp.dprompt.variants) as variants:
+            jobs, _ = prepare()
+        flat = variants.call_args.args[0]
+        check(len(jobs) == 1 and len(jobs[0]["inputs"]) == 1 and flat["canvas"] not in flat.get("ref_roles", {})
+              and jobs[0]["prompt"].splitlines()[1] == "- @image1: the canvas: a crop of a finished illustration. This is the image to edit."
+              and "(reference: @image1)" in jobs[0]["prompt"], f"W1P3 캔버스 픽셀과 같은 화풍 참조의 Prepare 범례·타깃 send_all={send_all}")
+
+
+def wave1a_prompt_unit():
+    """Wave 1 묶음 1-A 갈래 P(명세 D721–D726 · §3.2 ④) — 다중 레퍼런스 전송 · 역할 범례 후처리(본문·템플릿) · 해시 셋 분리 ·
+    GET /spec 의 조건부 키 · 픽셀 중복 사전 차단 · 작성기 글. --quick 포함."""
+    section("Wave 1 묶음 1-A — 프롬프트·작성 (wave1a_prompt_unit)")
+    from tempfile import mkdtemp
+
+    _w1ap_render()
+    v2 = P.v2_of({"_v2": {"purpose": "detail"}})
+    before = [["guide", "g"], ["ref", "a"], ["ref", "b"]]
+    after = [["guide", "g"], ["ref_style", "a"], ["ref_pose", "b"]]
+    # 기준 커밋 ee3f84c 의 v2_input_hash 결과. 세 번째 값은 스펙·연결 파일이 없을 때의 토큰 뒷부분이다.
+    check(P.v2_input_hash(v2, "m", before) == "700777d1adb21359e79bb07e"
+          and P.v2_input_hash(v2, "m", before, manual=True) == "b9d8c602cf82269ec93c6dcb", "W1P4 기본 AI·직접 입력 해시 바이트 불변")
+    check(P.v2_input_hash(v2, "m", [["ref_future", "a"]], manual=True) != P.v2_input_hash(v2, "m", [["ref", "a"]], manual=True),
+          "W1P4 직접 입력 해시는 두 가지 새 역할만 접음")
+    for source in ("manual", "assist"):
+        manual = source == "manual"
+        fingerprint = P.v2_input_hash(v2, "m", before, manual=manual)
+        saved = dict(v2, prompt={"source": source, "body_en": "Repair @image1.", "input_hash": fingerprint})
+        check((fingerprint == P.v2_input_hash(v2, "m", after, manual=manual)) == manual
+              and P.v2_state(saved, "m", after, 4)["state"] == ("body" if manual else "blocked"),
+              f"W1P4 {source} 역할만 바뀐 경우의 해시·작성본 상태")
+    dp = _dp_package()
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="w1p_", dir=OUT_ROOT.resolve()))
+    specs = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_v2")
+    check(specs._token(dp.dvlm, str(out), "c1", before) == "null.d24be2ec5d75", "W1P4 기본 편집 토큰 바이트 불변")
+    token = dp.board.set_scope(_fj_scope(out))
+    try:
+        with _v2b_env(dp, out):
+            _w1ap_project(dp, out)
+    finally:
+        dp.board.reset_scope(token)
+
+
+# ── Wave 1 묶음 1-A 끝 ────────────────────────────────────────────────
+
+
 def forge_models_unit():
     """Forge 2단계 공용 — 모델 표(bmk_design_patch_models)·생성 조건 키의 선택 재료 opts·응답 정본의 모델 절. 명세
     _proto/STUDIO_FORGE_MODELS_SPEC.md §3.1–§3.3. --quick 포함."""
@@ -81740,6 +83024,14 @@ if __name__ == "__main__":
         kv1_b_unit()
     if want("kv1_c_unit"):
         kv1_c_unit()
+    if want("wave1a_core_unit"):
+        wave1a_core_unit()
+    if want("wave1a_invariant_unit"):
+        wave1a_invariant_unit()
+    if want("wave1a_refs_unit"):
+        wave1a_refs_unit()
+    if want("wave1a_prompt_unit"):
+        wave1a_prompt_unit()
     if want("ux_v2c_post_pixels_unit"):
         ux_v2c_post_pixels_unit()
     if want("ux_v2c_post_unit"):
