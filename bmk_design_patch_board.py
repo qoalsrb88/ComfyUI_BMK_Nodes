@@ -4371,7 +4371,7 @@ def _pixel_sha(path: str, fp: list[int], im: Image.Image) -> str:
 
 def _ref_file(root: str, refs_dir: str, doc: dict | None, name: str, role: str, held: bool = False, *, smart_refs=False) -> dict:
     """GET /refs 의 파일 행 {name, role, size, bytes, origin, missing, outside_edit, thumb_url, thumb_url_512, record}. origin = "studio"(refs.json files 에
-    기록 — 보류된 것은 "_보류/<이름>" 키) | "ps". outside_edit = 기록의 sha(저장한 RGBA 의 pixel_sha)와 지금 파일이 다름(바깥에서 바뀜).
+    ref_role 외의 기록이 있음 — 보류된 것은 "_보류/<이름>" 키) | "ps". outside_edit = 기록의 sha(저장한 RGBA 의 pixel_sha)와 지금 파일이 다름(바깥에서 바뀜).
     record = 다시 열기(§4.6)용 기록 {sheet{path, layer, size, changed}, rect, cut, transform} | null(PS 파일·기록이 모자람) — changed = 지금
     시트 파일의 지문이 기록과 다르거나 시트가 없음. 이미지가 아니면(보류의 PSD) 크기·썸네일 없음."""
     key = f"{drefs.HELD_DIR}/{name}" if held else name
@@ -4379,7 +4379,8 @@ def _ref_file(root: str, refs_dir: str, doc: dict | None, name: str, role: str, 
     files = (doc or {}).get("files") or {}
     rk = _record_key(files, key)  # 이름 매칭 행은 디스크 이름 — S2 가 쓴 기록 키와 대소문자·NFC/NFD 가 달라도 찾음
     rec = files.get(rk) if rk else None
-    row = {"name": name, "role": role, "size": None, "bytes": None, "origin": "studio" if rec else "ps",
+    origin = "studio" if rec and rec.keys() != {"ref_role"} else "ps"
+    row = {"name": name, "role": role, "size": None, "bytes": None, "origin": origin,
            "missing": not os.path.isfile(path), "outside_edit": False, "thumb_url": None, "thumb_url_512": None, "record": None}
     if smart_refs:
         row["ref_role"] = (rec.get("ref_role", drefs.REF_ROLE_DEFAULT) if rec and drefs.same_refs_dir(doc["refs_dir"], refs_dir)
@@ -5507,9 +5508,12 @@ def ref_pool(root, rev, op, data, *, smart_refs=False):
             raise _Reject(400, f"ref_role 은 {drefs.REF_ROLES} 중 하나여야 합니다")
         folder = _refs_dir_for_write(store.load_manifest(root))
 
-        def mutate(d):
+        def require_file():
             if not os.path.isfile(os.path.join(folder, name)):
                 raise FileNotFoundError(f"레퍼런스 파일이 없습니다: {name}")
+
+        def mutate(d):
+            require_file()
             files = d["files"]
             key = _record_key(files, name) or name
             if role == drefs.REF_ROLE_DEFAULT:
@@ -5521,7 +5525,12 @@ def ref_pool(root, rev, op, data, *, smart_refs=False):
                 files.setdefault(key, {})["ref_role"] = role
             return drefs.ref_role_of(d, name)
 
-        effective, new_rev = _write_refs(root, rev, folder, mutate)
+        with _refs_write_lock(root):
+            if role == drefs.REF_ROLE_DEFAULT and not os.path.isfile(os.path.join(root, drefs.REFS_NAME)):
+                require_file()
+                effective, new_rev = role, None
+            else:
+                effective, new_rev = _write_refs(root, rev, folder, mutate)
         return {"ok": True, "rev": new_rev, "name": name, "ref_role": effective}
     if op == "delete":
         return _pool_delete(root, rev, data)
@@ -5954,6 +5963,7 @@ def ref_link(root: str, rev: int | None, op, data: dict, *, smart_refs=False) ->
                 ln.pop("send_all", None)
         if op == "none":
             ln["files"], ln["main"] = [], None
+            ln.pop("send_all", None)
         elif op == "add":
             _add_name(ln, name)
             if data.get("main") is True:
