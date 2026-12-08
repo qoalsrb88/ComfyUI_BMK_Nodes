@@ -70380,10 +70380,290 @@ def wave1a_core_unit():
 # ── 갈래 I ────────────────────────────────────────────────────────────
 # (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 I 의 자리: 기준 다이제스트 상수 · 도우미 _w1ai_* · wave1a_invariant_unit)
 # ──────────────────────────────────────────────────────────────────────
+# 구현 전 판 d47a9f6 의 값 — 이 표는 고치지 않는다.
+W1A_PINNED_ENV = "d2d8c9067aa5f900"
+W1A_PINNED_WRITTEN = {
+    "manual": "131e97ea378a574f6831b095",
+    "gpt-image-2.6-sunburst": "1b377f23515509b90710e0a2",
+    "gpt-image-2.5-sunburst": "64cdab04def93208d9896fe6",
+    "nano-banana-2.1": "61c1636a8d0c8f603f4c6078",
+}
+W1A_PINNED = {
+    "refs.json": "ad12dd6882fb6b1ee2400264e61abeb30c0caed33e9ae0a33f912b7b00037c91",
+    "refs_sig": "6809233ef536e722b46061e00e95a14947dfc9452f7d7d2878fc0f4e68c6efea",
+    "import.crops": "b237e37044ca64f00baa5818c831394ff70d6821760f8705c7560812b5f505ec",
+    "refs_state": "620aedd5fcaebff7fb8cbe4046122675309e4f0a17b1b7ecb454ad7d20782dab",
+    "refs_state.since": "8ec2c5cd16145190befff4ca6cbaf62397dbee5f200ce027d9641aedef1a26e6",
+    "pool": "cc7f88b409d2678da746c77057be3740a91455268f86229154d105a6b879f48f",
+    "spec_from_manifest": "78e209e9ef44f954a0117b653e11c220b19d05aa49a5b41342a8d3725da94316",
+    "render": "0fe433c1c90650455048040986519bce3011113c8fb1b163c8a824e9bad840ff",
+    "variants": "1d072db6f2ed6df93072810f03be05cbe2c372b2ecbe254a2e0c023221c62290",
+    "render_body": "dbd8797b612112f44d74c2380b8cbaeadb0bce917a9810c14521d0a8af96c686",
+    "v2_roles": "c6245986bdb448188c3ca89ada09680aaf23305e77554e2ff353920696973335",
+    "v2_layout": "8af8c457251dd6fea75cba7e24d54622dd7c55557885110d36be22d01f76cc8f",
+    "v2_input_hash": "6a48be94518dbdec9b3079dc64b4664c1d24cbb1971076d5d9c98b7c501a2bdd",
+    "v2_state": "8edb40560ab1d0b6e7b03c7a8a9bd26085983687f533804522251edfe05a2538",
+    "spec_view": "82fda5a6d651a5e061e9bd68f32eadd141438a2f22fc48aac71867c87c22a94d",
+    "_token": "95434f081031c91a5aa2dfaec839374ea74c1ba943d7daf9f10f77cf2e6371da",
+    "_writer_input": "3d345ab411c0892028d6abfe9f5612af79e5d161e6825c895c4f8d3360d2713d",
+    "prepare.local-gpt-image-2.6-sunburst": "2144ea585b10c6e29144d00a20b66d5a2e304ddbf99f66dc0bab7d1d3e07cd2a",
+    "op.fix": "f7a50800f47655d4656123459c4b549c88d6ce99b47d9fc655c0e8ec723da6f2",
+    "op.add": "2214097233b15c72291acbe7cb4b246edb903de2dfd8d1b05af5d96928c71eef",
+    "op.main": "87de7aa7650e7274122fbacdcd99e9902b2f805660bbe9c655d70ae24c54f1f7",
+    "op.remove": "d3429c5c42118307777f68ba59da3e2db89bca8213b36f6f2f874f96b0800af7",
+    "op.unfix": "2bb2093ecc0ca20a7f1827e413fd884c14c8d9919a554456dfdcbca656a2df31",
+    "op.rename": "c9595c7517796dccc1abb3311d39475f2870b0c2e9322d8fe3ba148cb6aef2c7",
+    "prepare.local-gpt-image-2.5-sunburst": "c107cc36539393d0c2a2b14a2b13a32689ec76061bdbbace55226308c6d8c77d",
+    "prepare.server-gpt-image-2.6-sunburst": "2144ea585b10c6e29144d00a20b66d5a2e304ddbf99f66dc0bab7d1d3e07cd2a",
+    "prepare.server-nano-banana-2.1": "f6ab89cf04db4fae4da6e048c86754366964dcbc7a9423e15999acfffb0412eb",
+}
+W1A_PINNED_PIXEL = {
+    "local-gpt-image-2.6-sunburst": "0f226cd575d72c6efbc65b02de4da7a45fd8a5b1d5772c5b9758de50f38641fb",
+    "local-gpt-image-2.5-sunburst": "ddc58f80280846fb8a8495d82fad438d546d3ac4ae9660b13bb2bcdc942e234e",
+    "server-gpt-image-2.6-sunburst": "0f226cd575d72c6efbc65b02de4da7a45fd8a5b1d5772c5b9758de50f38641fb",
+    "server-nano-banana-2.1": "a41db9406a38e174b7ca628098586ef0385bed26561e9ac019b51e4f1826995b",
+}
+
+
+def _w1ai_refs(dp, root, crops):
+    folder = Path(root, "refs")
+    # 원본 PNG 바이트도 v2_roles 와 썸네일 URL 의 입력이다. 인코더 판과 무관한 3×2 표본(001_c는 반투명).
+    samples = {
+        "001_a.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNk0DjBAAZMEIqBgQEAEFQA9EE/EkkAAAAASUVORK5CYII=",
+        "001_b.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGMU0TzOAAZMEIqBgQEAEdEBCKVZrUYAAAAASUVORK5CYII=",
+        "001_c.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAFElEQVR4nGPU0DqWxwAFTDAGiAYAI2QBis3/mEwAAAAASUVORK5CYII=",
+        "002_a.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGO00T7KAAZMEIqBgQEAFMsBMI4xBNQAAAAASUVORK5CYII=",
+        "002_b_t.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGMM0DnCAAZMEIqBgQEAFkgBRPN9c+8AAAAASUVORK5CYII=",
+        "003_spare.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNM0T3MAAZMEIqBgQEAF8UBWATkBJAAAAAASUVORK5CYII=",
+        "004_panel.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGOs0DvEAAZMEIqBgQEAGUIBbFdXTaAAAAAASUVORK5CYII=",
+        "ref_spare_t.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGPs0T/IAAZMEIqBgQEAGr8BgALlrLUAAAAASUVORK5CYII=",
+        "_보류/001_old.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNcYHCAAQyYIBQDAwMAHDwBlBOb4z0AAAAASUVORK5CYII=",
+        "_보류/ref_old_t.png": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGPcYrifAQyYIBQDAwMAHbkBqCVJAOQAAAAASUVORK5CYII=",
+    }
+    (folder / "_보류").mkdir(parents=True, exist_ok=True)
+    for name, data in samples.items():
+        path = folder / name
+        path.write_bytes(base64.b64decode(data))
+        os.utime(path, (1600000000, 1600000000))
+
+    def create(doc):
+        doc.update(dp.refs.new_refs(folder))
+        link = dp.refs.fix_link(doc, folder, crops[0], "edit")
+        link.update(main="001_c.png", files=["001_c.png", "001_a.png", "001_b.png"])
+        dp.refs.fix_link(doc, folder, crops[2], "none")
+        dp.refs.fix_link(doc, folder, crops[3], "fix")
+        for name, owner in [("001_c.png", crops[0]["id"]), ("_보류/001_old.png", crops[0]["id"]),
+                            ("ref_spare_t.png", None), ("_보류/ref_old_t.png", None)]:
+            with Image.open(folder / name) as im:
+                doc["files"][name] = {"for": owner, "size": list(im.size), "sha": store.pixel_sha(im.convert("RGBA")),
+                                      "at": "2020-09-13 12:26:40"}
+        doc["held"] = {"001_old.png": {"from": "001_old.png", "crop": crops[0]["id"]},
+                       "ref_old_t.png": {"from": "ref_old_t.png", "crop": None}}
+
+    dp.refs.update_refs(root, create, create=True, expect_rev=None)
+    return folder
+
+
+def _w1ai_project(dp, out, name, model, style):
+    # 실제 PSD·레이아웃으로 Import 하여 refs_auto·refs_main·source.refs_links 를 쓰는 경로를 거친다.
+    names = ["001_badge | A: crest; B: rim;", "002_sleeve", "003_cloth", "004_panel", "005_trim"]
+    rects = [(n, [i * 32, 0, (i + 1) * 32, 32]) for i, n in enumerate(names)]
+    yy, xx = np.indices((40, 160))
+    base = np.stack([xx, yy * 5, (xx + yy) % 128], axis=2).astype(np.uint8)
+    h, root = _fx_project(dp, out, name, rects, base)
+    dp.board.layout_start(root)
+    psd = Path(root, "canvas.psd")
+    _layout_node_psd(psd, base)
+    folder = _w1ai_refs(dp, root, store.load_manifest(root)["crops"])
+    h, _, _ = dp.BMKDesignPatchImportPSD().run(h, str(psd), "auto", "none", "auto", "none", str(folder), "")
+    crops = store.load_manifest(root)["crops"]
+    specs = Path(root, "specs")
+    if style:
+        store.write_json_atomic(str(specs / "_project.json"), {"style_note": "Keep soft ink edges."})
+
+    def write(crop, ov):
+        path = specs / (crop["id"] + ".json")
+        store.write_json_atomic(str(path), ov)
+        os.utime(path, (1600000000, 1600000000))  # seen 토큰의 파일 지문도 실제 값 그대로 비교
+
+    p = dp.dprompt
+    write(crops[0], {"targets": [{"id": "A", "detail": "round center; narrow rim"}]})
+    for crop, ov, purpose, instruction, source, body in [
+        (crops[1], {"guide": "refs/001_b.png", "targets": [{"id": "A", "mode": "sketch_guide", "guide_color": "red"}]},
+         "correct", "@참조1의 소매를 @원본에 맞춰 줘", "manual", "Match the sleeve in @image1 to @image3."),
+        (crops[3], {}, "detail", "패널 가장자리를 선명하게", "assist", "Sharpen the panel edge in @image1 using @image2."),
+    ]:
+        ov = p.v2_update(ov, purpose=purpose, user_instruction_ko=instruction)
+        written = {"source": source, "body_en": body, "summary_ko": "" if source == "manual" else "패널 정리",
+                   "input_hash": W1A_PINNED_WRITTEN["manual" if source == "manual" else model],
+                   "written_at": "2020-09-13T12:26:40Z"}
+        write(crop, p.v2_update(ov, prompt=written))
+    write(crops[4], p.v2_update({}, purpose="remove", user_instruction_ko="끈을 지워 줘"))
+    return h, root
+
+
+def _w1ai_normalize(value, root):
+    # 절대 폴더와 URL 안의 프로젝트 키만 치환한다. 배열·객체의 순서, 문구, URL의 나머지 인자는 보존한다.
+    prefix = Path(root).as_posix()
+    key = "root=" + store.root_key(root)
+
+    def norm(obj):
+        if isinstance(obj, str):
+            obj = obj.replace(root, "<root>").replace(prefix, "<root>").replace(key, "root=<key>")
+            return obj.replace("\\", "/") if obj.startswith("<root>") else obj
+        if isinstance(obj, (tuple, list)):
+            return [norm(v) for v in obj]
+        if isinstance(obj, dict):
+            return {k: norm(v) for k, v in obj.items()}
+        return obj
+
+    return norm(value)
+
+
+def _w1ai_refs_bytes(root):
+    # 파싱·재직렬화하면 들여쓰기, 키 순서, 마지막 LF 변경을 놓친다.
+    data = Path(root, "refs.json").read_bytes()
+    path = json.dumps(Path(root, "refs").as_posix(), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(data.replace(path, b'"<root>/refs"')).hexdigest()
+
+
+def _w1ai_get_refs(bd, root):
+    """GET 처리기를 직접 호출한다. 파일 조회를 같은 스레드에서 끝내 이벤트 루프의 내부 소켓도 열지 않는다."""
+    from unittest.mock import patch
+    async def inline(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    request = types.SimpleNamespace(query={"root": store.root_key(root)}, app={})
+    with patch.object(bd, "_root_param", return_value=root), patch.object(asyncio, "to_thread", inline):
+        with contextlib.closing(bd.refs_handler(request)) as call:
+            try:
+                call.send(None)
+            except StopIteration as done:
+                return done.value
+            raise AssertionError("W1I GET /refs 처리기가 비동기 입출력을 기다립니다")
+
+
+def _w1ai_read(dp, root, model, pin):
+    from unittest.mock import patch
+    v2 = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_v2")
+    assist = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_assist")
+    p, bd, refs = dp.dprompt, dp.board, dp.refs
+    m = store.load_manifest(root)
+    folder, doc = m["source"]["refs_dir"], refs.load_refs(root)
+    pin("refs.json", [doc, refs.validate_refs(doc), _w1ai_refs_bytes(root)])
+    # refs_sig 는 절대 경로까지 해시한다. 실제 Import 결과를 먼저 대조하고, 같은 함수에 고정 경로 재료를 주어 기준값을 뽑는다.
+    actual = refs.refs_sig(doc, folder)
+    check(m["source"]["refs_links"] == actual, "W1I Import source.refs_links = refs_sig")
+    with patch.object(refs, "norm_refs_dir", return_value="refs"):
+        pin("refs_sig", refs.refs_sig(doc, folder))
+    rows = [[cid, ln["main"], ln["files"]] for cid, ln in sorted(doc["links"].items())]
+    material = json.dumps([os.path.normcase(Path(folder).as_posix()), rows], ensure_ascii=False, separators=(",", ":"))
+    check(actual == hashlib.sha256(material.encode("utf-8")).hexdigest()[:16], "W1I refs_sig 실제 폴더와 연결 재료")
+    pin("import.crops", m["crops"])
+    state = bd.refs_state(root)
+    pin("refs_state", state)
+    pin("refs_state.since", bd.refs_state(root, since=doc["rev"]))
+    response = _w1ai_get_refs(bd, root)
+    payload = json.loads(response.body)
+    check(response.status == 200 and payload == state, "W1I GET /refs 기본 응답 전체")
+    pin("pool", [payload["pool"], payload["pool_held"], payload["pool_deleted"]])
+
+    for crop in m["crops"]:
+        cid = crop["id"]
+        ov = store.load_spec_override(root, cid)
+        spec = p.spec_from_manifest(crop, None, folder, store.project_glossary(root, m), ov)
+        rendered = p.render(spec)
+        pin("spec_from_manifest", spec)
+        pin("render", rendered)
+        pin("variants", p.variants(spec))
+        roles = p.v2_roles(spec, root)
+        fields = p.v2_of(ov)
+        defaults = fields or p.v2_of({"_v2": {}})
+        body = (defaults["prompt"] or {}).get("body_en", "Clean the edge in @image1.")
+        pin("render_body", p.render_body(spec, body))
+        pin("v2_roles", roles)
+        pin("v2_layout", p.v2_layout(spec))
+        pin("v2_input_hash", [p.v2_input_hash(defaults, model, roles, manual=manual) for manual in (False, True)])
+        pin("v2_state", p.v2_state(fields, model, roles, len(rendered["images"])))
+        view = v2.spec_view(root, cid)
+        pin("spec_view", view)
+        pin("_token", v2._token(bd._vlm(), root, cid, roles))
+        writer, _image = assist._writer_input(root, view, defaults["purpose"], defaults["user_instruction_ko"])
+        pin("_writer_input", writer)
+        if crop["nnn"] == "002":
+            check("@image3" in writer.split("Images:")[0], "W1I 작성기 지시의 @참조1은 가이드 뒤 @image3")
+
+
+def _w1ai_ops(dp, root, pin):
+    bd = dp.board
+    cid = store.load_manifest(root)["crops"][1]["id"]
+    rev = dp.refs.load_refs(root)["rev"]
+    for op, name in [("fix", None), ("add", "ref_spare_t.png"), ("main", "ref_spare_t.png"),
+                     ("remove", "ref_spare_t.png"), ("unfix", None)]:
+        data = {"crop_id": cid}
+        if name:
+            data["name"] = name
+        reply = bd.ref_link(root, rev, op, data)
+        rev = reply["rev"]
+        pin("op." + op, [reply, dp.refs.load_refs(root), _w1ai_refs_bytes(root)])
+    reply = bd.ref_pool(root, rev, "rename", {"name": "ref_spare_t.png", "desc": "sample"})
+    pin("op.rename", [reply, dp.refs.load_refs(root), _w1ai_refs_bytes(root)])
+
+
 def wave1a_invariant_unit():
-    """Wave 1 묶음 1-A 불변(명세 D747) — 구현 전 판의 다이제스트를 박아 둔 시험이다(갈래 R·P 의 완료 조건 · 갈래 R·P 는 이 묶음을
-    고치지 않는다). --quick 포함."""
+    """D747 — 새 키가 없는 프로젝트의 연결·생성·작성·화면 응답을 구현 전 판과 대조한다."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
     section("Wave 1 묶음 1-A — 새 기능을 쓰지 않은 프로젝트의 불변 (wave1a_invariant_unit)")
+    dp = _dp_package()
+    pl = dp.board.pl
+    baseline = "gpt-image-2.6-sunburst"
+    cases = [(False, baseline), (False, "gpt-image-2.5-sunburst"), (True, baseline), (True, "nano-banana-2.1")]
+    text, pixel = {}, {}
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="w1ai_", dir=OUT_ROOT.resolve()) as tmp:
+        out = Path(tmp)
+        for server, model in cases:
+            name = ("server-" if server else "local-") + model
+            with _v2b_env(dp, out, server=server), patch.object(dp.board, "_SAM3_CKPTS", ["sam3-fixture"]), \
+                    patch.object(dp.refs, "_now", return_value="2020-09-13 12:26:40"):
+                h, root = _w1ai_project(dp, out, name, model, style=server)
+
+                def pin(label, value):
+                    text.setdefault(label, []).append(_w1ai_normalize(value, root))
+
+                if model == baseline:
+                    _w1ai_read(dp, root, model, pin)
+                _, _, report = dp.BMKDesignPatchPrepare().run(h, **_v2b_args(pl, model))
+                m = store.load_manifest(root)
+                pixel[name] = _v2b_pack(m, report)
+                # 평탄화 지문·그 지문에서 나온 cell_key와 승인 해시까지 위에서 비교한다. 환경이 달라도 작업 글·입력 순서·보고 문구는 잠근다.
+                jobs = copy.deepcopy(m["jobs"])
+                for job in jobs:
+                    job["cell_key"] = "<cell>"
+                    for inp in job["inputs"]:
+                        inp.update(file="<file>", sha="<sha>")
+                approval = dp.runner.split_approval(dp.runner.plan_calls(m, root), "", backend=dp.runner.backend_name(root))
+                digest = approval["pending_hash"]
+                pin("prepare." + name, [jobs, m["prepare_settings"], report.replace(digest, "<approval>") if digest else report])
+                if model == baseline:
+                    _w1ai_ops(dp, root, pin)
+
+    # 여러 크롭·모드에서 같은 검사를 한 순서대로 묶는다. 분야별 실패 이름으로 변경 지점을 찾을 수 있다.
+    text = {k: hashlib.sha256(json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+            for k, v in text.items()}
+    canary = _v2c_env_canary()
+    if os.environ.get("DP_W1A_PRINT") == "1":
+        print("W1A_PIN", json.dumps({"text": text, "pixel": pixel, "canary": canary}, ensure_ascii=False))
+    check(text.keys() == W1A_PINNED.keys(), "W1I 글 대조 항목 전체")
+    for k, v in text.items():
+        check(v == W1A_PINNED.get(k), f"W1I {k} 기준 바이트")
+    if canary == W1A_PINNED_ENV:
+        check(pixel.keys() == W1A_PINNED_PIXEL.keys(), "W1I Prepare 모델·모드 전체")
+        for k, v in pixel.items():
+            check(v == W1A_PINNED_PIXEL.get(k), f"W1I Prepare 전체 바이트 {k}")
+    else:
+        skip(f"W1I Prepare 픽셀 의존 다이제스트 — 환경 지문 {canary} (기준 {W1A_PINNED_ENV})")
 
 
 # ── 갈래 R ────────────────────────────────────────────────────────────
