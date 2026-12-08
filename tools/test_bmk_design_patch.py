@@ -70468,6 +70468,35 @@ def _w1ap_render():
               and re.findall(r"[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]", user["prompt"]) == ["\ue000"],
               f"W1P2 {form} 사용자 글의 그림 번호·사설 문자 보존, 생성한 참조만 3번")
 
+    lowercase = dict(spec, targets=[dict(first, name="image 2 ornament")])
+    lower_prompt = P.variants(lowercase)["V1_standard"]["prompt"]
+    check("- Image 2 ornament (reference: @image3)" in lower_prompt and "Correct the image 2 ornament" in lower_prompt,
+          "W1P2 소문자 이름의 첫 글자를 대문자로 바꿔도 사용자 번호 보존")
+    for notes in (["Keep the hand of @image2", "x"],
+                  {"Image 2": {"refs": "use @image2", "literal": r"\ue000 ␟"}}):
+        data = dict(spec, targets=[first], notes=notes)
+        full_notes = P.render(data)["prompt"].partition("\nNotes: ")[2]
+        actual = P.variants(data)["V1_standard"]["prompt"]
+        check(actual.partition("\nNotes: ")[2] == full_notes and "(reference: @image3)" in actual,
+              f"W1P2 {type(notes).__name__} 원문 표기 보존·임시 표지 제거")
+        if isinstance(notes, list):
+            check(not re.search(r"\\[uU]|[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]", actual),
+                  "W1P2 목록을 출력한 전체 프롬프트에 사설 영역 문자와 유니코드 이스케이프 없음")
+
+    for path, role, fields, target in (
+            ("canvas", "style", {}, first),
+            ("guide", "pose_guide", {"guide": "guide"}, dict(first, mode="sketch_guide", guide_color="red")),
+            ("before", "style", {"before_paste": "before"}, dict(first, mode="paste_harmonize"))):
+        roles = {path: role, "finish": "style"}
+        collision = dict(old, **fields, targets=[dict(target, refs=[path, "finish"])], ref_roles=roles)
+        full = P.render(collision)
+        index = full["images"].index(path)
+        for route, result in (("템플릿", P.variants(collision)["V1_standard"]),
+                              ("본문", P.render_body(collision, "Repair @image1.")),
+                              ("범례", P.apply_role_legend(full, roles))):
+            check(result["legend"][index] == full["legend"][index] and full["legend"][index] in result["prompt"]
+                  and result["legend"][-1].endswith(style), f"W1P2 {route} {path} 겸용 그림은 기준 범례, 전용 참조만 화풍 범례")
+
     multiline_target = dict(first, ref_object="rim\nmarked @image2", ref_ignore="edge\n\nCanvas: sample")
     multiline_spec = dict(spec, ref_style="both", targets=[multiline_target])
     multi = P.variants(multiline_spec)["V1_standard"]
@@ -70495,6 +70524,12 @@ def _w1ap_render():
     shared_prompt = P.variants(shared)["V1_standard"]["prompt"]
     check(shared_prompt.count("\nGuide: ") == 1 and "annotation marks (red outline = Target B)" in shared_prompt,
           "W1P2 다른 타깃이 가이드를 계속 쓰면 그 표시 목록만 유지")
+    two_guided = dict(solo, targets=[dict(solo["targets"][0], id="A\na"),
+                                     dict(solo["targets"][0], id="B\nb", guide_color="red")])
+    two_prompt = P.variants(two_guided)["V1_standard"]["prompt"]
+    two_rule = guide.replace("green outline", "green outline = Target A\na and red outline = Target B\nb")
+    check("\n" + two_rule + "\nTargets (change only these):\n" in two_prompt,
+          "W1P2 여러 스케치 타깃 ID 속 줄바꿈까지 가이드 규칙 전체 복원")
     body = "Use @image2 for pose.\nKeep the finish of @image5."
     plain = P.render_body(spec, body, ref_roles={})
     tagged = P.render_body(spec, body)
@@ -70683,6 +70718,25 @@ def _w1ap_project(dp, out):
     jobs, _ = prepare()
     check(len(jobs) == 1 and "- @image2: art-direction and rendering finish reference ONLY" in jobs[0]["prompt"],
           "W1P3 같은 픽셀로 합친 원본의 역할이 일치하면 그 범례를 유지")
+    store.write_json_atomic(str(spath), {"targets": [{"id": "A", "refs": ["design.png", "style.png"]}]})
+    for roles in ({"style.png": "style"}, {"design.png": "pose_guide", "style.png": "style"}):
+        put(refs_roles=roles)
+        jobs, _ = prepare()
+        check(len(jobs) == 1 and len(jobs[0]["inputs"]) == 2
+              and "- @image2: design reference for the target." in jobs[0]["prompt"]
+              and "(reference: @image2" in jobs[0]["prompt"], f"W1P3 역순 평탄화에서 섞인 역할은 디자인 범례 {roles}")
+
+    with Image.open(Path(root, crop["source"])) as im:
+        im.convert("RGB").save(folder / "crop_copy.png")
+    store.write_json_atomic(str(spath), {})
+    for send_all in (False, True):
+        put(refs_send_all=send_all, refs_roles={"crop_copy.png": "style"}, refs_auto=["crop_copy.png"], refs_main="crop_copy.png")
+        with patch.object(dp.dprompt, "variants", wraps=dp.dprompt.variants) as variants:
+            jobs, _ = prepare()
+        flat = variants.call_args.args[0]
+        check(len(jobs) == 1 and len(jobs[0]["inputs"]) == 1 and flat["canvas"] not in flat.get("ref_roles", {})
+              and jobs[0]["prompt"].splitlines()[1] == "- @image1: the canvas: a crop of a finished illustration. This is the image to edit."
+              and "(reference: @image1)" in jobs[0]["prompt"], f"W1P3 캔버스 픽셀과 같은 화풍 참조의 Prepare 범례·타깃 send_all={send_all}")
 
 
 def wave1a_prompt_unit():
