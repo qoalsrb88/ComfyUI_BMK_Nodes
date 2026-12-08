@@ -70483,6 +70483,10 @@ def _w1ar_ps_role(dp, out):
         return bd.ref_pool(root, rev, "set_role", {"name": file, "ref_role": role}, smart_refs=True)
 
     expect_raises(lambda: set_role("absent.png", "design"), "W1R9 기본 역할도 파일 실존 확인", FileNotFoundError)
+    expect_raises(lambda: bd.ref_pool(root, 0, "set_role", {"name": name, "ref_role": "design"}, smart_refs=True),
+                  "W1R9 문서가 없으면 기본 역할 요청의 숫자 rev도 충돌", rf.RefsConflict)
+    check(not Path(root, rf.REFS_NAME).exists() and not Path(root, rf.REFS_HISTORY_DIR).exists(),
+          "W1R9 문서 없는 숫자 rev 충돌 뒤 파일·이력 없음")
     reply = set_role(name, "design")
     state = bd.refs_state(root)
     check(reply == {"ok": True, "rev": None, "name": name, "ref_role": "design"}

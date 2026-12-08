@@ -5526,7 +5526,7 @@ def ref_pool(root, rev, op, data, *, smart_refs=False):
             return drefs.ref_role_of(d, name)
 
         with _refs_write_lock(root):
-            if role == drefs.REF_ROLE_DEFAULT and not os.path.isfile(os.path.join(root, drefs.REFS_NAME)):
+            if role == drefs.REF_ROLE_DEFAULT and _refs_at(root, rev, folder) is None:
                 require_file()
                 effective, new_rev = role, None
             else:
