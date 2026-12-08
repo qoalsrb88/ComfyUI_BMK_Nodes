@@ -52,6 +52,8 @@ _ROLES = {
     "guide": "a guide marking where the requested edit belongs",
     "before_paste": "the crop before the pasted element was added",
     "ref": "a visual design reference",
+    "ref_style": "an art-direction and rendering finish reference only (line quality, shading, materials, color mood, and finish)",
+    "ref_pose": "a pose and structural guide only (pose, perspective, proportions, and anatomical connection)",
 }
 OUTPUT_CONTRACT = """Write only the request paragraph. The application supplies the input image list, the canvas rules for framing, composition and aspect ratio, and the rule to preserve everything outside the target. Omit these from your paragraph.
 Describe what to change in @image1 and how. Use other images in the roles given in <user_prompt>. Refer to images only as @image1, @image2, etc., using only listed numbers.
@@ -120,10 +122,16 @@ def _writer_input(root, view, purpose, instruction):
         translated = re.sub(r"@참조([0-9]+)", lambda m: refs.get(m[1], m[0]), instruction.replace("@원본", "@image1"))
         lines.append("Instruction (Korean, from the user): " + _one_line(translated))
     lines.append("Images:")
+    ref_kinds = set()
     for row in view["images"]:
         role = row["role"]
+        if role == "ref":
+            role = dprompt.ref_kind(row.get("ref_role"))
+            ref_kinds.add(role)
         attached = "attached" if role == "canvas" else "not attached"
         lines.append(f"- {row['token']}: {_ROLES[role]} ({attached})")
+    if {"ref_pose", "ref"} <= ref_kinds:
+        lines.append("reconstruct occluded costume/equipment parts from the design reference while keeping the guide's pose")
     return "\n".join([*lines, *_target_lines(crop), "</user_prompt>"]), image
 
 
@@ -358,7 +366,8 @@ def routes(accounts, *, model: str | None = None, timeout: float = 90.0, per_min
         if any(data[k] != view[k] for k in ("seen", "crop_sig")):
             raise board._Reject(409, _STALE, reason="stale")
         v2 = view["v2"]
-        if v2 is None and view["state"] == "blocked":
+        duplicate = view.get("send_all") and view["why"] in (dprompt.DUPLICATE_REF, dprompt.DUPLICATE_REF_PIXELS)
+        if view["state"] == "blocked" and (v2 is None or duplicate):
             raise board._Reject(409, view["why"], reason="bad_spec")
         if v2 and not v2["ai_auto"]:
             raise board._Reject(400, "AI 자동이 꺼져 있습니다 — 켜거나 영문 프롬프트를 직접 입력해 주세요", reason="ai_off")

@@ -47,27 +47,45 @@ def _inputs(root, m, crop, ov):
     return model, spec, roles, dprompt.render(spec)
 
 
-def _linked(root, crop_id):
+def _read_link(root, crop_id):
     """레퍼런스 연결 파일(refs.json)에서 이 크롭의 연결만 뽑은 글. 다른 크롭의 연결 편집은 넣지 않는다 — 넣으면 남의 편집 때문에
     이 크롭에서 쓰던 글·AI 작성 결과가 낡은 판으로 버려진다. 파일이 없는 것과 이 크롭의 연결이 없는 것은 같은 값이다(다른 크롭의
     첫 연결로 파일이 생겨도 그대로). 파일이 있는데 읽지 못하면 파일 지문 전체."""
     path = os.path.join(root, store._REFS_FILE)
     if not os.path.exists(path):
-        return "null"
+        return "null", None, {}
     try:
         with open(path, encoding="utf-8") as f:
             doc = json.load(f)
-        return json.dumps((doc.get("links") or {}).get(crop_id), ensure_ascii=False, sort_keys=True)
+        link = (doc.get("links") or {}).get(crop_id)
+        return json.dumps(link, ensure_ascii=False, sort_keys=True), link, doc
     except (OSError, ValueError, AttributeError):
-        return json.dumps(store._file_fp(path))
+        return json.dumps(store._file_fp(path)), None, {}
 
 
-def _token(vlm, root, crop_id, roles):
+def _linked(root, crop_id):
+    return _read_link(root, crop_id)[0]
+
+
+def _token(vlm, root, crop_id, roles, *, crop=None):
     """화면이 본 판의 표지 = 스펙 파일 지문 + 레퍼런스 구성 지문. 스펙 파일이 그대로여도 연결된 그림이 바뀌면(다른 창의 레퍼런스 편집·
     반영) 화면이 보던 @imageN 이 다른 그림이 된다 — 그 판에서 쓴 글을 저장하지 않게 표지에 함께 넣는다."""
     # 이 크롭의 레퍼런스 연결(refs.json)도 넣는다 — 연결을 바꿨지만 아직 반영 전이면 매니페스트의 구성은 그대로라 roles 만으로는 모른다.
-    return (vlm._spec_seen(vlm._spec_path(root, crop_id)) + "."
-            + dprompt.v2_input_hash({}, "", [*roles, ["refs_link", _linked(root, crop_id)]], manual=True)[:12])
+    linked, link, doc = _read_link(root, crop_id)
+    material = [*roles, ["refs_link", linked]]
+    if isinstance(doc.get("files"), dict) and doc["files"]:
+        if link is None and crop is None:
+            crop = board._crop(store.load_manifest(root), crop_id)
+        names = link.get("files", []) if isinstance(link, dict) else (crop or {}).get("refs_auto", [])
+        tagged = {}
+        for name in names if isinstance(names, list) else []:
+            if isinstance(name, str):
+                role = board.drefs.ref_role_of(doc, name)
+                if role != board.drefs.REF_ROLE_DEFAULT:
+                    tagged[name] = role
+        if tagged:
+            material.append(["refs_roles", json.dumps(tagged, ensure_ascii=False, sort_keys=True)])
+    return vlm._spec_seen(vlm._spec_path(root, crop_id)) + "." + dprompt._roles_hash(material)[:12]
 
 
 def spec_view(root: str, crop_id: str) -> dict:
@@ -81,11 +99,18 @@ def spec_view(root: str, crop_id: str) -> dict:
         if error:
             raise board._Reject(422, error)
         model, spec, roles, rendered = _inputs(root, m, crop, ov)
-        seen = _token(vlm, root, crop_id, roles)
+        seen = _token(vlm, root, crop_id, roles, crop=crop)
     v2 = dprompt.v2_of(ov)
     state = dprompt.v2_state(v2, model, roles, len(rendered["images"]))
-    prompt = rendered["prompt"]
-    if state["state"] == "body":
+    send_all = crop.get("refs_send_all") is True
+    if send_all:
+        problem = dprompt.send_all_problem(p for t in spec["targets"] for p in t["refs"])
+        if problem:
+            state.update(state="blocked", why=problem)
+    prompt = ""
+    if state["state"] == "template":
+        prompt = dprompt.apply_role_legend(rendered, spec.get("ref_roles"), spec=spec)["prompt"]
+    elif state["state"] == "body":
         try:
             prompt = dprompt.render_body(spec, state["body"])["prompt"]
         except ValueError as exc:
@@ -94,10 +119,12 @@ def spec_view(root: str, crop_id: str) -> dict:
     for i, (path, role) in enumerate(dprompt.v2_images(spec), 1):
         images.append({"token": f"@image{i}", "role": role,
                        "label": crop["name"] if role == "canvas" else ntpath.basename(path)})
+        if role == "ref" and path in spec.get("ref_roles", {}):
+            images[-1]["ref_role"] = spec["ref_roles"][path]
     return {"ok": True, "crop_id": crop_id, "seen": seen, "crop_sig": vlm.crop_signature(crop),
             "v2": None if v2 and "invalid" in v2 else v2, "images": images,
             "state": state["state"], "why": state["why"], "prompt_en": "" if state["state"] == "blocked" else prompt,
-            "input_hash": state["input_hash"], "model": model}
+            "input_hash": state["input_hash"], "model": model, **({"send_all": True} if send_all else {})}
 
 
 def _validate(data):
@@ -145,7 +172,7 @@ def _save(root, data):
         if error:
             raise board._Reject(422, error)
         model, _, roles, rendered = _inputs(root, m, crop, cur)
-        if _token(vlm, root, crop_id, roles) != data["seen"]:
+        if _token(vlm, root, crop_id, roles, crop=crop) != data["seen"]:
             raise vlm.SpecConflict("스펙이나 레퍼런스 연결이 다른 곳에서 바뀌었습니다 — 다시 읽기")
         fields = {key: data[key] for key in _FIELDS if key in data}
         new = dprompt.v2_update(cur, **fields) if fields else cur
