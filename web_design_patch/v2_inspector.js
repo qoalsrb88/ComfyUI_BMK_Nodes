@@ -530,7 +530,9 @@ window.DPV2Inspector = (() => {
     return Data.el("div", { className: "run-failure-item" },
       opts.patchName ? Data.el("div", { className: "run-failure-crop-head" },
         Data.el("strong", { className: "run-failure-crop-name", text: opts.patchName }),
-        extraRows.length > 0 ? Data.el("span", { className: "run-failure-extra", text: `외 ${extraRows.length}건` }) : null,
+        opts.patchExtraText
+          ? Data.el("span", { className: "run-failure-extra", text: opts.patchExtraText })
+          : (extraRows.length > 0 ? Data.el("span", { className: "run-failure-extra", text: `외 ${extraRows.length}건` }) : null),
       ) : null,
       Data.el("div", { className: "run-failure-error", text: errText }),
       (metaParts.length || badges.length) ? Data.el("div", { className: "run-failure-meta" },
@@ -565,19 +567,31 @@ window.DPV2Inspector = (() => {
 
     const visible = activeTab !== "retouch" && failedEntries.length > 0;
     card.classList.toggle("hidden", !visible);
+    const listEl = $("run-failure-list");
+    let summaryEl = $("run-failure-summary");
+    if (!summaryEl && typeof card.insertBefore === "function" && listEl && listEl.parentNode === card) {
+      summaryEl = Data.el("div", { id: "run-failure-summary", className: "run-failure-meta hidden" });
+      card.insertBefore(summaryEl, listEl);
+    }
     if (!visible) {
-      const listEl = $("run-failure-list");
+      if (summaryEl) {
+        summaryEl.classList.add("hidden");
+        summaryEl.innerHTML = "";
+      }
       if (listEl) listEl.innerHTML = "";
       return;
     }
 
+    const isMultiSelected = patches.length > 1;
     const totalFailures = failedEntries.reduce((sum, e) => sum + e.failures.length, 0);
     const allNonRetryable = failedEntries.every((e) => e.failures.every((f) => f.retryable === false));
     const titleEl = $("run-failure-title");
     if (titleEl) {
       titleEl.textContent = failedEntries.length > 1
         ? `생성 실패 (${failedEntries.length}개 영역 · 총 ${totalFailures}건)`
-        : `생성 실패 (${totalFailures}건)`;
+        : isMultiSelected
+          ? `생성 실패 (1/${patches.length}개 영역 · ${totalFailures}건)`
+          : `생성 실패 (${totalFailures}건)`;
     }
 
     const lock = getRunRetryLockReason();
@@ -594,7 +608,10 @@ window.DPV2Inspector = (() => {
           : "실패한 요청을 현재 서버 조건으로 한 번만 다시 보냅니다 (사내 사용량이 잡힙니다)";
     }
 
-    const listEl = $("run-failure-list");
+    if (summaryEl) {
+      summaryEl.innerHTML = "";
+      summaryEl.classList.add("hidden");
+    }
     if (listEl) {
       listEl.innerHTML = "";
       if (failedEntries.length === 1) {
@@ -602,11 +619,47 @@ window.DPV2Inspector = (() => {
         const rows = entry.failures;
         const primaryRows = rows.slice(0, 3);
         const restRows = rows.slice(3);
-        for (const f of primaryRows) listEl.append(buildFailureRowEl(f));
+        const anyPrimaryBilled = primaryRows.some((x) => x.maybe_billed === true);
+        const anyHiddenBilled = restRows.some((x) => x.maybe_billed === true);
+        const anyPrimaryNonRetry = primaryRows.some((x) => x.retryable === false);
+        const anyHiddenNonRetry = restRows.some((x) => x.retryable === false);
+
+        // BL-54 ②: 접힌 4번째 이후 줄에만 maybe_billed / retryable=false 가 있는 경우에도 상단 요약에서 노출한다
+        if (summaryEl && (anyHiddenBilled || (!anyPrimaryNonRetry && anyHiddenNonRetry))) {
+          if (anyHiddenBilled) {
+            summaryEl.append(Data.el("span", {
+              className: "run-failure-badge billed",
+              text: anyPrimaryBilled ? "접힌 이전 시도 사용량 잡혔을 수 있음" : "이전 시도 사용량 잡혔을 수 있음",
+            }));
+          }
+          if (!anyPrimaryNonRetry && anyHiddenNonRetry) {
+            summaryEl.append(Data.el("span", {
+              className: "run-failure-badge non-retryable",
+              text: "재시도 비권장 건 포함",
+            }));
+          }
+          summaryEl.classList.toggle("hidden", summaryEl.children.length === 0);
+        }
+
+        primaryRows.forEach((f, idx) => {
+          const rowOpts = {};
+          if (idx === 0) {
+            if (isMultiSelected) {
+              rowOpts.patchName = entry.patch.name;
+              if (rows.length > 1) rowOpts.patchExtraText = `총 ${rows.length}건`;
+            }
+            if (!summaryEl) {
+              if (!anyPrimaryBilled && anyHiddenBilled) rowOpts.anyBilled = true;
+              if (!anyPrimaryNonRetry && anyHiddenNonRetry) rowOpts.anyNonRetryable = true;
+            }
+          }
+          listEl.append(buildFailureRowEl(f, rowOpts));
+        });
         if (restRows.length) {
+          const moreLabel = `이전 실패 ${restRows.length}건 더 보기${anyHiddenBilled ? " (사용량이 잡혔을 수 있음 포함)" : ""}`;
           listEl.append(buildFailureMoreDetails(
             `single:${entry.patch.id}`,
-            `이전 실패 ${restRows.length}건 더 보기`,
+            moreLabel,
             restRows
           ));
         }
@@ -1605,7 +1658,16 @@ window.DPV2Inspector = (() => {
       Store.loadPostprocess(false);
     }
 
+    const flowBusy = !!(
+      Store.state.runFlowBusy
+      || Store.state.assistBusy
+      || Store.state.freeApplyBusy
+      || Store.state.cropGenBusy
+      || Store.state.pipelineSettingsBusy
+      || (Store.state.S && Store.state.S.running)
+    );
     const ppBusy = !!(pp.busy || pp.submitting || pp.running || pp.loading);
+    const ppActionBusy = ppBusy || !!Store.state.runFlowBusy;
     const limit = (pp.limits && Number.isFinite(pp.limits.per_request)) ? pp.limits.per_request : 8;
     const selPatches = Store.selectedPatches();
     const isMultiSelect = selPatches.length > 1;
@@ -1663,7 +1725,7 @@ window.DPV2Inspector = (() => {
       const eyeBtn = $("btn-pp-toggle");
       if (eyeBtn) {
         eyeBtn.classList.toggle("on", !!post.on);
-        eyeBtn.disabled = ppBusy;
+        eyeBtn.disabled = ppActionBusy;
         eyeBtn.title = post.on
           ? "후보정 끄기 (값·결과 보존 — 원본 복귀)"
           : "받아 둔 후보정 결과 다시 켜기 (사용량 없음)";
@@ -1712,11 +1774,11 @@ window.DPV2Inspector = (() => {
       if (btnCmp) btnCmp.disabled = !post.url;
       const btnUndo = $("btn-pp-undo");
       if (btnUndo) {
-        btnUndo.disabled = ppBusy;
+        btnUndo.disabled = ppActionBusy;
         btnUndo.title = post.hist > 0 ? `이전 단계로 되돌리기 (${post.hist}단계 남음)` : "원본 후보로 되돌리기";
       }
       const btnReset = $("btn-pp-reset");
-      if (btnReset) btnReset.disabled = ppBusy;
+      if (btnReset) btnReset.disabled = ppActionBusy;
     }
 
     // 해상도 여유 · 다중 선택 배지 (다중 선택에서는 대상이 1장이어도 실제 유료 대상을 명시)
@@ -1833,10 +1895,10 @@ window.DPV2Inspector = (() => {
       setTxt("upscale-title", "업스케일 · 질감 정리");
       setTxt("upscale-desc", upTools ? `${upModelName} · ×${ppUi.scale}` : "후보정 정보를 불러오는 중…");
     }
-    const upDisabled = ppBusy || !upTools || !targetKeys.length || targetKeys.length > limit || blockedByUpImage;
+    const upDisabled = ppBusy || flowBusy || !upTools || !targetKeys.length || targetKeys.length > limit || blockedByUpImage;
     if (upBtn) {
       upBtn.disabled = upDisabled;
-      upBtn.title = "Forge 사용량이 잡힙니다";
+      upBtn.title = flowBusy ? "생성 또는 설정 작업이 끝난 뒤 다시 눌러 주세요." : "Forge 사용량이 잡힙니다";
     }
 
     // 배경 제거 옵션 (서버 GET /postprocess 응답 기준 · #C24-9 · #C24-16)
@@ -1894,11 +1956,11 @@ window.DPV2Inspector = (() => {
         ? `${bgModelName} · 침식/팽창 ${ppUi.maskOffset} · 흐림 ${ppUi.maskBlur}`
         : "후보정 정보를 불러오는 중…");
     }
-    const bgDisabled = ppBusy || !bgTools || !targetKeys.length || targetKeys.length > limit
+    const bgDisabled = ppBusy || flowBusy || !bgTools || !targetKeys.length || targetKeys.length > limit
       || !!(singleBgCan && singleBgCan.ok === false);
     if (bgBtn) {
       bgBtn.disabled = bgDisabled;
-      bgBtn.title = "Forge 사용량이 잡힙니다";
+      bgBtn.title = flowBusy ? "생성 또는 설정 작업이 끝난 뒤 다시 눌러 주세요." : "Forge 사용량이 잡힙니다";
     }
 
     // 패치별 실행 결과 피드백 (failed · warnings · blocked · #C24-10 · #C24-12)
@@ -3194,10 +3256,35 @@ window.DPV2Inspector = (() => {
         .map((id) => Store.getPatch(id))
         .filter((p) => p && Array.isArray(p.failures) && p.failures.some((x) => x && typeof x === "object"));
 
+      const loadFreshPlan = async () => {
+        // BL-53 ③: 낡은 실패 목록(타 창에서 이미 해결됨)이 only 에 섞이지 않도록 최신 pipeline/plan 을 단독 재조회한다
+        const planRes = typeof Store.loadPlanOnly === "function"
+          ? await Store.loadPlanOnly({ resetRetry: true })
+          : await Store.loadPipelineAndPlan({ resetRetry: true }).then((r) => ({ ok: !!(r && r.planOk), busy: !!(r && r.planRes && r.planRes.busy) }));
+        if (!planRes || !planRes.ok) {
+          Store.toast(
+            planRes && planRes.busy
+              ? "서버가 다른 작업을 처리하는 중입니다 — 잠시 후 다시 시도해 주세요."
+              : "최신 실패 목록을 불러오지 못해 재시도를 중단했습니다 — 잠시 후 다시 눌러 주세요.",
+            "err"
+          );
+          return { ok: false, reason: (planRes && planRes.busy) ? "busy" : "plan_refresh_failed" };
+        }
+        if ((Store.state.S && Store.state.S.running) || (Store.state.plan && Store.state.plan.run && Store.state.plan.run.running)) {
+          Store.toast("생성이 이미 실행 중입니다 — 끝난 뒤 다시 시도해 주세요.", "err");
+          await Store.refreshAll(true).catch(() => {});
+          return { ok: false, reason: "running" };
+        }
+        return { ok: true };
+      };
+
+      const fresh1 = await loadFreshPlan();
+      if (!fresh1.ok) return { ok: false, reason: fresh1.reason };
+
       let validTargets = resolveTargets();
       if (!validTargets.length) {
-        Store.toast("다시 보낼 실패 요청이 없습니다.");
-        await Store.refreshAll(true);
+        Store.emit("state");
+        Store.toast("다시 보낼 실패 요청이 없습니다 — 최신 상태로 갱신했습니다.");
         return { ok: false, reason: "nothing_to_approve" };
       }
       const failedQuickTargets = validTargets.filter((p) => failedQuickIds.has(p.id) && !p.meta.needsApplyForSpec);
@@ -3210,13 +3297,23 @@ window.DPV2Inspector = (() => {
       const dirtyTargets = validTargets.filter((p) => p.meta && (p.meta.dirtySpec || p.meta.rawDirty));
       if (dirtyTargets.length) {
         const names = dirtyTargets.map((p) => p.name).join(", ");
+        // BL-54 ①: 하단 [선택 영역 N개 생성 시작] 단추의 체크 대상(selectedForRun)과 문구·안내 정합
+        const checkedCount = Store.getPatches().filter((p) => p.selectedForRun).length;
+        const uncheckedDirty = dirtyTargets.filter((p) => !p.selectedForRun);
+        const actionHint = uncheckedDirty.length
+          ? `수정한 지시문으로 새로 생성하려면 취소 후 지시문을 [저장]하거나, 왼쪽 목록에서 해당 영역(${uncheckedDirty.map((p) => p.name).join(", ")})을 생성 대상으로 체크한 뒤 하단 생성 단추를 눌러 주세요.`
+          : `수정한 지시문으로 새로 생성하려면 취소 후 지시문을 [저장]하거나 하단 [선택 영역 ${checkedCount}개 생성 시작]을 눌러 주세요.`;
         // Codex #1: 공용 모듈은 미반영 레이아웃·레퍼런스·설정을 자동 반영하고 새 요청도 함께 승인받을 수 있음을 정확히 안내한다
         const proceed = await Data.askDialogConfirm(
-          `저장하지 않은 지시문 수정이 있습니다 (${names}).\n[다시 보내기]는 브라우저의 미저장 지시문은 제외하고, 서버에 저장된 최신 조건으로 승인 상자를 엽니다(미반영 변경이나 새 요청이 있으면 함께 포함될 수 있습니다).\n수정한 지시문으로 새로 생성하려면 취소 후 [생성 시작]을 눌러 주세요.`,
+          `저장하지 않은 지시문 수정이 있습니다 (${names}).\n[다시 보내기]는 브라우저의 미저장 지시문은 제외하고, 서버에 저장된 최신 조건으로 승인 상자를 엽니다(미반영 변경이나 새 요청이 있으면 함께 포함될 수 있습니다).\n${actionHint}`,
           { title: "실패 요청 다시 보내기", ok: "미저장 편집 제외하고 계속", cancel: "취소" }
         );
         if (!proceed) {
-          Store.toast("재시도를 취소했습니다.");
+          Store.toast(
+            uncheckedDirty.length
+              ? "재시도를 취소했습니다 — 수정한 지시문으로 생성하려면 [저장]하거나 생성 대상을 체크해 주세요."
+              : "재시도를 취소했습니다."
+          );
           return { ok: false, reason: "cancelled" };
         }
         if (Store.state.S && Store.state.S.running) {
@@ -3230,10 +3327,12 @@ window.DPV2Inspector = (() => {
             return { ok: false, reason: "refs_stale" };
           }
         }
+        const fresh2 = await loadFreshPlan();
+        if (!fresh2.ok) return { ok: false, reason: fresh2.reason };
         validTargets = resolveTargets();
         if (!validTargets.length) {
-          Store.toast("다시 보낼 실패 요청이 없습니다.");
-          await Store.refreshAll(true);
+          Store.emit("state");
+          Store.toast("다시 보낼 실패 요청이 없습니다 — 최신 상태로 갱신했습니다.");
           return { ok: false, reason: "nothing_to_approve" };
         }
       }
@@ -3248,7 +3347,8 @@ window.DPV2Inspector = (() => {
         Store.toast("선택한 영역의 재시도·생성 요청을 보냈습니다.", "ok");
         await Store.refreshAll(true);
         if (Store.state.planBusyRetry && !(Store.state.S && Store.state.S.running)) {
-          await Store.loadPipelineAndPlan();
+          if (typeof Store.loadPlanOnly === "function") await Store.loadPlanOnly({ resetRetry: true });
+          else await Store.loadPipelineAndPlan();
           Store.emit("state");
         }
       } else if (res && res.reason === "cancelled") {
