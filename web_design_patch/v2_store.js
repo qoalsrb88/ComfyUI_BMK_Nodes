@@ -45,7 +45,8 @@ window.DPV2Store = (() => {
     pipelineSettingsBusy: false,
     lastExportIncludeBaseByRoot: new Map(), // root -> true | false (KV-1 묶음 A: 직전 내보내기의 베이스 포함 여부)
     plan: null,      // GET /pipeline/plan
-    planBusyRetry: false, // 직전 GET /pipeline/plan 이 busy 여서 실행 종료 뒤 1회 재조회가 필요함
+    planBusyRetry: false, // 직전 GET /pipeline/plan 이 busy/오류 여서 자동 재조회가 필요함
+    planBusyRetryCount: 0, // BL-53 ①: 연속 자동 재조회 횟수 (MAX_PLAN_BUSY_RETRIES 상한)
     progress: null,  // GET /pipeline/progress
     seams: null,     // GET /seams
     seamsByCrop: new Map(),
@@ -1857,6 +1858,14 @@ window.DPV2Store = (() => {
     return p;
   }
 
+  function getRefsWriteEpoch() {
+    return refsWriteEpoch;
+  }
+
+  function hasActiveRefWrite() {
+    return activeRefWritePromises.size > 0 || pendingRefRefreshPromises.size > 0 || refsDirtyAfterWrite;
+  }
+
   async function ensureFreshRefsAfterWrite() {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       while (activeRefWritePromises.size > 0 || pendingRefRefreshPromises.size > 0) {
@@ -2492,31 +2501,123 @@ window.DPV2Store = (() => {
     return countCropGenOverrides().customModel;
   }
 
-  async function loadPipelineAndPlan() {
-    if (!state.root) return { ok: false, pipeOk: false };
+  const MAX_PLAN_BUSY_RETRIES = 3; // BL-53 ①: 연속 202/500/오류 시 계획 단독 재조회 상한
+  let planLoadSeq = 0;
+  let lastPlanRoot = "";
+  let planInFlight = null;
+
+  function isValidPlanResponse(plan) {
+    if (!plan || typeof plan !== "object") return false;
+    if (plan.busy || plan.error) return false;
+    const run = plan.run;
+    if (!run || typeof run !== "object") return false;
+    if (run.error) return false;
+    return true;
+  }
+
+  function resetPlanBusyRetry() {
+    state.planBusyRetry = false;
+    state.planBusyRetryCount = 0;
+  }
+
+  function syncPlanRoot() {
+    const curRoot = state.root || "";
+    if (lastPlanRoot !== curRoot) {
+      const hadPrevRoot = !!lastPlanRoot;
+      lastPlanRoot = curRoot;
+      planLoadSeq += 1;
+      planInFlight = null;
+      resetPlanBusyRetry();
+      if (hadPrevRoot) {
+        state.S = null;
+        state.L = null;
+        state.R = null;
+        state.plan = null;
+        state.P = null;
+        state.progress = null;
+      }
+    }
+  }
+
+  // BL-53 ①②③ · Codex #1·#5: 계획(pipeline/plan) 단독 조회
+  // - 자동 폴링(fromAutoRetry)은 진행 중인 수동·선행 조회를 덮어쓰지 않고 완료를 공유한다
+  // - 202 busy·HTTP 오류·200+run.error 시 기존 유효 state.plan 을 보존하고 재조회 연동
+  async function loadPlanOnly(opts = {}) {
+    syncPlanRoot();
+    if (!state.root) return { ok: false, busy: false, error: "프로젝트가 선택되지 않았습니다." };
+    const reqRoot = state.root;
+    const fromAutoRetry = !!opts.fromAutoRetry;
+    if (fromAutoRetry && planInFlight && planInFlight.reqRoot === reqRoot) {
+      return planInFlight.promise;
+    }
+    while (!fromAutoRetry && planInFlight && planInFlight.reqRoot === reqRoot) {
+      try { await planInFlight.promise; } catch (_) { /* 무시 */ }
+      syncPlanRoot();
+      if (state.root !== reqRoot) return { ok: false, superseded: true, busy: false, error: "" };
+    }
+    const mySeq = ++planLoadSeq;
+    if (opts.resetRetry) {
+      state.planBusyRetryCount = 0;
+    } else if (fromAutoRetry || opts.countRetry) {
+      state.planBusyRetryCount += 1;
+    }
+    const runFetch = (async () => {
+      let busy = false;
+      let errMsg = "";
+      try {
+        // BL-46 (Codex #3·#4): by_crop·failures 는 only 없는 전체 계획에 항상 실린다.
+        const plan = await Api.getPlan(reqRoot, null, false);
+        if (state.root !== reqRoot || mySeq !== planLoadSeq) {
+          return { ok: false, superseded: true, busy: false, error: "" };
+        }
+        if (isValidPlanResponse(plan)) {
+          state.plan = plan;
+          resetPlanBusyRetry();
+          return { ok: true, busy: false, plan };
+        }
+        busy = !!(plan && plan.busy);
+        errMsg = (plan && ((plan.run && plan.run.error) || plan.error))
+          || (busy ? "서버가 계획을 계산하는 중입니다." : "유효한 실행 계획을 받지 못했습니다.");
+      } catch (err) {
+        if (state.root !== reqRoot || mySeq !== planLoadSeq) {
+          return { ok: false, superseded: true, busy: false, error: "" };
+        }
+        errMsg = (err && err.message) || "계획 조회 실패";
+      }
+      state.planBusyRetry = true;
+      return { ok: false, busy, error: errMsg };
+    })();
+    const slot = { reqRoot, seq: mySeq, manual: !fromAutoRetry, promise: runFetch };
+    planInFlight = slot;
+    try {
+      return await runFetch;
+    } finally {
+      if (planInFlight === slot) planInFlight = null;
+    }
+  }
+
+  async function loadPipelineAndPlan(opts = {}) {
+    syncPlanRoot();
+    if (!state.root) return { ok: false, pipeOk: false, planOk: false };
+    const reqRoot = state.root;
+    if (opts.resetRetry !== false) {
+      state.planBusyRetryCount = 0;
+    }
     let pipeOk = false;
     try {
-      const p = await Api.getPipeline(state.root);
-      state.P = p;
-      pipeOk = !!(p && !p.error && p.settings);
-    } catch (_) { /* 무시 */ }
-    try {
-      // BL-46 (Codex #3·#4): by_crop·failures 는 only 없는 전체 계획에 항상 실린다.
-      // 미반영 신규 영역 ID 가 only 에 섞여 400 으로 거절되는 경로를 원천 차단하고, 일시 실패/busy 시 다음 폴링에서 1회 회복한다.
-      const plan = await Api.getPlan(state.root, null, false);
-      if (plan && !plan.busy && plan.run && typeof plan.run === "object") {
-        state.plan = plan;
-        state.planBusyRetry = false;
-      } else {
-        state.planBusyRetry = true;
+      const p = await Api.getPipeline(reqRoot);
+      if (state.root === reqRoot) {
+        state.P = p;
+        pipeOk = !!(p && !p.error && p.settings);
       }
-    } catch (_) {
-      state.planBusyRetry = true;
-    }
-    try {
-      state.progress = await Api.getProgress(state.root);
     } catch (_) { /* 무시 */ }
-    return { ok: pipeOk, pipeOk };
+    const planRes = await loadPlanOnly({ resetRetry: false });
+    if (state.root !== reqRoot) return { ok: false, pipeOk: false, planOk: false };
+    try {
+      const prog = await Api.getProgress(reqRoot);
+      if (state.root === reqRoot) state.progress = prog;
+    } catch (_) { /* 무시 */ }
+    return { ok: pipeOk, pipeOk, planOk: !!planRes.ok, planRes };
   }
 
   async function loadSeams() {
@@ -2552,7 +2653,9 @@ window.DPV2Store = (() => {
   let refreshStartSeq = 0;
 
   async function refreshAll(force = false, opts = {}) {
+    syncPlanRoot();
     if (!state.root) return false;
+    if (force) state.planBusyRetryCount = 0;
     if (state.polling) {
       if (force) {
         queuedForceRefresh = true;
@@ -2648,6 +2751,7 @@ window.DPV2Store = (() => {
             || d.plan_v !== prevPlanVBefore) {
           fullReload = true;
         } else {
+          let planAttemptedInTick = false;
           if (Api.can("v2_crop_model") && !state.cropGenNeedsManualRetry && ("crop_gen_rev" in d)) {
             // #C19-2 · R1-6 · #C43-2: unchanged 응답의 crop_gen_rev 가 직전 seen 과 다르거나,
             // 손상(null)에서 정수로 복구(같은 판 번호 포함)되었을 때만 GET /crop_gen 을 다시 읽는다(첫 조회 실패 뒤에는 [다시 읽기]로만 복구)
@@ -2656,21 +2760,41 @@ window.DPV2Store = (() => {
               ? (d.crop_gen_rev !== state.cropGenSeen || recoveredFromNull || !!state.cropGenError)
               : prevCropGenRevBefore !== null;
             if (revDiff) {
+              const hadCropGenError = !!state.cropGenError;
+              const prevCropGenSeen = state.cropGenSeen;
               await loadCropGen();
-              if (prevCropGenRevBefore !== d.crop_gen_rev || recoveredFromNull) {
+              const cropGenVersionChanged = (prevCropGenRevBefore !== d.crop_gen_rev) || recoveredFromNull;
+              const cropGenErrorRecovered = hadCropGenError && !state.cropGenError;
+              const cropGenUpdated = cropGenVersionChanged || cropGenErrorRecovered
+                || (!state.cropGenError && state.cropGenSeen !== prevCropGenSeen);
+              if (cropGenVersionChanged) {
                 invalidateAllSpecs();
                 if (state.primaryId && Api.can("v2_spec_edit")) {
                   await loadSpec(state.primaryId, true);
                 }
               }
-              await loadPipelineAndPlan();
-              statusChanged = true;
+              // BL-53 Codex #4: crop_gen 조회 오류만 반복될 때는 계획 3회 상한을 리셋하거나 재조회 폭주를 일으키지 않는다
+              if (cropGenUpdated) {
+                await loadPipelineAndPlan({ resetRetry: true });
+                planAttemptedInTick = true;
+                statusChanged = true;
+                if (runningChanged && !prev.running) {
+                  state.planBusyRetryCount = 0;
+                }
+              }
             }
           }
-          // BL-46: 실행 상태가 바뀌었거나 직전 계획 조회가 busy 였으면 실행 종료 직후 최신 failures 를 놓치지 않게 1회 다시 읽는다
-          if ((runningChanged || state.planBusyRetry) && !prev.running) {
-            await loadPipelineAndPlan();
+          // BL-46 · BL-53 ①②: 실행 종료 시 전체(pipeline·plan·progress) 1회 재조회,
+          // 직전 계획 조회 실패/busy 시에는 pipeline/plan 단독만 최대 MAX_PLAN_BUSY_RETRIES 회 재조회 후 정지
+          if (!planAttemptedInTick && runningChanged && !prev.running) {
+            state.planBusyRetryCount = 0;
+            await loadPipelineAndPlan({ resetRetry: false });
             statusChanged = true;
+          } else if (!planAttemptedInTick && state.planBusyRetry && !prev.running && state.planBusyRetryCount < MAX_PLAN_BUSY_RETRIES) {
+            const planRes = await loadPlanOnly({ fromAutoRetry: true });
+            if (planRes.ok) {
+              statusChanged = true;
+            }
           }
           // 다른 창이 후보정 작업을 시작·종료해 S.running 이 바뀌면 rev 변화 전이라도 1회 후보정 상태를 동기화한다(주기 호출 없음)
           if (runningChanged && Api.can("v2_postprocess") && (state.rightTab === "retouch" || state.postprocess.loaded)) {
@@ -2718,10 +2842,12 @@ window.DPV2Store = (() => {
           || (hasPendingCropGen && prevStateRevBefore !== undefined && state.S.rev !== prevStateRevBefore)
         );
         const fullRunningChanged = !!(state.S && state.S.running) !== prevRunning;
+        const planVChanged = prevPlanVBefore !== undefined && state.S && state.S.plan_v !== prevPlanVBefore;
+        const shouldResetPlanRetry = !!(force || isInitial || planVChanged || runningChanged || fullRunningChanged);
         await Promise.all([
           loadLayout(),
           loadRefs(true),
-          loadPipelineAndPlan(),
+          loadPipelineAndPlan({ resetRetry: shouldResetPlanRetry }),
           needCropGen ? loadCropGen() : Promise.resolve(),
           (Api.can("v2_postprocess") && (state.rightTab === "retouch" || state.postprocess.loaded)
             && state.S && (state.S.rev !== state.postprocess.rev || fullRunningChanged || runningChanged))
@@ -4086,6 +4212,19 @@ window.DPV2Store = (() => {
       toast("후보정 기능이 아직 켜져 있지 않습니다.", "err");
       return { ok: false, reason: "disabled" };
     }
+    if (state.S && state.S.running) {
+      toast("생성이 실행 중입니다 — 끝난 뒤 다시 시도해 주세요.", "err");
+      return { ok: false, reason: "running" };
+    }
+    if (state.runFlowBusy || state.assistBusy || state.freeApplyBusy || state.cropGenBusy || state.pipelineSettingsBusy) {
+      toast(
+        state.runFlowBusy ? "생성 또는 재시도 제출을 처리하는 중입니다 — 끝난 뒤 다시 눌러 주세요."
+        : state.assistBusy ? "AI 프롬프트 작성이 끝난 뒤 다시 눌러 주세요."
+        : state.freeApplyBusy ? "합성 적용이 끝난 뒤 다시 눌러 주세요."
+        : "모델 설정 저장이 끝난 뒤 다시 눌러 주세요."
+      );
+      return { ok: false, reason: "busy" };
+    }
     const pp = state.postprocess;
     if (pp.submitting || pp.busy || pp.running) {
       toast("이미 후보정 작업이 진행 중입니다 — 끝난 뒤 다시 눌러 주세요.");
@@ -4239,7 +4378,7 @@ window.DPV2Store = (() => {
     currentCandidate, selectCandidate, selectTargetForCrop, moveCropZ, isPickBusy, pickCandidateGuarded,
     selectPatch, selectAllPatches, getCommonOrMixed,
     pushHistory, undoHistory, redoHistory, jumpHistory,
-    loadLayout, loadRefs, trackRefWrite, refreshAfterRefWrite, ensureFreshRefsAfterWrite, loadPipelineAndPlan, loadSeams, refreshAll,
+    loadLayout, loadRefs, trackRefWrite, refreshAfterRefWrite, getRefsWriteEpoch, hasActiveRefWrite, ensureFreshRefsAfterWrite, loadPlanOnly, loadPipelineAndPlan, loadSeams, refreshAll,
     applyCropGenResponse, invalidateCropGen, isCropGenUnavailable, loadCropGen, saveProjectPrepare, getDerivedExportIncludeBase, getLastExportIncludeBase, setLastExportIncludeBase, saveExportSettings, buildCropGenModelPatch, genEntryToPatch, buildGroupedChanges, updateCropGen, countCropGenOverrides, countCustomModelOverrides,
     startPolling, stopPolling,
     addCrop, updateCrop, updateCropFresh, deleteCrop,
