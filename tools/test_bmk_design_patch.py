@@ -70506,6 +70506,37 @@ def _w1c_end_to_end(dp, out):
           and "send_all" not in back["view"] and prepare()[0]["cell_key"] == base_jobs[0]["cell_key"],
           "W1C4 되돌림 — 기록·표지가 지워지고 프롬프트·해시·생성 조건 키가 기준과 같음")
 
+    # W1C5 ① 다른 창이 연결된 그림의 역할을 바꾸면, 반영 전이라도 낡은 화면의 지시문 저장은 409(D724 의 편집 토큰)
+    stale = back["view"]
+    bd.ref_pool(root, rev(), "set_role", {"name": "pose.png", "ref_role": "pose_guide"}, smart_refs=True)
+    body = {"raw_prompt_override": "Repair the panel in @image1 using @image2."}
+    try:
+        v2._save(root, {k: stale[k] for k in ("crop_id", "seen", "crop_sig")} | body)
+        check(False, "W1C5 낡은 토큰 저장이 거절되지 않음")
+    except bd._Reject as e:
+        check(e.status == 409 and "다른 곳에서 바뀌었습니다" in e.message, f"W1C5 역할이 바뀐 뒤 낡은 토큰 저장 → 409 ({e.status})")
+    fresh = v2.spec_view(root, cid)
+    saved = v2._save(root, {k: fresh[k] for k in ("crop_id", "seen", "crop_sig")} | body)
+    check(fresh["seen"] != stale["seen"] and saved["state"] == "body", "W1C5 새로 읽은 토큰으로는 저장됨")
+
+    # W1C5 ② 전부 보내기로 모델의 입력 상한을 넘으면 요청 전에 막힌다(D725 — 기존 blocked_reason 그대로)
+    handle2, root2 = _fx_project(dp, out, "max", [("001_panel | A: panel", [0, 0, 64, 64])], texture(64, 64, 7))
+    folder2 = Path(root2, "refs")
+    folder2.mkdir()
+    names = ["001_panel_t.png"] + [f"extra{i}.png" for i in range(5)]
+    for i, name in enumerate(names):
+        Image.new("RGB", (8, 8), (i * 40 + 10, 20, 40)).save(folder2 / name)
+    m = store.load_manifest(root2)
+    m["source"] = dict(m.get("source") or {}, refs_dir=str(folder2))
+    m["crops"][0].update(refs_auto=names, refs_main=names[0], refs_send_all=True)
+    store.save_manifest(root2, m)
+    bd.pl.update(root2, 0, "prepare", pargs)
+    for name, expected in ((model, "입력 이미지는 5장까지 보낼 수 있습니다."), ("seedream-5.5", None)):
+        dp.BMKDesignPatchPrepare().run(handle2, **_v2b_args(bd.pl, name, variants="V1", ref_style="at"))
+        jobs2 = store.load_manifest(root2)["jobs"]
+        check(len(jobs2) == 1 and len(jobs2[0]["inputs"]) == 7 and dp.runner.blocked_reason(jobs2[0], backend="forge") == expected,
+              f"W1C5 입력 7장 · {name} — 상한 초과 차단 문구 {expected!r}")
+
 
 # ── 갈래 I ────────────────────────────────────────────────────────────
 # (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 I 의 자리: 기준 다이제스트 상수 · 도우미 _w1ai_* · wave1a_invariant_unit)
