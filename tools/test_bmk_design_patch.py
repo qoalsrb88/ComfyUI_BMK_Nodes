@@ -71928,7 +71928,8 @@ def _w1bc_end_to_end(dp, out):
                   "W2C5 화풍 전 — AI 작성본 · project_style 없음 · style_v null · 프로젝트 스펙 파일 없음")
 
             for label, invalid, displayed in (("서러게이트", "ink\ud800", "ink"), ("한글", "가는 먹선", "가는 먹선")):
-                doc = {"_v2_style": {"active": True, "style_note_en": invalid, "summary_ko": "먹\udfff선", "ref_file": "붓\ud800.png"}}
+                doc = {"_v2_style": {"active": True, "style_note_en": invalid, "summary_ko": "먹\udfff선", "ref_file": "붓\ud800.png",
+                                     "source": "vlm\ud800", "written_at": "\ud800"}}
                 raw = json.dumps(doc, ensure_ascii=True).encode("ascii")
                 api.path.write_bytes(raw)
                 current = await spec()
@@ -71937,6 +71938,7 @@ def _w1bc_end_to_end(dp, out):
                 style = await api.call("GET", "style")
                 check(style.get("active") is False and style.get("style_note_en") == displayed, "W2C5 잘못된 화풍의 표시 글과 꺼짐 상태 " + label)
                 check(style.get("summary_ko") == "먹선" and style.get("ref_file") == "붓.png", "W2C5 요약과 파일 이름에서 서러게이트 제거 " + label)
+                check(style.get("source") == "vlm" and style.get("written_at") == "", "W2C5 출처와 작성 시각에서 서러게이트 제거 " + label)
                 conflict = await api.edit({"seen": "old", "active": False}, status=409)
                 check(conflict.get("reason") == "stale" and conflict.get("style") == style,
                       "W2C5 낡은 편집 표지에도 같은 화풍 표시값 반환 " + label)
@@ -72352,8 +72354,8 @@ class _w1bs_api:
         def timed_style_routes(*args, limit=None, **kw):
             if limit is not None:
                 reserve, release = limit
-                self.release = Mock(wraps=release)
-                limit = (reserve, self.release)
+                self.reserve, self.release = Mock(wraps=reserve), Mock(wraps=release)
+                limit = (self.reserve, self.release)
             return style_routes(*args, limit=limit, clock=clock, **kw)
 
         with (patch.object(assist, "routes", lambda *a, **kw: assist_routes(*a, clock=clock, **kw)),
@@ -72646,16 +72648,20 @@ async def _w1bs_writer_notes(api):
 
 
 async def _w1bs_summaries(api):
+    from unittest.mock import patch
     stamp = api.stamp()
     res = await api.edit({"summary_ko": "가\ud800"}, status=400)
     check(res.get("error") == "화풍 요약에 잘못된 유니코드 문자가 있습니다." and api.stamp() == stamp,
           "W2S2 직접 편집 요약의 서러게이트 거절·파일 보존")
 
     sha = hashlib.sha256((api.refs / api.name).read_bytes()).hexdigest()
+    middle = len(api.secret) // 2
+    split_token = api.secret[:middle] + "\n" + api.secret[middle:]
     for label, value, expected in (("여러 줄", "가는\r\n먹선\n질감", "가는 먹선 질감"),
                                    ("그림 데이터", "DATA:image/png;base64,abc", ""),
                                    ("401자", "가" * 401, "가" * 400),
                                    ("토큰", "먹선" + api.secret + "질감", "먹선질감"),
+                                   ("줄바꿈으로 갈린 토큰", split_token, ""),
                                    ("서러게이트", "가\ud800", "가"), ("문자열 아님", 17, "")):
         doc = api.read()
         doc["_v2_style"]["summary_ko"] = "이전 요약"
@@ -72667,6 +72673,14 @@ async def _w1bs_summaries(api):
         check(hit.get("cached") is True and hit.get("forge_calls") == 0 and len(api.fake.calls) == count
               and hit.get("summary_ko") == expected == api.read()["_v2_style"]["summary_ko"],
               "W2S3 적중한 캐시 요약 정리·전송 0·저장 일치 " + label)
+        check(api.read()["_v2_style"]["cache"][sha]["summary_ko"] == expected, "W2S3 적중 뒤 캐시 항목의 요약 정리 " + label)
+
+    api.tick += 61
+    with patch.dict(api.reply, summary_ko=split_token):
+        fresh = await api.describe(changes={"force": True})
+    saved = api.read()["_v2_style"]
+    check(fresh.get("status") == "written" and fresh.get("summary_ko") == "" == saved["summary_ko"] == saved["cache"][sha]["summary_ko"],
+          "W2S3 줄바꿈으로 갈린 토큰을 새 추출의 응답·저장·캐시에서 제거")
 
 
 async def _w1bs_storage_error(api):
@@ -72692,6 +72706,59 @@ async def _w1bs_storage_error(api):
     retried = await api.describe(changes={"force": True})
     check(retried.get("status") == "written" and retried["forge_calls"] == 1 and len(api.fake.calls) == calls + 2,
           "W2S5 쓰기 실패 직후 같은 계정에서 다시 추출")
+
+    await api.edit({"active": False})  # 같은 초에 캐시를 다시 써도 실제 저장이 필요하게 한다.
+    stamp = api.stamp()
+    calls = len(api.fake.calls)
+    api.reserve.reset_mock()
+    api.release.reset_mock()
+    with patch.object(api.style.store, "write_json_atomic", side_effect=denied) as writer:
+        hit = await api.describe(status=500)
+    check(hit == {"error": message} and writer.call_count == 1 and api.stamp() == stamp and len(api.fake.calls) == calls
+          and api.reserve.call_count == api.release.call_count == 0, "W2S5 적중 쓰기 실패의 고정 문구·파일 보존·예약과 해제 없음")
+
+    with (patch.object(api.style.store, "write_json_atomic", side_effect=TimeoutError("timed out")),
+          TestCase().assertLogs(api.style.__name__, level="INFO") as logs):
+        expired = await api.describe(changes={"force": True}, status=500)
+    check(expired == {"error": message} and api.stamp() == stamp and len(api.fake.calls) == calls + 1
+          and api.reserve.call_args_list == api.release.call_args_list == [call((api.scope["org"], api.scope["account"]))],
+          "W2S5 쓰기 중 OS 시간 초과는 500·원본 보존·예약 반환")
+    check(len(logs.records) == 1 and re.fullmatch(r"POST /style/describe io_error \d+\.\d{3}s", logs.records[0].getMessage()),
+          "W2S5 쓰기 중 OS 시간 초과 로그 io_error")
+
+
+async def _w1bs_encoding(api):
+    message = {"error": "프로젝트 스펙에 저장할 수 없는 문자가 있습니다 — 파일을 확인해 주세요."}
+    api.tick += 61
+    style = {"active": True, "source": "vlm", "style_note_en": "ink wash", "ref_file": "ref\ud800.png"}
+    api.path.write_bytes(json.dumps({"_v2_style": style}).encode("ascii"))
+    stamp = api.stamp()
+    check(await api.edit({"active": False}, status=422) == message and api.stamp() == stamp,
+          "W2S5 직접 편집이 보존할 파일 이름의 인코딩 실패는 고정 문구·파일 보존")
+
+    sha = hashlib.sha256((api.refs / api.name).read_bytes()).hexdigest()
+    cache = {sha: {**api.reply, "extractor": api.style.dprompt.STYLE_EXTRACTOR}, "other": {"summary_ko": "\ud800"}}
+    for cached, doc in ((False, {"user_field": "\ud800"}), (True, {"_v2_style": {"cache": cache}})):
+        api.path.write_bytes(json.dumps(doc).encode("ascii"))
+        stamp = api.stamp()
+        calls = len(api.fake.calls)
+        api.reserve.reset_mock()
+        api.release.reset_mock()
+        res = await api.describe(status=422)
+        check(res == message and api.stamp() == stamp, f"W2S5 인코딩할 수 없는 추출 문서의 고정 문구·파일 보존 (cached={cached})")
+        check(len(api.fake.calls) == calls and api.reserve.call_args_list == api.release.call_args_list,
+              f"W2S5 인코딩할 수 없는 추출 문서의 Forge 호출 0·예약 잔여 0 (cached={cached})")
+
+    for extract in (False, True):
+        api.path.write_bytes(json.dumps({"_v2_style": {"style_note_en": "ink\ud800"}}).encode("ascii"))
+        if extract:
+            res = await api.describe()
+            expected = api.reply["style_note_en"]
+        else:
+            res = await api.edit({"style_note_en": "matte ink"})
+            expected = "matte ink"
+        check(res.get("active") is True and res.get("style_note_en") == expected == api.read()["_v2_style"]["style_note_en"],
+              f"W2S5 이번 저장에서 교체할 화풍 글만 깨진 경우 복구 (extract={extract})")
 
 
 async def _w1bs_before_commit(api):
@@ -72936,6 +73003,7 @@ def wave1b_style_unit():
             await _w1bs_summaries(api)
             await _w1bs_storage_error(api)
             await _w1bs_before_commit(api)
+            await _w1bs_encoding(api)
             await _w1bs_lru(api)
             await _w1bs_limit(api)
             await _w1bs_failures(api)
@@ -72953,6 +73021,12 @@ def wave1b_style_unit():
         asyncio.run(run())
     check(all(re.fullmatch(r"POST /style/describe [a-z_]+ \d+\.\d{3}s", row.getMessage()) for row in logs.records),
           "W2S8 로그에는 결과와 소요 시간만 기록")
+    previous = {"cache": {"sha": "잘못된 항목", "other": {"summary_ko": "보존"}}}
+    recovered = api.style._extracted(previous, "ref.png", "sha", "ink wash", "먹선", cached=True)
+    entry = {"style_note_en": "ink wash", "summary_ko": "먹선", "extractor": api.style.dprompt.STYLE_EXTRACTOR,
+             "written_at": recovered["written_at"]}
+    check(recovered["cache"] == {"other": {"summary_ko": "보존"}, "sha": entry},
+          "W2S3 적중 뒤 객체가 아닌 항목은 현재 추출 값으로 복구")
 
 
 # ── 갈래 P ────────────────────────────────────────────────────────────

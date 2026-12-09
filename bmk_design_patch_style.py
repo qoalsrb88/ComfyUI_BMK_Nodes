@@ -46,12 +46,17 @@ STYLE_SYSTEM = ("Analyze ONLY the rendering finish of this image: line art weigh
 STYLE_REQUEST = "Describe the rendering finish of the attached image as instructed."
 _STALE = "프로젝트 설정이 다른 곳에서 바뀌었습니다 — 다시 읽어 주세요."
 _TIMEOUT = "화풍 추출 시간이 초과되었습니다."
+_ENCODING_ERROR = "프로젝트 스펙에 저장할 수 없는 문자가 있습니다 — 파일을 확인해 주세요."
 _LOGGER = logging.getLogger(__name__)
 
 
 class _SaveError(board._Reject):
     def __init__(self):
         super().__init__(500, "화풍을 저장하지 못했습니다 — 잠시 뒤 다시 시도해 주세요.")
+
+
+class _DeadlineExpired(Exception):
+    """추출 요청 전체에 주어진 시간이 지났다."""
 
 
 def _note(value, token, *, empty_ok=False):
@@ -71,8 +76,11 @@ def _note(value, token, *, empty_ok=False):
 def _display_summary(value, token):
     if not isinstance(value, str) or "data:image/" in value.lower():
         return ""
-    # display가 서러게이트를 포함한 제어·서식 문자를 지우기 전에 줄 경계를 공백으로 보존한다.
-    return forge.display(" ".join(value.splitlines()), token, size=400)
+    lines = value.splitlines()
+    # 한 줄 안의 토큰은 display가 가린다. 줄 사이에서 이어지는 토큰은 두 조각 모두 내보내지 않는다.
+    if token and len(lines) > 1 and token in "".join(line.replace(token, "\n") for line in lines):
+        return ""
+    return forge.display(" ".join(lines), token, size=400)
 
 
 def _output_style(text, token):
@@ -161,8 +169,7 @@ def _view(root):
                     stale = hashlib.file_digest(f, "sha256").hexdigest() != style["ref_sha"]
             except (ValueError, OSError, board._Reject):
                 stale = True
-        for key in ("style_note_en", "summary_ko", "ref_file"):
-            value = view[key]
+        for key, value in view.items():
             if isinstance(value, str):
                 view[key] = "".join(c for c in value if unicodedata.category(c) != "Cs")
         return {**view, "stale_ref": stale}
@@ -222,7 +229,7 @@ def _extracted(previous, name, sha, note, summary, cached):
     stamp = _now()
     cache = _cache(previous).copy()
     old = cache.pop(sha, None)
-    if cached:
+    if cached and isinstance(old, dict):
         cache[sha] = {**old, "summary_ko": summary}
     else:
         cache[sha] = {"style_note_en": note, "summary_ko": summary, "extractor": dprompt.STYLE_EXTRACTOR, "written_at": stamp}
@@ -254,6 +261,8 @@ def _save(root, seen, change, before_commit=None):
     with store.manifest_lock(root):
         try:
             vlm.write_spec(root, vlm.PROJECT_SPEC_ID, decide)
+        except UnicodeEncodeError:
+            raise board._Reject(422, _ENCODING_ERROR) from None
         except (ValueError, RecursionError) as exc:
             raise board._Reject(422, str(exc)) from None
         return _view(root)
@@ -262,9 +271,18 @@ def _save(root, seen, change, before_commit=None):
 def _prepare(root, seen, name, force, token):
     with store.manifest_lock(root):
         _check_seen(root, seen)
-        style = dprompt.v2_style_of(_project(root)) or {}
+        project = _project(root) or {}
+        style = dprompt.v2_style_of(project) or {}
     raw, sha = _source(root, name)
-    return raw, sha, None if force else _cached(style, sha, token)
+    entry = None if force else _cached(style, sha, token)
+    if entry is None:
+        # 새 추출이 교체할 글과 캐시 항목을 반영한 뒤, 남을 문서를 호출 전에 검사한다.
+        preview = _extracted(style, name, sha, "", "", cached=False)
+        try:
+            json.dumps({**project, dprompt.V2_STYLE_KEY: preview}, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:
+            raise board._Reject(422, _ENCODING_ERROR) from None
+    return raw, sha, entry
 
 
 async def _params(request, required, optional):
@@ -325,10 +343,6 @@ def routes(accounts=None, *, limit: tuple | None = None, model: str | None = Non
 
         try:
             view = await asyncio.to_thread(_save, root, data["seen"], change, check)
-        except (TimeoutError, asyncio.TimeoutError):
-            if not cached:
-                raise  # Forge 추출의 전체 마감은 write가 timeout 응답으로 돌려준다.
-            raise _SaveError() from None
         except OSError:
             raise _SaveError() from None
         return {**view, "status": "written", "cached": cached, "forge_calls": 0 if cached else 1}
@@ -340,7 +354,7 @@ def routes(accounts=None, *, limit: tuple | None = None, model: str | None = Non
         def remaining():
             seconds = deadline - clock()
             if seconds <= 0:
-                raise TimeoutError
+                raise _DeadlineExpired
             return seconds
 
         def before_commit():
@@ -373,7 +387,7 @@ def routes(accounts=None, *, limit: tuple | None = None, model: str | None = Non
             if exc.kind == "timeout":
                 return failed("timeout", _TIMEOUT)
             raise assist._access_error(exc) from None
-        except (TimeoutError, asyncio.TimeoutError):
+        except (_DeadlineExpired, asyncio.TimeoutError):
             return failed("timeout", _TIMEOUT)
         if not response["ok"]:
             return failed("writer", response["error"])
@@ -383,7 +397,7 @@ def routes(accounts=None, *, limit: tuple | None = None, model: str | None = Non
             return failed("bad_output", str(exc))
         try:
             return await save_description(root, data, sha, pair, False, before_commit)
-        except (TimeoutError, asyncio.TimeoutError):
+        except _DeadlineExpired:
             return failed("timeout", _TIMEOUT)
 
     @board._guard
