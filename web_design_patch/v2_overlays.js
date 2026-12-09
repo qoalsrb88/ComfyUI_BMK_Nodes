@@ -895,19 +895,47 @@ window.DPV2Overlays = (() => {
         } else {
           saveBody.desc = "";
         }
-        return sendSave(saveBody);
+        const savedRes = await sendSave(saveBody);
+        // Wave 1-A (D717 · Q6 확정): 시트 오리기로 보조(aux) 컷을 연결해 2장 이상이 되면 다중 전송(send_all)도 자동 활성화한다
+        let autoSendAll = false;
+        let autoSendAllErr = null;
+        if (savedRes && !savedRes.cancelled && Api.can("v2_smart_refs") && cropId && role === "aux") {
+          const sc = savedRes.crop;
+          const multi = !!(sc && Array.isArray(sc.files) && sc.files.length >= 2);
+          if (multi && sc.send_all !== true) {
+            try {
+              const r2 = await Api.setSendAll(Store.state.root, savedRes.rev ?? null, cropId, true);
+              if (r2 && r2.ok !== false && !r2.unsupported) autoSendAll = true;
+            } catch (e) {
+              autoSendAllErr = e;
+            }
+          }
+        }
+        return Object.assign({}, savedRes || {}, { _autoSendAll: autoSendAll, _autoSendAllErr: autoSendAllErr });
       };
 
       const saved = await (typeof Store.trackRefWrite === "function"
         ? Store.trackRefWrite(runCutAndSave())
         : runCutAndSave());
       if (saved && saved.cancelled) return;
+      if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(saved);
       Store.invalidateAllSpecs();
       const refSync = typeof Store.refreshAfterRefWrite === "function"
         ? Store.refreshAfterRefWrite()
         : Store.refreshAll(true);
       closeSheetOverlay();
-      Store.toast(cropId ? "시트 컷을 저장하고 선택한 영역에 연결했습니다." : "시트 컷을 레퍼런스 보관함에 저장했습니다.", "ok");
+      if (saved && saved._autoSendAllErr) {
+        Store.toast(`시트 컷을 연결했지만 다중 전송 자동 켜기에 실패했습니다: ${saved._autoSendAllErr.message}`, "err");
+      } else if (cropId) {
+        Store.toast(
+          saved && saved._autoSendAll
+            ? "시트 컷을 저장하고 선택한 영역에 연결했습니다 (다중 전송 자동 켜짐)."
+            : "시트 컷을 저장하고 선택한 영역에 연결했습니다.",
+          "ok"
+        );
+      } else {
+        Store.toast("시트 컷을 레퍼런스 보관함에 저장했습니다.", "ok");
+      }
       await refSync;
     } catch (err) {
       if (saveAttempted) {

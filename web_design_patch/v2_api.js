@@ -4,6 +4,7 @@
 window.DPV2Api = (() => {
   const API_BASE = new URL("../", location.href);
   const ASSIST_TIMEOUT_MS = 90000; // 계약 §7.3 C2: 90초 제한, 자동 재시도 없음
+  const REF_WRITE_TIMEOUT_MS = 20000; // Wave 1-A (D746 · BL-09/BL-17): 레퍼런스 쓰기 요청 타임아웃
 
   function apiUrl(rel) {
     if (!rel) return null;
@@ -49,6 +50,21 @@ window.DPV2Api = (() => {
       throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status, data });
     }
     return data;
+  }
+
+  async function postJsonTimed(rel, body, timeoutMs = REF_WRITE_TIMEOUT_MS, timeoutMsg = "요청 시간이 초과되었습니다 — 잠시 후 다시 시도해 주세요.") {
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      return await postJson(rel, body, ctrl ? ctrl.signal : undefined);
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw Object.assign(new Error(timeoutMsg), { isTimeout: true });
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   function can(cap) {
@@ -131,9 +147,53 @@ window.DPV2Api = (() => {
     return data;
   }
 
-  const cutRef = (root, body) => postJson("refs/cut", Object.assign({ root }, body));
-  const saveRef = (root, rev, body) => postJson("refs/save", Object.assign({ root, rev }, body));
-  const linkRef = (root, rev, body) => postJson("refs/link", Object.assign({ root, rev }, body));
+  const cutRef = (root, body) => postJsonTimed(
+    "refs/cut",
+    Object.assign({ root }, body),
+    30000,
+    "시트 오리기 요청 시간이 초과되었습니다 — 잠시 후 다시 시도해 주세요."
+  );
+  const saveRef = (root, rev, body) => postJsonTimed(
+    "refs/save",
+    Object.assign({ root, rev }, body),
+    30000,
+    "레퍼런스 저장 시간이 초과되었습니다 — 잠시 후 상태를 다시 확인해 주세요."
+  );
+  const linkRef = (root, rev, body) => postJsonTimed(
+    "refs/link",
+    Object.assign({ root, rev }, body),
+    REF_WRITE_TIMEOUT_MS,
+    "레퍼런스 연결 요청 시간이 초과되었습니다 — 잠시 후 다시 확인해 주세요."
+  );
+
+  // ── 3.5 Wave 1-A 스마트 레퍼런스 (STUDIO_UX_V2_SMART_REFS_SPEC §12.2 · #C94 · caps.v2_smart_refs 게이트) ──
+  async function setRefRole(root, rev, name, refRole) {
+    if (!can("v2_smart_refs")) {
+      return { ok: false, unsupported: true, error: "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다." };
+    }
+    return postJsonTimed(
+      "refs/pool",
+      { root, rev: rev ?? null, op: "set_role", name: String(name || ""), ref_role: String(refRole || "design") },
+      REF_WRITE_TIMEOUT_MS,
+      "레퍼런스 역할 변경 요청 시간이 초과되었습니다 — 잠시 후 다시 확인해 주세요."
+    );
+  }
+
+  async function setSendAll(root, rev, cropId, sendAll) {
+    if (!can("v2_smart_refs")) {
+      return { ok: false, unsupported: true, error: "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다." };
+    }
+    return postJsonTimed(
+      "refs/link",
+      { root, rev: rev ?? null, op: "set_send_all", crop_id: String(cropId || ""), send_all: !!sendAll },
+      REF_WRITE_TIMEOUT_MS,
+      "다중 참조 전송 설정 시간이 초과되었습니다 — 잠시 후 다시 확인해 주세요."
+    );
+  }
+
+  async function setMainRef(root, rev, cropId, name) {
+    return linkRef(root, rev ?? null, { op: "main", crop_id: String(cropId || ""), name: String(name || "") });
+  }
 
   // ── 4. 파이프라인 · 계획 · 진행 · 후보 채택 · 중단 · 내보내기 ──
   const getPipeline = (root) => getJson("pipeline?" + qs({ root }));
@@ -414,7 +474,7 @@ window.DPV2Api = (() => {
     apiUrl, can,
     listProjects, listArchivedProjects, openProject, createProjectFile, updateProjectMeta,
     getState, getLayout, startLayout, mutateCrop, reorderZ,
-    getRefs, listSheets, sheetUrl, uploadSheet, cutRef, saveRef, linkRef,
+    getRefs, listSheets, sheetUrl, uploadSheet, cutRef, saveRef, linkRef, setRefRole, setSendAll, setMainRef,
     getPipeline, savePipelineSettings, getPlan, getProgress,
     pickCandidate, rejectCandidate, drainRun,
     getSeams, saveToForge, exportDownloadUrl,

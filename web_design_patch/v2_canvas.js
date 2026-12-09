@@ -785,16 +785,62 @@ window.DPV2Canvas = (() => {
       }
     }
 
-    // 부착된 레퍼런스 미니 칩 + '+ 참조' 버튼
+    // 부착된 레퍼런스 미니 칩 + '+ 참조' 버튼 (Wave 1-A · Codex #3: 반영 완료 시 /spec.images 순서로 번호 부여, 미반영 시 대표 우선·번호 보류)
     const refsHost = $("fb-refs");
     if (refsHost) {
       refsHost.innerHTML = "";
+      const smartRefs = Api.can("v2_smart_refs");
       const files = (patch.refCrop && Array.isArray(patch.refCrop.files)) ? patch.refCrop.files : [];
-      files.slice(0, 3).forEach((rf, i) => {
+      const sendAll = smartRefs && !!(patch.refCrop && patch.refCrop.send_all === true);
+      const refPending = !!(patch.refCrop && patch.refCrop.status === "pending");
+      const specReady = !!(patch.meta && patch.meta.specLoaded && !patch.meta.needsApplyForSpec);
+      const useSpecRefs = smartRefs && specReady && !refPending && Array.isArray(patch.meta.specImages) && patch.meta.specImages.length > 0;
+      const specRankByName = new Map();
+      const specRoleByName = new Map();
+      if (useSpecRefs) {
+        let rank = 0;
+        for (const im of patch.meta.specImages) {
+          if (!im || im.role !== "ref" || !im.label) continue;
+          rank += 1;
+          if (!specRankByName.has(im.label)) {
+            specRankByName.set(im.label, rank);
+            specRoleByName.set(im.label, im.ref_role || "design");
+          }
+        }
+      }
+      // 표시 순서는 반영 완료 시 /spec.images 순서 우선, 미반영 시 대표(main) 우선 정렬
+      const mainFile = files.find((f) => f && f.role === "main") || files[0] || null;
+      const orderedFiles = smartRefs
+        ? files.slice().sort((a, b) => {
+            const ra = specRankByName.has(a.name) ? specRankByName.get(a.name) : (a === mainFile ? 100 : 200);
+            const rb = specRankByName.has(b.name) ? specRankByName.get(b.name) : (b === mainFile ? 100 : 200);
+            return ra - rb;
+          })
+        : files;
+      orderedFiles.slice(0, 3).forEach((rf, i) => {
         const thumb = Api.apiUrl(rf.thumb_url || "");
-        const chip = Data.el("span", { className: "fb-ref-chip", title: rf.name },
+        const isMain = rf === mainFile;
+        const specRank = specRankByName.get(rf.name) || 0;
+        const isUnsent = smartRefs
+          ? (useSpecRefs ? specRank === 0 : (!sendAll && !isMain))
+          : false;
+        const effectiveRole = (smartRefs && specRank > 0 && specRoleByName.has(rf.name))
+          ? specRoleByName.get(rf.name)
+          : rf.ref_role;
+        const roleMeta = smartRefs ? Data.refRoleInfo(effectiveRole) : null;
+        const labelText = smartRefs
+          ? (isUnsent ? "미전송" : (specRank > 0 ? `@참조${specRank}` : roleMeta.short))
+          : `@참조${i + 1}`;
+        const chipCls = "fb-ref-chip"
+          + (isUnsent ? " is-unsent" : "")
+          + (roleMeta && roleMeta.id !== "design" ? ` ${roleMeta.badgeClass}` : "");
+        const chipTitle = smartRefs
+          ? `${rf.name} (${roleMeta.label}${isUnsent ? " · 미전송" : (refPending ? " · 반영 대기" : "")})`
+          : rf.name;
+        const chip = Data.el("span", { className: chipCls, title: chipTitle },
           thumb ? Data.el("img", { src: thumb, alt: "" }) : null,
-          Data.el("span", { text: `@참조${i + 1}` }),
+          roleMeta && roleMeta.id !== "design" ? Data.el("span", { className: `fb-ref-role-dot ${roleMeta.badgeClass}` }) : null,
+          Data.el("span", { text: labelText }),
           Data.el("button", {
             type: "button", text: "×", title: "이 영역에서 연결 해제",
             onClick: async () => {
@@ -1414,6 +1460,10 @@ window.DPV2Canvas = (() => {
       Store.markFieldDirty(p.meta, "instruction");
       const rt = $("inp-instruction");
       if (rt && document.activeElement !== rt) rt.value = e.target.value;
+      if (window.DPV2Inspector && typeof window.DPV2Inspector.renderRefLimitBanner === "function") {
+        const sel = Store.selectedPatches();
+        window.DPV2Inspector.renderRefLimitBanner(p, sel, sel.length > 1);
+      }
     });
     const fbAi = $("fb-ai-btn");
     if (fbAi) fbAi.addEventListener("click", () => {

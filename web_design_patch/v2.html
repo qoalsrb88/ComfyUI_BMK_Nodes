@@ -176,6 +176,7 @@
               <button type="button" class="mini-btn accent-outline" id="btn-open-sheet-cut" title="시트에서 영역 오려내기 · 4점 원근 맞추기 (R)">오리기</button>
             </div>
           </div>
+          <div class="vault-filter-bar hidden" id="vault-filter-bar" role="tablist" aria-label="레퍼런스 역할 필터"></div>
           <div class="ref-vault-grid" id="ref-vault-grid"></div>
         </section>
       </aside>
@@ -352,6 +353,8 @@
                     <button type="button" class="mini-btn" id="btn-slot-forge">Forge</button>
                   </div>
                 </div>
+                <div class="ref-send-all-bar hidden" id="ref-send-all-bar"></div>
+                <div class="ref-limit-banner hidden" id="ref-limit-banner" role="alert"></div>
                 <div class="attached-refs-list" id="attached-refs-list"></div>
               </div>
 
@@ -809,6 +812,9 @@
         <small class="sp-ratio-hint" id="snap-ratio-hint">나노바나나 등 지정 비율 모델에서 허용 비율(1% 오차)로 자동 흡착</small>
       </div>
     </div>
+
+    <!-- Wave 1-A: 레퍼런스 역할 3선택 팝오버 (디자인 · 화풍 · 포즈) -->
+    <div class="ref-role-popover hidden" id="ref-role-popover" role="menu" aria-label="레퍼런스 역할 선택"></div>
 
     <!-- 50/50 분할 레퍼런스 시트 오리기 & 4점 원근 하위 뎁스 오버레이 -->
     <div class="sheet-overlay hidden" id="sheet-overlay">

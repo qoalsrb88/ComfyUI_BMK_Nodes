@@ -9,6 +9,9 @@ window.DPV2Inspector = (() => {
 
   const $ = (id) => document.getElementById(id);
   let popoverAnchor = null;
+  let refRolePopoverAnchor = null;
+  let refRolePopoverFile = "";
+  let refRolePopoverOpenedAt = 0;
   let draggedPatchId = null;
   let lastAutoOpenRawKey = "";
   const expandedFailureMoreKeys = new Set();
@@ -41,7 +44,276 @@ window.DPV2Inspector = (() => {
     renderInspector();
   }
 
-  // ── 레퍼런스 연결/해제 공용 헬퍼 (POST /refs/link: op "add"|"remove", name, explicit 409 확인 재전송) ──
+  function isRefWriteLocked() {
+    return !!(
+      Store.state.refWriteBusy
+      || Store.state.runFlowBusy
+      || Store.state.assistBusy
+      || Store.state.freeApplyBusy
+    );
+  }
+
+  function closeRefRolePopover() {
+    const pop = $("ref-role-popover");
+    if (pop) pop.classList.add("hidden");
+    refRolePopoverAnchor = null;
+    refRolePopoverFile = "";
+  }
+
+  function positionRefRolePopover(pop, anchorEl) {
+    if (!pop || !anchorEl || typeof anchorEl.getBoundingClientRect !== "function") return;
+    const rect = anchorEl.getBoundingClientRect();
+    const popW = pop.offsetWidth || 248;
+    const popH = pop.offsetHeight || 196;
+    const margin = 8;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    let left = rect.left;
+    if (left + popW > vw - margin) left = Math.max(margin, rect.right - popW);
+    if (left < margin) left = margin;
+    let top = rect.bottom + 4;
+    if (top + popH > vh - margin && rect.top - popH - 4 >= margin) {
+      top = rect.top - popH - 4;
+    } else if (top + popH > vh - margin) {
+      top = Math.max(margin, vh - popH - margin);
+    }
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  // Wave 1-A (Q5 확정): 좌측 보관함 · 우측 연결 목록 공용 3선택 역할 팝오버 (오클릭·중간 요청 0회)
+  function openRefRolePopover(anchorEl, fileName, currentRole) {
+    const pop = $("ref-role-popover");
+    if (!pop || !Api.can("v2_smart_refs") || !fileName) return;
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 작업이 끝난 뒤 역할을 변경해 주세요.");
+      return;
+    }
+    if (!pop.classList.contains("hidden") && refRolePopoverAnchor === anchorEl && refRolePopoverFile === fileName) {
+      closeRefRolePopover();
+      return;
+    }
+    const curRole = Data.normalizeRefRole(currentRole);
+    refRolePopoverAnchor = anchorEl;
+    refRolePopoverFile = fileName;
+    refRolePopoverOpenedAt = Date.now();
+    pop.innerHTML = "";
+    pop.append(Data.el("div", { className: "rrp-head" },
+      Data.el("span", { className: "rrp-file", text: fileName, title: fileName }),
+      Data.el("span", { className: "rrp-sub", text: "파일 역할" }),
+    ));
+    for (const r of Data.REF_ROLES) {
+      const isCur = r.id === curRole;
+      pop.append(Data.el("button", {
+        type: "button",
+        className: "rrp-item" + (isCur ? " on" : ""),
+        role: "menuitemradio",
+        "aria-checked": isCur ? "true" : "false",
+        dataset: { refRole: r.id },
+        onClick: (e) => {
+          e.stopPropagation();
+          closeRefRolePopover();
+          if (isCur) return;
+          changeRefRole(fileName, r.id);
+        },
+      },
+        Data.el("span", { className: `rrp-dot ${r.badgeClass}` }),
+        Data.el("div", { className: "rrp-body" },
+          Data.el("div", { className: "rrp-title-row" },
+            Data.el("span", { className: "rrp-title", text: r.label }),
+            isCur ? Data.el("span", { className: "rrp-check", text: "✓" }) : null,
+          ),
+          Data.el("div", { className: "rrp-desc", text: r.desc }),
+        ),
+      ));
+    }
+    pop.classList.remove("hidden");
+    positionRefRolePopover(pop, anchorEl);
+  }
+
+  // Wave 1-A (D717 · #C94 §12.2 3절 · Q6 확정):
+  // 파일 역할 저장(POST /refs/pool set_role) 후 비-기본 역할(style/pose_guide)이면
+  // 해당 파일이 연결돼 있고 2장 이상인 모든 영역의 send_all 을 rev 이어 쓰기로 자동 활성화한다.
+  async function changeRefRole(fileName, nextRole) {
+    if (!Api.can("v2_smart_refs") || !fileName) return;
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 작업이 끝난 뒤 역할을 변경해 주세요.");
+      return;
+    }
+    const roleId = Data.normalizeRefRole(nextRole);
+    const roleMeta = Data.refRoleInfo(roleId);
+    const doWrite = async () => {
+      let rev = Store.state.R ? (Store.state.R.rev ?? null) : null;
+      let roleSaved = false;
+      let autoEnabledCount = 0;
+      let roleErr = null;
+      let autoErr = null;
+      let roleRes = null;
+      try {
+        roleRes = await Api.setRefRole(Store.state.root, rev, fileName, roleId);
+        if (roleRes && roleRes.unsupported) {
+          return { unsupported: true, error: roleRes.error, roleSaved: false, autoEnabledCount: 0, roleErr: null, autoErr: null, roleRes };
+        }
+        roleSaved = true;
+        if (roleRes && Object.prototype.hasOwnProperty.call(roleRes, "rev")) {
+          rev = roleRes.rev;
+        }
+      } catch (e) {
+        roleErr = e;
+        return { unsupported: false, roleSaved: false, autoEnabledCount: 0, roleErr, autoErr: null, roleRes: null };
+      }
+      if (roleId !== "design") {
+        const refCrops = (Store.state.R && Array.isArray(Store.state.R.crops)) ? Store.state.R.crops : [];
+        const targets = refCrops.filter((c) => (
+          c
+          && c.send_all !== true
+          && Array.isArray(c.files)
+          && c.files.length >= 2
+          && c.files.some((f) => f && f.name === fileName)
+        ));
+        for (const crop of targets) {
+          try {
+            const r2 = await sendLinkOp(rev, { op: "set_send_all", crop_id: crop.id, send_all: true });
+            if (r2 && r2.cancelled) continue;
+            if (r2 && typeof r2.rev === "number") rev = r2.rev;
+            autoEnabledCount += 1;
+          } catch (e) {
+            autoErr = e;
+            break;
+          }
+        }
+      }
+      return { unsupported: false, roleSaved, autoEnabledCount, roleErr, autoErr, roleRes };
+    };
+    const res = await (typeof Store.trackRefWrite === "function"
+      ? Store.trackRefWrite(doWrite())
+      : doWrite());
+    if (res.unsupported) {
+      Store.toast(res.error || "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다.");
+      return;
+    }
+    Store.invalidateAllSpecs();
+    const refSync = typeof Store.refreshAfterRefWrite === "function"
+      ? Store.refreshAfterRefWrite()
+      : Store.refreshAll(true);
+    if (res.roleSaved) {
+      if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(res.roleRes);
+      if (res.autoErr) {
+        Store.toast(
+          `"${fileName}" 역할을 [${roleMeta.label}](으)로 바꿨지만 다중 전송 자동 설정 중 오류가 발생했습니다: ${res.autoErr.message}`,
+          "err"
+        );
+      } else if (res.autoEnabledCount > 0) {
+        Store.toast(
+          `"${fileName}" 역할 → [${roleMeta.label}] 변경 (${res.autoEnabledCount}개 영역 다중 전송 자동 켜짐)`,
+          "ok"
+        );
+      } else {
+        Store.toast(`"${fileName}" 역할 → [${roleMeta.label}] 변경`, "ok");
+      }
+    } else if (res.roleErr) {
+      Store.toast(`레퍼런스 역할 변경 실패: ${res.roleErr.message}`, "err");
+    }
+    await refSync;
+  }
+
+  // Wave 1-A (D744 · D746 · Q4 §12.5 ④): 다중 참조 전송 토글 (이미 같은 상태인 영역은 skip 해 미고정 영역 보호)
+  async function toggleSendAllForPatches(patches, nextOn) {
+    if (!Api.can("v2_smart_refs")) return;
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 작업이 끝난 뒤 전송 설정을 변경해 주세요.");
+      return;
+    }
+    const want = !!nextOn;
+    const list = (patches || []).filter((p) => {
+      if (!p || !p.refCrop) return false;
+      const curOn = p.refCrop.send_all === true;
+      const fileCount = Array.isArray(p.refCrop.files) ? p.refCrop.files.length : 0;
+      if (curOn === want) return false;
+      if (want && fileCount < 2) return false;
+      return true;
+    });
+    if (!list.length) return;
+    const doWrites = async () => {
+      let rev = Store.state.R ? (Store.state.R.rev ?? null) : null;
+      let changed = 0;
+      let err = null;
+      try {
+        for (const p of list) {
+          const r = await Api.setSendAll(Store.state.root, rev, p.id, want);
+          if (r && r.unsupported) {
+            return { unsupported: true, error: r.error, changed, err: null };
+          }
+          if (r && typeof r.rev === "number") rev = r.rev;
+          if (p.meta) p.meta.specLoaded = false;
+          changed += 1;
+        }
+      } catch (e) {
+        err = e;
+      }
+      return { unsupported: false, changed, err };
+    };
+    const res = await (typeof Store.trackRefWrite === "function"
+      ? Store.trackRefWrite(doWrites())
+      : doWrites());
+    if (res.unsupported) {
+      Store.toast(res.error || "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다.");
+      return;
+    }
+    Store.invalidateAllSpecs();
+    const refSync = typeof Store.refreshAfterRefWrite === "function"
+      ? Store.refreshAfterRefWrite()
+      : Store.refreshAll(true);
+    if (res.err) {
+      Store.toast(`다중 참조 전송 설정 실패: ${res.err.message}`, "err");
+    } else if (res.changed > 0) {
+      const label = want ? "모든 연결 참조 전송 켜짐" : "대표 레퍼런스 1장만 전송";
+      Store.toast(
+        res.changed > 1 ? `${res.changed}개 영역: ${label}` : `${list[0].name}: ${label}`,
+        "ok"
+      );
+    }
+    await refSync;
+  }
+
+  // Wave 1-A (Q6 확정): 우측 연결 목록에서 보조 레퍼런스를 대표(★)로 승격 (POST /refs/link op: "main")
+  async function setMainRefForPatch(patch, fileName) {
+    if (!patch || !fileName) return;
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 작업이 끝난 뒤 대표 레퍼런스를 변경해 주세요.");
+      return;
+    }
+    const doWrite = async () => {
+      try {
+        const r = await sendLinkOp(Store.state.R?.rev ?? null, { op: "main", crop_id: patch.id, name: fileName });
+        return { cancelled: !!(r && r.cancelled), res: r, err: null };
+      } catch (e) {
+        return { cancelled: false, res: null, err: e };
+      }
+    };
+    const { cancelled, res, err } = await (typeof Store.trackRefWrite === "function"
+      ? Store.trackRefWrite(doWrite())
+      : doWrite());
+    if (err) {
+      Store.invalidateAllSpecs();
+      const refSync = typeof Store.refreshAfterRefWrite === "function"
+        ? Store.refreshAfterRefWrite()
+        : Store.refreshAll(true);
+      Store.toast(`대표 레퍼런스 지정 실패: ${err.message}`, "err");
+      await refSync;
+      return;
+    }
+    if (cancelled) return;
+    if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(res);
+    Store.invalidateAllSpecs();
+    const refSync = typeof Store.refreshAfterRefWrite === "function"
+      ? Store.refreshAfterRefWrite()
+      : Store.refreshAll(true);
+    Store.toast(`"${fileName}"를 대표(★) 레퍼런스로 지정했습니다.`, "ok");
+    await refSync;
+  }
+
+  // ── 레퍼런스 연결/해제 공용 헬퍼 (POST /refs/link: op "add"|"remove"|"main"|"set_send_all", explicit 409 확인 재전송) ──
   async function sendLinkOp(rev, body) {
     try {
       return await Api.linkRef(Store.state.root, rev, body);
@@ -58,42 +330,62 @@ window.DPV2Inspector = (() => {
   }
 
   async function linkRefToPatches(fileName, patches) {
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 레퍼런스 작업이 끝난 뒤 다시 시도해 주세요.");
+      return;
+    }
     const list = (patches || []).filter(Boolean);
     if (!list.length) {
       Store.toast("먼저 왼쪽 목록이나 캔버스에서 수정 영역을 선택해 주세요.");
       return;
     }
-    // #C33-2: 첫 POST refs/link 를 보내기 전부터 쓰기 단계를 activeRefWritePromises 로 추적해 다중 연결 도중 생성 클릭이 옛 /refs 로 진행되지 않게 한다
+    const smart = Api.can("v2_smart_refs");
+    // #C33-2 · Wave 1-A (D717): 첫 POST refs/link 를 보내기 전부터 쓰기 단계를 activeRefWritePromises 로 추적하고,
+    // v2_smart_refs ON 상태에서 2장째 이상 보조 레퍼런스를 추가하면 add 요청에 send_all: true 를 함께 실어 보낸다.
     const doWrites = async () => {
       let rev = Store.state.R?.rev ?? null;
       let linked = 0;
+      let autoSendAllCount = 0;
       let err = null;
+      const lastReplies = [];
       try {
         for (const p of list) {
-          const r = await sendLinkOp(rev, { op: "add", crop_id: p.id, name: fileName });
+          const curFiles = (p.refCrop && Array.isArray(p.refCrop.files)) ? p.refCrop.files : [];
+          const alreadyLinked = curFiles.some((f) => f && f.name === fileName);
+          const body = { op: "add", crop_id: p.id, name: fileName };
+          if (smart && !alreadyLinked && curFiles.length >= 1 && !(p.refCrop && p.refCrop.send_all === true)) {
+            body.send_all = true;
+          }
+          const r = await sendLinkOp(rev, body);
           if (r && r.cancelled) continue;
           if (r && typeof r.rev === "number") rev = r.rev;
+          if (body.send_all === true) autoSendAllCount += 1;
+          lastReplies.push(r);
           if (p.meta) p.meta.specLoaded = false; // 레퍼런스 구성 변경 시 /spec seen 지문이 달라짐
           linked += 1;
         }
       } catch (e) {
         err = e;
       }
-      return { linked, err };
+      return { linked, autoSendAllCount, err, lastReplies };
     };
-    const { linked, err } = await (typeof Store.trackRefWrite === "function"
+    const { linked, autoSendAllCount, err, lastReplies } = await (typeof Store.trackRefWrite === "function"
       ? Store.trackRefWrite(doWrites())
       : doWrites());
     if (linked > 0) {
+      if (typeof Store.notifyRoleDropped === "function") {
+        for (const rep of lastReplies) Store.notifyRoleDropped(rep);
+      }
       Store.invalidateAllSpecs();
       const refSync = typeof Store.refreshAfterRefWrite === "function"
         ? Store.refreshAfterRefWrite()
         : Store.refreshAll(true);
       if (!err) {
+        const multiNote = autoSendAllCount > 0 ? " (다중 전송 자동 켜짐)" : "";
         Store.toast(
           linked > 1
-            ? `"${fileName}"를 선택된 ${linked}개 영역에 연결했습니다.`
-            : `"${fileName}"를 "${list[0].name}"에 연결했습니다.`,
+            ? `"${fileName}"를 선택된 ${linked}개 영역에 연결했습니다${multiNote}.`
+            : `"${fileName}"를 "${list[0].name}"에 연결했습니다${multiNote}.`,
           "ok"
         );
         pulseCard("#ref-drop-slot");
@@ -114,15 +406,19 @@ window.DPV2Inspector = (() => {
 
   async function unlinkRefFromPatch(patch, fileName) {
     if (!patch || !fileName) return;
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 레퍼런스 작업이 끝난 뒤 다시 시도해 주세요.");
+      return;
+    }
     const doWrite = async () => {
       try {
         const r = await sendLinkOp(Store.state.R?.rev ?? null, { op: "remove", crop_id: patch.id, name: fileName });
-        return { cancelled: !!(r && r.cancelled), err: null };
+        return { cancelled: !!(r && r.cancelled), res: r, err: null };
       } catch (e) {
-        return { cancelled: false, err: e };
+        return { cancelled: false, res: null, err: e };
       }
     };
-    const { cancelled, err } = await (typeof Store.trackRefWrite === "function"
+    const { cancelled, res, err } = await (typeof Store.trackRefWrite === "function"
       ? Store.trackRefWrite(doWrite())
       : doWrite());
     if (err) {
@@ -135,6 +431,7 @@ window.DPV2Inspector = (() => {
       return;
     }
     if (cancelled) return;
+    if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(res);
     Store.invalidateAllSpecs();
     const refSync = typeof Store.refreshAfterRefWrite === "function"
       ? Store.refreshAfterRefWrite()
@@ -274,6 +571,22 @@ window.DPV2Inspector = (() => {
           miniTags.push(Data.el("span", { className: "patch-tag-mini info", text: "미반영", title: "변경된 모델·설정이 아직 서버 작업에 반영되지 않았습니다" }));
         }
       }
+      if (Api.can("v2_smart_refs") && typeof Store.getPatchRefSummary === "function") {
+        const rs = Store.getPatchRefSummary(p);
+        if (rs.overLimit) {
+          miniTags.push(Data.el("span", {
+            className: "patch-smart-tag over",
+            text: "초과",
+            title: `입력 ${rs.totalInputs}장 / 현재 모델 최대 ${rs.maxInputs}장 (${rs.overCount}장 초과)`,
+          }));
+        } else if (rs.sendAll && rs.files.length >= 2) {
+          miniTags.push(Data.el("span", {
+            className: "patch-smart-tag multi",
+            text: `다중 ${rs.sentFiles.length}`,
+            title: `연결된 레퍼런스 ${rs.sentFiles.length}장 모두 전송`,
+          }));
+        }
+      }
       const metaTitleParts = [statusTxt, rawModelShort];
       if (hasFailures) metaTitleParts.push(`생성 실패 ${failList.length}건`);
       if (isCustomModel) metaTitleParts.push("개별 모델");
@@ -382,34 +695,96 @@ window.DPV2Inspector = (() => {
     });
   }
 
-  // ── 2. 좌측 동시 도크: 레퍼런스 보관함 ──
+  // ── 2. 좌측 동시 도크: 레퍼런스 보관함 (Wave 1-A 역할 필터 · 3선택 팝오버 통합) ──
   function renderRefVault() {
     const grid = $("ref-vault-grid");
     if (!grid) return;
     const pool = (Store.state.R && Array.isArray(Store.state.R.pool)) ? Store.state.R.pool : [];
     const sheets = Array.isArray(Store.state.sheets) ? Store.state.sheets : [];
+    const smart = Api.can("v2_smart_refs");
+    const roleLocked = isRefWriteLocked();
 
     const cntEl = $("ref-count");
     if (cntEl) cntEl.textContent = String(pool.length + sheets.length);
 
+    // Wave 1-A (D742): 플래그 ON 일 때만 좌측 역할 필터 칩 줄 노출 (1-C 그룹 탭은 1-C 단계에서 추가)
+    const filterBar = $("vault-filter-bar");
+    const activeFilter = smart ? (Store.state.vaultRoleFilter || "all") : "all";
+    if (filterBar) {
+      filterBar.classList.toggle("hidden", !smart);
+      filterBar.innerHTML = "";
+      if (smart) {
+        const counts = { all: pool.length + sheets.length, design: 0, style: 0, pose_guide: 0 };
+        for (const item of pool) {
+          const r = Data.normalizeRefRole(item && item.ref_role);
+          counts[r] = (counts[r] || 0) + 1;
+        }
+        const chips = [
+          { id: "all", label: `전체 ${counts.all}`, cls: "" },
+          { id: "design", label: `디자인 ${counts.design}`, cls: "role-design" },
+          { id: "style", label: `화풍 ${counts.style}`, cls: "role-style" },
+          { id: "pose_guide", label: `포즈 ${counts.pose_guide}`, cls: "role-pose" },
+        ];
+        for (const ch of chips) {
+          filterBar.append(Data.el("button", {
+            type: "button",
+            className: `vf-chip ${ch.cls}`.trim() + (activeFilter === ch.id ? " on" : ""),
+            role: "tab",
+            "aria-selected": activeFilter === ch.id ? "true" : "false",
+            dataset: { vaultRoleFilter: ch.id },
+            text: ch.label,
+            onClick: () => Store.setVaultRoleFilter(ch.id),
+          }));
+        }
+      }
+    }
+
+    const filteredPool = activeFilter === "all"
+      ? pool
+      : pool.filter((item) => Data.normalizeRefRole(item && item.ref_role) === activeFilter);
+    const visibleSheets = activeFilter === "all" ? sheets : [];
+
     grid.innerHTML = "";
-    if (!pool.length && !sheets.length) {
-      grid.append(Data.el("div", { className: "vault-empty", text: "레퍼런스를 추가하거나 시트를 올려 오려내세요." }));
+    if (refRolePopoverAnchor && !document.body.contains(refRolePopoverAnchor)) {
+      closeRefRolePopover();
+    }
+    if (!filteredPool.length && !visibleSheets.length) {
+      const emptyMsg = (smart && activeFilter !== "all" && (pool.length || sheets.length))
+        ? `"${Data.refRoleInfo(activeFilter).label}" 역할로 지정된 레퍼런스가 없습니다.`
+        : "레퍼런스를 추가하거나 시트를 올려 오려내세요.";
+      grid.append(Data.el("div", { className: "vault-empty", text: emptyMsg }));
       return;
     }
 
-    for (const item of pool) {
+    for (const item of filteredPool) {
       const thumbUrl = Api.apiUrl(item.thumb_url || "");
+      const roleId = Data.normalizeRefRole(item && item.ref_role);
+      const roleMeta = Data.refRoleInfo(roleId);
+      const topBadge = smart
+        ? Data.el("button", {
+            type: "button",
+            className: `ref-role-pill-btn ${roleMeta.badgeClass}`,
+            title: `${roleMeta.label} 역할 — 클릭해 역할 변경 (디자인 · 화풍 · 포즈)`,
+            disabled: roleLocked,
+            dataset: { refName: item.name, refRole: roleId },
+            text: `${roleMeta.short} ▾`,
+            onClick: (e) => {
+              e.stopPropagation();
+              openRefRolePopover(e.currentTarget, item.name, roleId);
+            },
+          })
+        : Data.el("span", { className: "ref-card-type", text: "레퍼런스" });
       const card = Data.el("div", {
         className: "ref-card",
         draggable: "true",
         title: "수정 영역으로 끌어다 놓거나 + 버튼으로 바로 연결",
       },
-        Data.el("span", { className: "ref-card-type", text: "레퍼런스" }),
+        topBadge,
         Data.el("div", { className: "ref-card-img" }, thumbUrl ? Data.el("img", { src: thumbUrl, alt: item.name }) : null),
         Data.el("div", { className: "ref-card-label", text: item.name }),
         Data.el("button", {
           type: "button", className: "ref-card-attach-btn", text: "+", title: "현재 선택 영역에 연결",
+          disabled: roleLocked,
           onClick: (e) => {
             e.stopPropagation();
             linkRefToPatches(item.name, Store.selectedPatches());
@@ -423,7 +798,7 @@ window.DPV2Inspector = (() => {
       grid.append(card);
     }
 
-    for (const sh of sheets) {
+    for (const sh of visibleSheets) {
       const shLabel = sh.name || sh.path || "원화 시트";
       const previewUrl = Api.sheetUrl(Store.state.root, sh, "preview");
       const card = Data.el("div", {
@@ -683,6 +1058,48 @@ window.DPV2Inspector = (() => {
     }
   }
 
+  function renderRefLimitBanner(patch, selList, isMulti, refSummary = null) {
+    const limitBanner = $("ref-limit-banner");
+    if (!limitBanner) return;
+    limitBanner.innerHTML = "";
+    const bannerRows = [];
+    if (Api.can("v2_smart_refs") && patch) {
+      const sum = refSummary || (typeof Store.getPatchRefSummary === "function" ? Store.getPatchRefSummary(patch) : null);
+      if (isMulti) {
+        const overPatches = (selList || [])
+          .map((sp) => ({ patch: sp, sum: Store.getPatchRefSummary(sp) }))
+          .filter((x) => x.sum && x.sum.overLimit);
+        if (overPatches.length) {
+          const detail = overPatches
+            .slice(0, 3)
+            .map((x) => `${x.patch.name}(${x.sum.totalInputs}/${x.sum.maxInputs}장)`)
+            .join(", ");
+          const extra = overPatches.length > 3 ? ` 외 ${overPatches.length - 3}개` : "";
+          bannerRows.push({
+            cls: "err",
+            text: `모델 입력 상한 초과 영역 ${overPatches.length}개 — ${detail}${extra} (생성 시 차단됩니다)`,
+          });
+        }
+      } else if (sum && sum.overLimit) {
+        const refCapNote = Number.isFinite(sum.maxRefs) ? ` · 참조 최대 ${sum.maxRefs}장` : "";
+        bannerRows.push({
+          cls: "err",
+          text: `현재 모델 최대 ${sum.maxInputs}장(타깃 포함${refCapNote}) — ${sum.overCount}장 초과로 생성 시 차단됩니다.`,
+        });
+      }
+      if (!isMulti && sum && sum.noDesignWarn) {
+        bannerRows.push({
+          cls: "warn",
+          text: "디자인 레퍼런스 없음 — 화풍·포즈만 전송되므로 수정 지시문 입력을 권장합니다.",
+        });
+      }
+    }
+    limitBanner.classList.toggle("hidden", bannerRows.length === 0);
+    for (const row of bannerRows) {
+      limitBanner.append(Data.el("div", { className: `ref-limit-row ${row.cls}`, text: row.text }));
+    }
+  }
+
   // ── 3. 우측 3탭 컨텍스트 인스펙터 ──
   function renderInspector() {
     const patch = Store.primaryPatch();
@@ -799,11 +1216,90 @@ window.DPV2Inspector = (() => {
         }
       }
 
-      // 연결된 레퍼런스 목록
+      // 연결된 레퍼런스 목록 · 다중 전송 토글 · 입력 상한/디자인 0장 배너 (Wave 1-A)
+      const smartRefs = Api.can("v2_smart_refs");
+      const refWriteLocked = isRefWriteLocked();
+      const refSummary = typeof Store.getPatchRefSummary === "function"
+        ? Store.getPatchRefSummary(patch)
+        : {
+            smart: false,
+            files: (patch.refCrop && Array.isArray(patch.refCrop.files)) ? patch.refCrop.files : [],
+            sendAll: false,
+            sentFiles: [],
+            totalInputs: 1,
+            maxInputs: null,
+            maxRefs: null,
+            overLimit: false,
+            overCount: 0,
+            noDesignWarn: false,
+            refPending: !!(patch.refCrop && patch.refCrop.status === "pending"),
+          };
+      const files = refSummary.files;
+
+      const sendAllBar = $("ref-send-all-bar");
+      if (sendAllBar) {
+        sendAllBar.innerHTML = "";
+        const multiEligible = isMulti
+          ? selList.filter((sp) => {
+              const f = sp.refCrop && Array.isArray(sp.refCrop.files) ? sp.refCrop.files : [];
+              return f.length >= 2 || !!(sp.refCrop && sp.refCrop.send_all === true);
+            })
+          : [];
+        const showSendAll = smartRefs && (isMulti ? multiEligible.length > 0 : (files.length >= 2 || refSummary.sendAll));
+        sendAllBar.classList.toggle("hidden", !showSendAll);
+        if (showSendAll) {
+          if (isMulti) {
+            const commonSend = Store.getCommonOrMixed(multiEligible, (sp) => !!(sp.refCrop && sp.refCrop.send_all === true));
+            const nextVal = commonSend.mixed ? true : !commonSend.value;
+            const cls = commonSend.mixed ? "mixed" : (commonSend.value ? "on" : "");
+            const label = commonSend.mixed
+              ? "모든 연결 참조 전송 · 혼합됨"
+              : (commonSend.value ? "모든 연결 참조 전송 ON" : "모든 연결 참조 전송 OFF");
+            sendAllBar.append(
+              Data.el("button", {
+                type: "button",
+                id: "btn-toggle-send-all",
+                className: `ref-send-all-btn ${cls}`.trim(),
+                disabled: refWriteLocked,
+                title: commonSend.mixed ? "클릭 시 선택한 다중 참조 영역을 모두 켭니다" : "선택한 영역의 다중 참조 전송을 일괄 전환합니다",
+                onClick: () => toggleSendAllForPatches(multiEligible, nextVal),
+              }, Data.el("span", { className: "ref-send-all-dot" }), Data.el("span", { text: label })),
+              Data.el("span", {
+                className: "ref-send-all-sub",
+                text: commonSend.mixed ? `대상 ${multiEligible.length}개 · 클릭 시 일괄 켜기` : `대상 ${multiEligible.length}개 영역`,
+              }),
+            );
+          } else {
+            const isOn = refSummary.sendAll;
+            sendAllBar.append(
+              Data.el("button", {
+                type: "button",
+                id: "btn-toggle-send-all",
+                className: "ref-send-all-btn" + (isOn ? " on" : ""),
+                disabled: refWriteLocked,
+                "aria-pressed": isOn ? "true" : "false",
+                title: isOn
+                  ? "연결된 모든 레퍼런스를 모델에 전송합니다 (클릭 시 대표 1장만 전송)"
+                  : "현재 대표 레퍼런스 1장만 전송합니다 (클릭 시 연결된 모든 참조 전송)",
+                onClick: () => toggleSendAllForPatches([patch], !isOn),
+              }, Data.el("span", { className: "ref-send-all-dot" }), Data.el("span", { text: "모든 연결 참조 전송" })),
+              Data.el("span", {
+                className: "ref-send-all-sub",
+                text: isOn ? `${refSummary.sentFiles.length}장 모두 전송` : `대표 1장만 전송 (${files.length}장 중)`,
+              }),
+            );
+          }
+        }
+      }
+
+      renderRefLimitBanner(patch, selList, isMulti, refSummary);
+
       const refListEl = $("attached-refs-list");
-      const files = (patch.refCrop && Array.isArray(patch.refCrop.files)) ? patch.refCrop.files : [];
       if (refListEl) {
         refListEl.innerHTML = "";
+        if (refRolePopoverAnchor && !document.body.contains(refRolePopoverAnchor)) {
+          closeRefRolePopover();
+        }
         if (!files.length) {
           refListEl.append(Data.el("div", {
             className: "attached-ref-empty",
@@ -812,15 +1308,52 @@ window.DPV2Inspector = (() => {
         } else {
           files.forEach((rf, i) => {
             const thumb = Api.apiUrl(rf.thumb_url || "");
-            const row = Data.el("div", { className: "attached-ref-item" },
+            const isMain = rf.role === "main" || (i === 0 && !files.some((x) => x && x.role === "main"));
+            const isUnsent = smartRefs && !refSummary.sendAll && !isMain;
+            const roleId = Data.normalizeRefRole(rf && rf.ref_role);
+            const roleMeta = Data.refRoleInfo(roleId);
+            const subText = isMain
+              ? "대표 레퍼런스"
+              : (isUnsent ? "보조 레퍼런스 · 미전송 (대표만 전송)" : "보조 레퍼런스");
+            const roleBtn = smartRefs
+              ? Data.el("button", {
+                  type: "button",
+                  className: `inline-role-btn ${roleMeta.badgeClass}`,
+                  title: `${roleMeta.label} 역할 — 클릭해 변경 (디자인 · 화풍 · 포즈)`,
+                  disabled: refWriteLocked,
+                  dataset: { refName: rf.name, refRole: roleId },
+                  text: `${roleMeta.short} ▾`,
+                  onClick: (e) => {
+                    e.stopPropagation();
+                    openRefRolePopover(e.currentTarget, rf.name, roleId);
+                  },
+                })
+              : null;
+            const promoteBtn = (smartRefs && !isMain)
+              ? Data.el("button", {
+                  type: "button",
+                  className: "ref-main-promote-btn",
+                  title: "대표(★) 레퍼런스로 지정 (@참조1 우선)",
+                  disabled: refWriteLocked,
+                  text: "☆",
+                  onClick: (e) => {
+                    e.stopPropagation();
+                    setMainRefForPatch(patch, rf.name);
+                  },
+                })
+              : null;
+            const row = Data.el("div", { className: "attached-ref-item" + (isUnsent ? " is-unsent" : "") },
               thumb ? Data.el("img", { src: thumb, alt: "" }) : null,
               Data.el("div", { className: "attached-ref-meta" },
                 Data.el("strong", { text: rf.name }),
-                Data.el("small", { text: rf.role === "main" ? "대표 레퍼런스" : "보조 레퍼런스" }),
+                Data.el("small", { text: subText }),
               ),
-              Data.el("span", { className: "ref-role-badge", text: i === 0 ? "대표 ★" : `보조 ${i}` }),
+              roleBtn,
+              Data.el("span", { className: "ref-role-badge", text: isMain ? "대표 ★" : `보조 ${i}` }),
+              promoteBtn,
               Data.el("button", {
                 type: "button", className: "row-icon-btn", title: "연결 해제",
+                disabled: refWriteLocked,
                 onClick: () => unlinkRefFromPatch(patch, rf.name),
               }, Data.icon("x", 12)),
             );
@@ -829,7 +1362,7 @@ window.DPV2Inspector = (() => {
         }
       }
 
-      // @원본 / @참조1..N 멘션 바
+      // @원본 / @참조1..N 멘션 바 (Wave 1-A D726 · D744: v2_smart_refs ON 일 때는 GET /spec images[role==="ref"] 단일 출처)
       const mbar = $("mention-bar");
       if (mbar) {
         mbar.innerHTML = "";
@@ -839,13 +1372,64 @@ window.DPV2Inspector = (() => {
           onClick: () => insertMention(patch, "@원본"),
         }, baseSrc ? Data.el("img", { src: baseSrc, alt: "" }) : null, Data.el("span", { text: "@원본" })));
 
-        files.forEach((rf, i) => {
-          const thumb = Api.apiUrl(rf.thumb_url || "");
-          mbar.append(Data.el("button", {
-            type: "button", className: "mention-chip", disabled: specLocked,
-            onClick: () => insertMention(patch, `@참조${i + 1}`),
-          }, thumb ? Data.el("img", { src: thumb, alt: "" }) : null, Data.el("span", { text: `@참조${i + 1}` })));
-        });
+        if (smartRefs) {
+          const thumbByName = new Map();
+          for (const rf of files) {
+            if (rf && rf.name && rf.thumb_url) thumbByName.set(rf.name, rf.thumb_url);
+          }
+          const poolAll = (Store.state.R && Array.isArray(Store.state.R.pool)) ? Store.state.R.pool : [];
+          for (const pf of poolAll) {
+            if (pf && pf.name && pf.thumb_url && !thumbByName.has(pf.name)) thumbByName.set(pf.name, pf.thumb_url);
+          }
+          const specReady = !patch.meta.needsApplyForSpec && !!patch.meta.specLoaded;
+          const specRefImgs = (specReady && Array.isArray(patch.meta.specImages))
+            ? patch.meta.specImages.filter((im) => im && im.role === "ref")
+            : [];
+          // Codex #2: refPending 동안에는 대표/순서가 바뀌어 옛 번호(@참조1)가 반영 뒤 다른 그림에 대응될 수 있으므로
+          // 이전 번호 칩의 클릭 삽입을 잠그고, 반영 후 새 /spec 을 받으면 다시 활성화한다.
+          const mentionPendingLocked = !!refSummary.refPending;
+          specRefImgs.forEach((im, i) => {
+            const labelName = im.label || "";
+            const thumb = Api.apiUrl(thumbByName.get(labelName) || "");
+            const roleMeta = Data.refRoleInfo(im.ref_role);
+            const chipCls = "mention-chip"
+              + (roleMeta.id === "design" ? "" : ` ${roleMeta.badgeClass}`)
+              + (mentionPendingLocked ? " is-pending-locked" : "");
+            mbar.append(Data.el("button", {
+              type: "button",
+              className: chipCls,
+              disabled: specLocked || mentionPendingLocked,
+              title: mentionPendingLocked
+                ? `${labelName} (${roleMeta.label}) — 레퍼런스 변경이 반영 대기 중입니다. [합성 적용] 또는 생성 시 새 번호가 확정된 뒤 삽입할 수 있습니다.`
+                : `${labelName} (${roleMeta.label} · ${im.token || `@image${i + 2}`}) — 클릭해 지시문에 삽입`,
+              dataset: { mentionTag: `@참조${i + 1}`, refRole: roleMeta.id },
+              onClick: () => {
+                if (mentionPendingLocked) return;
+                insertMention(patch, `@참조${i + 1}`);
+              },
+            },
+              thumb ? Data.el("img", { src: thumb, alt: "" }) : null,
+              Data.el("span", { text: `@참조${i + 1}` }),
+              Data.el("span", { className: `mention-role-tag ${roleMeta.badgeClass}`, text: roleMeta.short }),
+            ));
+          });
+          if (patch.meta.needsApplyForSpec || !specReady || refSummary.refPending) {
+            mbar.append(Data.el("span", {
+              className: "mention-pending-tag",
+              id: "mention-pending-tag",
+              title: "레퍼런스 구성 변경이 아직 반영되지 않았습니다 — 생성·AI 작성 시 자동 반영된 뒤 새 번호가 확정됩니다",
+              text: "반영 대기",
+            }));
+          }
+        } else {
+          files.forEach((rf, i) => {
+            const thumb = Api.apiUrl(rf.thumb_url || "");
+            mbar.append(Data.el("button", {
+              type: "button", className: "mention-chip", disabled: specLocked,
+              onClick: () => insertMention(patch, `@참조${i + 1}`),
+            }, thumb ? Data.el("img", { src: thumb, alt: "" }) : null, Data.el("span", { text: `@참조${i + 1}` })));
+          });
+        }
       }
 
       // 지시문 · AI 자동 · AI 요약 · 원문 오버라이드
@@ -2665,6 +3249,43 @@ window.DPV2Inspector = (() => {
       // 선행 조회·저장이 실패로 끝난 영역은 서버의 옛 목적/설정으로 작성되지 않도록 이번 클릭의 작성에서 제외한다
       const quickRes = await Store.awaitPendingQuickSpecs();
       const failedQuickIds = new Set((quickRes && Array.isArray(quickRes.failedCropIds)) ? quickRes.failedCropIds : []);
+      // Wave 1-A (D746 · D752 · Codex #1/#5): v2_smart_refs ON 에서만 수동 [AI 프롬프트 미리 작성] 직전
+      // 진행 중 쓰기 대기 + /refs 강제 재조회로 다른 탭의 역할/send_all 변경까지 포착하고,
+      // status === "pending" 이면 먼저 무료 반영한 뒤 최신 /spec 으로 작성한다(플래그 OFF 시 기존 동작 불변).
+      if (force && Api.can("v2_smart_refs")) {
+        if (typeof Store.ensureFreshRefsAfterWrite === "function") {
+          const refsFresh = await Store.ensureFreshRefsAfterWrite({ forceReload: true });
+          if (!refsFresh) {
+            Store.toast("최신 레퍼런스 상태를 읽지 못했습니다 — 잠시 후 다시 눌러 주세요.", "err");
+            return { ok: false, count: 0, attempted: 0, calledIds: [], failed: failedAssist, aborted: true, didApply: false };
+          }
+        }
+        if (allowApplyRetry && !retriedApply) {
+          const hasPendingSmartRefs = list.some((p) => {
+            if (!p || !p.meta || p.meta.needsApplyForSpec) return false;
+            const latest = Store.getPatch(p.id) || p;
+            const rc = latest && latest.refCrop;
+            return !!(rc && rc.status === "pending");
+          });
+          if (hasPendingSmartRefs) {
+            retriedApply = true;
+            const ap = await runGuardedFreeApply(Store.state.root, {
+              statusToast: "변경된 레퍼런스를 먼저 반영한 뒤 AI 프롬프트를 작성합니다 (무료 반영)…",
+            });
+            if (!ap.ok) {
+              return { ok: false, count: 0, attempted: 0, calledIds: [], failed: failedAssist, aborted: true, didApply: false };
+            }
+            didApply = true;
+            for (const p of list) {
+              await Store.loadSpec(p.id, true);
+              if (!p.meta._lastLoadOk && !p.meta.needsApplyForSpec) {
+                Store.toast(`${p.name}: 반영 뒤 최신 지시문 상태를 읽지 못했습니다 — 잠시 후 다시 눌러 주세요.`, "err");
+                return { ok: false, count: 0, attempted: 0, calledIds: [], failed: failedAssist, aborted: true, didApply };
+              }
+            }
+          }
+        }
+      }
       for (let idx = 0; idx < list.length; idx++) {
         const p = list[idx];
         if (failedQuickIds.has(p.id)) {
@@ -2973,15 +3594,20 @@ window.DPV2Inspector = (() => {
       return nextMain !== appliedMain;
     };
     const hasPendingRefsForAssist = (p) => {
-      // #C26-1 · #C30-1: 레퍼런스가 미반영(GET /refs status === "pending")인 AI 자동 작성 영역(template·manual 제외):
-      // - body: 그대로 선행 반영 (반영 전에는 blocked 로 바뀌지 않아 자동 작성이 누락되므로)
-      // - blocked: 대표 레퍼런스가 실제로 바뀐 경우에만 선행 반영 (보조 파일만 더한 경우는 작성 뒤 공용 반영 1회로 충분)
+      // #C26-1 · #C30-1 · Wave 1-A (D746 · D752 · #C94 부탁 2번):
+      // 레퍼런스가 미반영(GET /refs status === "pending")인 AI 자동 작성 영역(template·manual 제외):
+      // - v2_smart_refs ON(또는 send_all 이 켜진/반영된 영역): 대표뿐 아니라 보조 파일 추가·send_all·ref_role 변경도
+      //   GET /refs status === "pending" 으로 잡히므로 blocked 상태에서도 선행 무료 반영을 수행한다.
+      // - 플래그 OFF 기존 영역: body 는 선행 반영, blocked 는 대표 레퍼런스가 바뀐 경우에만 선행 반영.
       if (!p || !p.meta || !p.meta.aiAuto || p.meta.needsApplyForSpec) return false;
       if (p.meta.promptSource === "manual") return false;
       if (p.meta.specState !== "body" && p.meta.specState !== "blocked") return false;
       const latest = Store.getPatch(p.id) || p;
       const rc = latest && latest.refCrop;
       if (!rc || rc.status !== "pending") return false;
+      if (Api.can("v2_smart_refs") || rc.send_all === true || (rc.manifest && rc.manifest.send_all === true)) {
+        return true;
+      }
       if (p.meta.specState === "blocked") {
         return isPendingMainRefChanged(p, rc);
       }
@@ -3035,9 +3661,9 @@ window.DPV2Inspector = (() => {
         Store.toast(`${names}: 직전 설정을 저장하지 못해 생성을 중단했습니다 — 다시 선택한 뒤 시도해 주세요.`, "err");
         return;
       }
-      // #C30-3: 레퍼런스 쓰기 직후 재조회(/refs)가 아직 돌고 있거나 실패했다면 최신 상태를 확보한 뒤 진행한다
+      // #C30-3 · Wave 1-A (Codex #1): 레퍼런스 쓰기 직후 재조회 대기 + 스마트 참조 ON 에서는 타 탭 변경 포착을 위해 /refs 강제 재조회
       if (typeof Store.ensureFreshRefsAfterWrite === "function") {
-        const refsFresh = await Store.ensureFreshRefsAfterWrite();
+        const refsFresh = await Store.ensureFreshRefsAfterWrite({ forceReload: Api.can("v2_smart_refs") });
         if (!refsFresh) {
           Store.toast("최신 레퍼런스 상태를 읽지 못했습니다 — 잠시 후 다시 눌러 주세요.", "err");
           return;
@@ -3585,6 +4211,8 @@ window.DPV2Inspector = (() => {
       Store.markFieldDirty(p.meta, "instruction");
       const fb = $("fb-instruction");
       if (fb && document.activeElement !== fb) fb.value = e.target.value;
+      const sel = Store.selectedPatches();
+      renderRefLimitBanner(p, sel, sel.length > 1);
     });
 
     const rawEl = $("inp-raw-prompt");
@@ -4507,7 +5135,23 @@ window.DPV2Inspector = (() => {
           && !e.target.closest("#btn-model-dropdown") && !e.target.closest("#fb-model-btn")) {
         pop.classList.add("hidden");
       }
+      const rpop = $("ref-role-popover");
+      if (rpop && !rpop.classList.contains("hidden") && !rpop.contains(e.target)
+          && !e.target.closest(".ref-role-pill-btn") && !e.target.closest(".inline-role-btn")) {
+        closeRefRolePopover();
+      }
     });
+    window.addEventListener("resize", () => closeRefRolePopover());
+    document.addEventListener("scroll", (e) => {
+      const rpop = $("ref-role-popover");
+      if (!rpop || rpop.classList.contains("hidden")) return;
+      if (Date.now() - refRolePopoverOpenedAt < 300) return;
+      if (rpop.contains(e.target)) return;
+      // 앵커 버튼을 감싸고 있는 스크롤 컨테이너가 움직일 때만 닫는다(다른 영역 스크롤·팝오버 내부 무시)
+      if (refRolePopoverAnchor && e.target && typeof e.target.contains === "function" && e.target.contains(refRolePopoverAnchor)) {
+        closeRefRolePopover();
+      }
+    }, true);
 
     Store.subscribe((reason) => {
       if (reason === "state" || reason === "selection" || reason === "base-image-loaded") {
@@ -4537,10 +5181,16 @@ window.DPV2Inspector = (() => {
     setActiveTab,
     renderPatchList,
     renderRefVault,
+    renderRefLimitBanner,
     renderRunFailureCard,
     renderInspector,
     renderRunDock,
     openModelPopover,
+    openRefRolePopover,
+    closeRefRolePopover,
+    changeRefRole,
+    toggleSendAllForPatches,
+    setMainRefForPatch,
     linkRefToPatches,
     unlinkRefFromPatch,
     runAssistForSelection,
