@@ -845,8 +845,8 @@ def body_problem(body, image_count: int | None = None) -> str | None:
 
 
 def v2_of(overrides) -> dict | None:
-    """스펙 오버라이드의 _v2 를 읽어 정규화한 사본 → {"purpose", "user_instruction_ko", "ai_auto", "prompt": dict | None} 또는
-    {"invalid": 사유}(값이 객체가 아니거나 필드 꼴이 틀림). _v2 키가 없으면 None."""
+    """스펙 오버라이드의 _v2 를 정규화한 사본. use_project_style 은 False 일 때만 담는다.
+    값이 객체가 아니거나 필드 꼴이 틀리면 {"invalid": 사유}, _v2 키가 없으면 None."""
     if not isinstance(overrides, dict) or V2_KEY not in overrides:
         return None
     raw = overrides[V2_KEY]
@@ -858,12 +858,19 @@ def v2_of(overrides) -> dict | None:
     prompt = raw.get("prompt")
     if purpose not in PURPOSES or not isinstance(instruction, str) or type(ai_auto) is not bool:
         return {"invalid": "스펙의 _v2 값이 잘못되었습니다(목적·지시문·AI 자동)"}
+    use_project_style = raw.get("use_project_style", True)
+    if type(use_project_style) is not bool:
+        return {"invalid": "스펙의 _v2 값이 잘못되었습니다(프로젝트 화풍 사용)"}
     if prompt is not None:
         if (not isinstance(prompt, dict) or prompt.get("source") not in PROMPT_SOURCES or not isinstance(prompt.get("body_en"), str)
                 or not isinstance(prompt.get("input_hash"), str)):
             return {"invalid": "스펙의 _v2.prompt 값이 잘못되었습니다"}
         prompt = copy.deepcopy(prompt)
-    return {"purpose": purpose, "user_instruction_ko": instruction, "ai_auto": ai_auto, "prompt": prompt}
+    result = {"purpose": purpose, "user_instruction_ko": instruction, "ai_auto": ai_auto}
+    if not use_project_style:
+        result["use_project_style"] = False
+    result["prompt"] = prompt
+    return result
 
 
 def v2_style_of(project) -> dict | None:
@@ -899,9 +906,19 @@ def style_v(project) -> str | None:
     return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
 
 
-def v2_update(overrides, *, purpose=None, user_instruction_ko=None, ai_auto=None, prompt=...) -> dict:
+def v2_effective_style(project, spec, v2) -> str | None:
+    """크롭 화풍이 우선한다. 유효한 v2 크롭이 프로젝트 화풍을 따를 때만 작성용 화풍을 돌려준다."""
+    if v2 is None or "invalid" in v2 or v2.get("use_project_style") is False:
+        return None
+    crop_style = spec.get("style_note")
+    if isinstance(crop_style, str) and crop_style.strip():
+        return None
+    return project_style_note(project)
+
+
+def v2_update(overrides, *, purpose=None, user_instruction_ko=None, ai_auto=None, prompt=..., use_project_style=None) -> dict:
     """오버라이드 사본에 _v2 변경을 적용해 돌려준다(입력은 바꾸지 않음). None 인 인자는 그대로 둔다. prompt: ... = 그대로,
-    None = 글 지움, dict = 그 글로. 결과가 기본 상태(목적 correct·지시문 없음·AI 자동 켬·글 없음)면 _v2 키를 지운다 —
+    None = 글 지움, dict = 그 글로. 결과가 기본 상태(목적 correct·지시문 없음·AI 자동 켬·프로젝트 화풍 따름·글 없음)면 _v2 키를 지운다 —
     지시를 썼다가 모두 지우면 스펙이 쓰기 전과 같다. _v2 는 _draft 앞에 둔다(_draft 는 늘 맨 끝)."""
     out = copy.deepcopy(overrides) if isinstance(overrides, dict) else {}
     cur = v2_of(out) or {}
@@ -915,9 +932,15 @@ def v2_update(overrides, *, purpose=None, user_instruction_ko=None, ai_auto=None
             cur["user_instruction_ko"] = raw["user_instruction_ko"]
         if type(raw.get("ai_auto")) is bool:
             cur["ai_auto"] = raw["ai_auto"]
+        if type(raw.get("use_project_style")) is bool:
+            cur["use_project_style"] = raw["use_project_style"]
         one = v2_of({V2_KEY: {"prompt": raw.get("prompt")}}) if raw.get("prompt") is not None else None
         if one and "invalid" not in one:
             cur["prompt"] = one["prompt"]
+    if use_project_style is None:
+        use_project_style = cur.get("use_project_style", True)
+    elif type(use_project_style) is not bool:
+        raise ValueError("_v2 값이 잘못되었습니다(프로젝트 화풍 사용)")
     new = {"purpose": cur.get("purpose", "correct") if purpose is None else purpose,
            "user_instruction_ko": cur.get("user_instruction_ko", "") if user_instruction_ko is None else user_instruction_ko,
            "ai_auto": cur.get("ai_auto", True) if ai_auto is None else ai_auto,
@@ -931,12 +954,14 @@ def v2_update(overrides, *, purpose=None, user_instruction_ko=None, ai_auto=None
         raise ValueError("_v2.prompt 값이 잘못되었습니다")
     out.pop(V2_KEY, None)
     default = new["purpose"] == "correct" and not new["user_instruction_ko"] and new["ai_auto"] is True and new["prompt"] is None
-    if default:
+    if default and use_project_style:
         return out
     value = {"purpose": new["purpose"]}
     if new["user_instruction_ko"]:
         value["user_instruction_ko"] = new["user_instruction_ko"]
     value["ai_auto"] = new["ai_auto"]
+    if not use_project_style:
+        value["use_project_style"] = False
     if new["prompt"] is not None:
         value["prompt"] = new["prompt"]
     draft = out.pop("_draft", ...)
@@ -1065,14 +1090,17 @@ def _roles_hash(roles, **fields):
     return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
 
 
-def v2_input_hash(v2: dict, model: str, roles: list, *, manual: bool = False) -> str:
-    """직접 입력 글의 지문에는 그림 순서만, AI 작성본에는 역할·목적·지시문·생성 모델도 담는다."""
+def v2_input_hash(v2: dict, model: str, roles: list, *, manual: bool = False, style_note=None) -> str:
+    """직접 입력 글의 지문에는 그림 순서만, AI 작성본에는 역할·목적·지시문·생성 모델과 적용된 화풍도 담는다."""
     if manual:
         return _roles_hash([("ref" if r in _REF_KINDS.values() else r, s) for r, s in roles])
-    return _roles_hash(roles, purpose=v2["purpose"], instruction=v2["user_instruction_ko"].strip(), model=str(model))
+    fields = dict(purpose=v2["purpose"], instruction=v2["user_instruction_ko"].strip(), model=str(model))
+    if isinstance(style_note, str) and style_note:
+        fields["style_note"] = style_note
+    return _roles_hash(roles, **fields)
 
 
-def v2_state(v2, model: str, roles: list, image_count: int | None = None) -> dict:
+def v2_state(v2, model: str, roles: list, image_count: int | None = None, *, style_note=None) -> dict:
     """이 크롭이 지금 어느 경로로 가는가 → {"state": "template" | "body" | "blocked", "why": str | None, "body": str | None,
     "source": str | None, "input_hash": 지금 입력의 AI 작성 지문 | None}.
     - template: _v2 가 없거나, 쓸 글이 없고 지시문도 없고 목적이 correct·add — 지금 템플릿 글 그대로.
@@ -1083,7 +1111,7 @@ def v2_state(v2, model: str, roles: list, image_count: int | None = None) -> dic
         return {"state": "template", "why": None, "body": None, "source": None, "input_hash": None}
     if "invalid" in v2:
         return {"state": "blocked", "why": v2["invalid"], "body": None, "source": None, "input_hash": None}
-    current = v2_input_hash(v2, model, roles)
+    current = v2_input_hash(v2, model, roles, style_note=style_note)
     prompt = v2["prompt"]
     why = None
     if prompt is not None:

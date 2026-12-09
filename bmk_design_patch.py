@@ -2065,6 +2065,7 @@ class BMKDesignPatchPrepare:
         refs_dir = (m.get("source") or {}).get("refs_dir") or ""
         glossary = _glossary(root, m)
         old_jobs = {j["cell_key"]: j for j in m["jobs"]}
+        project_spec = ...  # v2 상태를 처음 판정할 때 읽고, 파일 없음(None)도 이번 반영 동안 재사용한다.
         jobs, tiles, warn_lines, dup_lines = [], [], [], []
         body_crops = blocked_crops = model_overrides = 0
         adopt_pending = False  # 채택 가드가 'Import 가 반영할 차이'로 건너뛴 크롭이 있음 → 입력 지문을 올리지 않는다
@@ -2176,7 +2177,10 @@ class BMKDesignPatchPrepare:
             if crop.get("refs_send_all") is True:
                 blocked_why = dprompt.send_all_problem(flat_paths, pixel_shas={r: sha_of[p] for r, p in flat_paths.items()})
             if not blocked_why and v2 is not None:
-                state = dprompt.v2_state(v2, crop_model, input_roles, len(dprompt.render(spec)["images"]))
+                if project_spec is ...:
+                    project_spec, _ = dvlm._load_spec(root, dvlm.PROJECT_SPEC_ID)
+                style = dprompt.v2_effective_style(project_spec, spec, v2)
+                state = dprompt.v2_state(v2, crop_model, input_roles, len(dprompt.render(spec)["images"]), style_note=style)
                 if state["state"] == "body" and dprompt.v2_layout(spec) != input_layout:
                     # 그림 수가 같아도 자리마다 맡은 역할이 달라졌으면(한쪽이 갈라지고 다른 쪽이 합쳐짐) 글의 @imageN 이 다른 그림이다
                     state = {"state": "blocked", "why": dprompt.IMAGES_MOVED}

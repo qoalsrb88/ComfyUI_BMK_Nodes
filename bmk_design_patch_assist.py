@@ -121,6 +121,9 @@ def _writer_input(root, view, purpose, instruction):
         refs = {str(i): row["token"] for i, row in enumerate((r for r in view["images"] if r["role"] == "ref"), 1)}
         translated = re.sub(r"@참조([0-9]+)", lambda m: refs.get(m[1], m[0]), instruction.replace("@원본", "@image1"))
         lines.append("Instruction (Korean, from the user): " + _one_line(translated))
+    if view.get("project_style"):
+        lines.append("Style / Finish guidance (apply rendering finish only; do not alter pose, composition, or subject): "
+                     + _one_line(view["project_style"]))
     lines.append("Images:")
     ref_kinds = set()
     for row in view["images"]:

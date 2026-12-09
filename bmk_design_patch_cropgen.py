@@ -125,7 +125,9 @@ def _prompt_inputs(root, m):
             continue
         v2 = dprompt.v2_of(ov)
         if v2 and (v2.get("prompt") or {}).get("source") == "assist":
-            inputs[crop["id"]] = (crop, ov, v2)
+            if not inputs:
+                project, _ = vlm._load_spec(root, vlm.PROJECT_SPEC_ID)
+            inputs[crop["id"]] = (crop, ov, v2, project)
     try:
         glossary = store.project_glossary(root, m) if inputs else {}
     except ValueError:
@@ -134,11 +136,12 @@ def _prompt_inputs(root, m):
 
 
 def _prompt_stale(root, refs_dir, glossary, prompt_input, model):
-    crop, ov, v2 = prompt_input
+    crop, ov, v2, project = prompt_input
     try:
         spec = dprompt.spec_from_manifest(crop, None, refs_dir, glossary, ov)
         roles = dprompt.v2_roles(spec, root)
-        return dprompt.v2_state(v2, model, roles, len(dprompt.render(spec)["images"]))["state"] == "blocked"
+        style = dprompt.v2_effective_style(project, spec, v2)
+        return dprompt.v2_state(v2, model, roles, len(dprompt.render(spec)["images"]), style_note=style)["state"] == "blocked"
     except (ValueError, TypeError, AttributeError, KeyError):
         return False  # 손으로 편집한 스펙의 손상은 다른 크롭의 조회를 막지 않는다.
 
