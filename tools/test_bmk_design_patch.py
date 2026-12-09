@@ -799,6 +799,7 @@ def prompt_unit():
     _src = Path(P.__file__).read_text(encoding="utf-8")
     _tree = ast.parse(_src)
     _allowed = {"__future__", "copy", "json", "logging", "os", "re", "typing", "math", "hashlib",
+                "unicodedata",  # 표준 라이브러리 — 화풍 글 검사(style_note_problem · has_hangul, Wave 1 묶음 1-B)
                 "numpy", "PIL", "scipy", "cv2", "psd_tools", "bmk_design_patch_store"}
     _imports = set()
     for node in ast.walk(_tree):
