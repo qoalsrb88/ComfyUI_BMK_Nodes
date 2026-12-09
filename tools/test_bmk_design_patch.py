@@ -71211,6 +71211,134 @@ async def _w1ar_routes(dp, root, *, socket):
                     await _w1ar_route_checks(dp, root, request, server and flag)
 
 
+def _w1ar_followup(dp, out):
+    """§12.5 ①(대표 자동 선택이 화풍·포즈 그림을 뒤로) · ④(이미 꺼진 영역의 set_send_all false 는 아무것도 쓰지 않음)."""
+    bd, rf = dp.board, dp.refs
+    cut, side, guide = "001_panel_t.png", "001_panel_side.png", "guide.png"
+    # ── ① 순수 함수: 역할이 없으면 예전 선택 그대로, 화풍·포즈만 뒤로, 전부 화풍·포즈면 예전 규칙
+    names = [side, cut, guide]
+    old = P.auto_pick_ref("001_panel", names)
+    check(old == cut and all(P.auto_pick_ref("001_panel", names, roles) == old
+                             for roles in (None, {}, {cut: "design"}, {"absent.png": "style"}, {cut: []}, {cut: "unknown"}, [cut])),
+          "W1F1 역할이 없거나 기본·모르는 값이면 자동 선택 그대로")
+    check(P.auto_pick_ref("001_panel", names, {cut: "style"}) == side
+          and P.auto_pick_ref("001_panel", names, {cut: "pose_guide", side: "style"}) == guide
+          and P.auto_pick_ref("001_panel", names, {cut: "style", side: "style", guide: "pose_guide"}) == old
+          and P.auto_pick_ref("001_panel", [cut], {cut: "style"}) == cut,
+          "W1F1 화풍·포즈 그림은 뒤로 — 디자인이 있으면 그 안에서, 전부 화풍·포즈면 예전 규칙")
+    target = {"tid": "A", "name_en": "panel"}
+    crop = {"id": "c1", "name": "001_panel", "source": "canvas", "targets": [target], "refs_auto": [side, cut]}
+    ov = {"targets": [{"id": "A", "detail": "gold rim"}]}
+
+    def build(c):
+        return P.spec_from_manifest(c, None, "", {}, ov)
+
+    plain, tagged = build(crop), build(dict(crop, refs_roles={cut: "style"}))
+    kept, all_tagged = build(dict(crop, refs_roles={cut: "style"}, refs_main=cut)), build(dict(crop, refs_roles={cut: "style", side: "pose_guide"}))
+    check(plain["targets"][0]["refs"] == [cut] and plain["warnings"] == [f"A: 레퍼런스를 자동 선택했습니다: {cut} (후보 2개)"]
+          and "ref_roles" not in plain, "W1F2 역할 없는 영역의 자동 선택·경고 그대로")
+    check(tagged["targets"][0]["refs"] == [side] and tagged["warnings"] == [f"A: 레퍼런스를 자동 선택했습니다: {side} (후보 2개)"]
+          and "ref_roles" not in tagged and tagged["targets"][0]["mode"] == "ref_correct",
+          "W1F2 자동 선택은 디자인 그림을 고른다(디자인 0장 꼴이 되지 않음)")
+    check(kept["targets"][0]["refs"] == [cut] and kept["ref_roles"] == {cut: "style"}
+          and all_tagged["targets"][0]["refs"] == [cut] and all_tagged["ref_roles"] == {cut: "style"},
+          "W1F2 고정한 대표는 화풍이어도 그대로 · 전부 화풍·포즈면 예전 규칙")
+
+    # ── ④ 문서 없음: 끄는 요청은 아무것도 만들지 않는다
+    root, folder, apply = _w1ar_project(dp, out)
+    Path(folder, side).write_bytes(Path(folder, cut).read_bytes())
+    os.utime(Path(folder, side), (1700000000, 1700000000))
+    one, two = apply()
+    cid, files = one["id"], list(one["refs_auto"])
+    manifest = Path(root, store.MANIFEST_NAME)
+    before = manifest.read_bytes()
+    check(sorted(files) == [side, cut] and "refs_main" not in one and bd.refs_state(root)["crops"][0]["pick"] == cut, "W1F3 준비: 이름 매칭 두 장")
+
+    def rev():
+        return (rf.load_refs(root) or {}).get("rev")
+
+    def link(op, **data):
+        return bd.ref_link(root, rev(), op, {"crop_id": cid, **data}, smart_refs=True)
+
+    def pool(op, **data):
+        return bd.ref_pool(root, rev(), op, data, smart_refs=True)
+
+    def row(i=0):
+        return bd.refs_state(root, smart_refs=True)["crops"][i]
+
+    expect_raises(lambda: bd.ref_link(root, 0, "set_send_all", {"crop_id": cid, "send_all": False}, smart_refs=True),
+                  "W1F3 문서가 없으면 끄는 요청의 숫자 rev 도 충돌", rf.RefsConflict)
+    off = link("set_send_all", send_all=False)
+    check(off["ok"] and off["rev"] is None and off["crop"]["fixed"] is False and off["crop"]["send_all"] is False
+          and off["crop"]["status"] == "same" and not Path(root, rf.REFS_NAME).exists() and not Path(root, rf.REFS_HISTORY_DIR).exists(),
+          "W1F3 문서 없는 영역을 끄는 요청은 rev null · 고정 안 함 · 파일·이력 없음")
+    apply()
+    check(manifest.read_bytes() == before, "W1F3 끄는 요청 뒤 Import 매니페스트 바이트 유지")
+
+    # ── ① 고정 안 된 영역: 역할만 바꾸면 화면의 대표·Prepare 의 선택이 디자인 그림으로
+    pool("set_role", name=cut, ref_role="style")
+    a = row()
+    check(a["fixed"] is False and a["pick"] == side and a["status"] == "pending"
+          and [f["role"] for f in a["files"]] == ["main" if f == side else "aux" for f in files]
+          and row(1)["pick"] == two["refs_auto"][0] and bd.build_state(root)["crops"][0]["refs"]["main"] == side,
+          "W1F4 고정 안 된 영역의 대표 표시가 디자인 그림으로 · 다른 영역은 그대로")
+    refs_bytes = Path(root, rf.REFS_NAME).read_bytes()
+    expect_raises(lambda: bd.ref_link(root, None, "set_send_all", {"crop_id": cid, "send_all": False}, smart_refs=True),
+                  "W1F5 문서가 있으면 끄는 요청의 낡은 rev(null)는 충돌", rf.RefsConflict)
+    off = link("set_send_all", send_all=False)
+    check(off["rev"] == rev() and Path(root, rf.REFS_NAME).read_bytes() == refs_bytes and cid not in rf.load_refs(root)["links"]
+          and off["crop"]["fixed"] is False, "W1F5 고정 안 된 영역을 끄는 요청은 고정하지 않고 refs.json 바이트 유지")
+    one = apply()[0]
+    spec = P.spec_from_manifest(one, None, str(folder), {}, ov)
+    check(one["refs_roles"] == {cut: "style"} and "refs_main" not in one and spec["targets"][0]["refs"] == [os.path.join(str(folder), side)]
+          and "ref_roles" not in spec and row()["status"] == "same", "W1F4 반영 뒤 Prepare 의 자동 선택 = 화면의 대표")
+    fixed = link("fix")
+    doc_link = rf.load_refs(root)["links"][cid]
+    one = apply()[0]
+    check(doc_link["main"] == side and doc_link["files"] == files and fixed["crop"]["pick"] == side and fixed["crop"]["match_pick"] == side
+          and one["refs_main"] == side and P.spec_from_manifest(one, None, str(folder), {}, ov)["targets"] == spec["targets"],
+          "W1F6 고정 값의 대표도 같은 규칙 — 고정해도 Prepare 선택 그대로 · 고정 풀기 미리보기")
+
+    # ── ④ 고정된 영역: 이미 꺼져 있으면 부수 효과 표지(fixed.auto)도 건드리지 않고, 켜져 있으면 끈다
+    rf.update_refs(root, lambda d: d["links"][cid]["fixed"].update(auto=True), expect_rev=rev())
+    refs_bytes = Path(root, rf.REFS_NAME).read_bytes()
+    off = link("set_send_all", send_all=False)
+    check(off["rev"] == rev() and Path(root, rf.REFS_NAME).read_bytes() == refs_bytes and off["crop"]["auto"] is True,
+          "W1F7 이미 꺼진 고정 영역을 끄는 요청은 아무것도 쓰지 않음")
+    on = link("set_send_all", send_all=True)
+    off = link("set_send_all", send_all=False)
+    check(on["crop"]["send_all"] and on["crop"]["auto"] is False and off["rev"] == on["rev"] + 1 and not off["crop"]["send_all"]
+          and "send_all" not in rf.load_refs(root)["links"][cid] and off["crop"]["fixed"] is True,
+          "W1F7 켜는 요청·켜진 영역을 끄는 요청은 예전처럼 쓴다")
+
+    # ── ① 손으로 고른 대표는 그대로 · 대표가 빠지면 남은 것 중 디자인 그림
+    check(link("main", name=cut)["crop"]["pick"] == cut, "W1F8 손으로 고른 화풍 대표는 그대로")
+    one = apply()[0]
+    kept = P.spec_from_manifest(one, None, str(folder), {}, ov)
+    check(one["refs_main"] == cut and kept["targets"][0]["refs"] == [os.path.join(str(folder), cut)]
+          and kept["ref_roles"] == {os.path.join(str(folder), cut): "style"}, "W1F8 반영 뒤에도 고정한 대표를 보냄")
+    link("add", name=guide)
+    link("main", name=side)
+    pool("set_role", name=cut, ref_role="design")
+    pool("set_role", name=guide, ref_role="pose_guide")
+    removed = link("remove", name=side)
+    now = rf.load_refs(root)["links"][cid]
+    check(P.auto_pick_ref("001_panel", now["files"]) == cut == now["main"] == removed["crop"]["pick"] and sorted(now["files"]) == sorted([cut, guide]),
+          "W1F9 준비: 대표를 빼면 남은 디자인 그림이 대표")
+    link("add", name=side)
+    link("main", name=side)
+    pool("set_role", name=cut, ref_role="style")
+    pool("set_role", name=guide, ref_role="design")
+    now_files = [f for f in rf.load_refs(root)["links"][cid]["files"] if f != side]
+    removed = link("remove", name=side)
+    check(P.auto_pick_ref("001_panel", now_files) == cut and rf.load_refs(root)["links"][cid]["main"] == guide
+          and removed["crop"]["pick"] == guide, "W1F9 대표가 빠지면 화풍 그림이 아니라 남은 디자인 그림을 대표로")
+    link("unfix")
+    for name in (cut, guide):
+        pool("set_role", name=name, ref_role="design")
+    check(row()["pick"] == cut and not rf.load_refs(root)["files"], "W1F9 역할을 되돌리면 예전 자동 선택")
+
+
 def wave1a_refs_unit():
     """Wave 1 묶음 1-A 갈래 R — 선택 키의 바이트 호환성·Import·편집·역할 보존."""
     section("Wave 1 묶음 1-A — 레퍼런스 데이터·라우트 (wave1a_refs_unit)")
@@ -71224,6 +71352,7 @@ def wave1a_refs_unit():
         _w1ar_edits(dp, root, apply)
         _w1ar_preserve(dp, root, folder)
         _w1ar_ps_role(dp, out / "ps")
+        _w1ar_followup(dp, out / "followup")
         asyncio.run(_w1ar_routes(dp, root, socket=False))
         asyncio.run(_w1ar_routes(dp, root, socket=True))
 

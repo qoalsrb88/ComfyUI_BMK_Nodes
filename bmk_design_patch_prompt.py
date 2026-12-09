@@ -75,7 +75,8 @@ spec_from_manifest 규칙 (최소 스펙)
   overrides 타깃 refs → target.refs → crop.refs_auto 순서로 고른다. refs_send_all 이 True 면 대표부터 중복 없이
   refs_auto 전체를 사용한다. 기본값에서는 1장을 고른다(+경고):
   crop.refs_main(Studio S2 가 고정한 대표)이 refs_auto 안이면 그것, 아니면 자동 선택(auto_pick_ref) —
-  크롭 이름으로 시작 → `_t` 컷아웃 → 크롭 이름과 공통 접두 길이 → refs_auto 순서.
+  크롭 이름으로 시작 → `_t` 컷아웃 → 크롭 이름과 공통 접두 길이 → refs_auto 순서. crop.refs_roles 에 화풍·포즈 역할로
+  적힌 그림은 자동 선택에서 뒤로 미룬다(디자인 그림이 있으면 그 안에서 — Wave 1 묶음 1-A §12.5 ①. 고정한 대표는 그대로).
   refs_dir 가 있으면 상대 경로를 refs_dir 기준으로 합치고, 없는 파일은 경고.
 - mode: overrides → target.mode → "ref_correct". 렌더가 깨지는 조합은 고치고 경고:
   sketch_guide 인데 spec guide 없음 → ref_correct, ref_correct·sketch_guide 인데 refs 없음 → self_restore.
@@ -612,15 +613,24 @@ def flatten_ref(rgba, matte=DEFAULT_MATTE) -> np.ndarray:
 # ════════════════════════════════════════════════════════════════
 # 매니페스트 → 최소 스펙
 # ════════════════════════════════════════════════════════════════
-def auto_pick_ref(crop_name: str, refs_auto: list) -> str:
-    """refs_auto 중 하나: 크롭 이름으로 시작 → `_t` 컷아웃 → 크롭 이름과 공통 접두 길이 → refs_auto 순서."""
+def auto_pick_ref(crop_name: str, refs_auto: list, roles=None) -> str:
+    """refs_auto 중 하나: 크롭 이름으로 시작 → `_t` 컷아웃 → 크롭 이름과 공통 접두 길이 → refs_auto 순서.
+    roles({refs_auto 항목: 역할} — Wave 1 묶음 1-A §12.5 ①)에 화풍·포즈(_ROLE_LEGENDS) 역할로 적힌 그림은 뒤로 미룬다: 그 밖의
+    그림(디자인)이 하나라도 있으면 그 안에서 같은 규칙으로 고르고, 전부 화풍·포즈면 예전 규칙 그대로다. roles 가 비면 예전과 같다."""
     def key(item):
         i, r = item
         stem = os.path.splitext(os.path.basename(r))[0]
         lcp = len(os.path.commonprefix([stem, crop_name]))
         return (stem.startswith(crop_name), store.is_ref_cutout(os.path.basename(r)), lcp, -i)
 
-    return max(enumerate(refs_auto), key=key)[1]
+    pool = list(enumerate(refs_auto))
+    if isinstance(roles, dict) and roles:
+        def deferred(r):
+            role = roles.get(r) if isinstance(r, str) else None
+            return isinstance(role, str) and role in _ROLE_LEGENDS
+
+        pool = [item for item in pool if not deferred(item[1])] or pool
+    return max(pool, key=key)[1]
 
 
 def normalize_guide_keys(tt: dict) -> None:
@@ -714,7 +724,7 @@ def spec_from_manifest(crop: dict, target, refs_dir: str, glossary, overrides) -
             refs = [crop["refs_main"]]
             warnings.append(f"{tid}: 대표 레퍼런스: {os.path.basename(refs[0])} (Studio 연결, 후보 {len(refs_auto)}개)")
         elif refs_auto:
-            refs = [auto_pick_ref(crop_name, refs_auto)]
+            refs = [auto_pick_ref(crop_name, refs_auto, roles)]  # 화풍·포즈 역할 그림은 뒤로(§12.5 ① — 역할이 없으면 예전 그대로)
             warnings.append(f"{tid}: 레퍼런스를 자동 선택했습니다: {os.path.basename(refs[0])} (후보 {len(refs_auto)}개)")
         else:
             refs = []

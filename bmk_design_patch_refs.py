@@ -28,7 +28,9 @@ store 가 prompt 를 import 하면 순환이라 새 모듈에 둔다. torch·com
 - refs_sig(doc, refs_dir) -> str | None         연결·refs_dir·비기본 전송/역할 해시(16자). 문서 없음·refs_dir 불일치면 None
 - link_extras(refs_dir, crop, doc, refs_auto) -> (send_all, roles)   해석된 이름·순서대로 비기본 역할만 반환
 - resolve_refs(refs_dir, crop, doc) -> {"refs_auto", "refs_main", "linked", "notes", "missing", "unlinked"}   §1.3
-- seed_link(refs_dir, crop) -> {"files", "main"}   고정 값 = match_refs 순서 그대로 + prompt.auto_pick_ref (D1). 64개 넘으면 앞 64개 + 경고
+- pick_roles(doc, names, refs_dir=None) -> {이름: 역할}   names 중 비기본 역할만 — auto_pick_ref 의 roles(대표 자동 선택이 화풍·포즈를 뒤로)
+- seed_link(refs_dir, crop, doc=None) -> {"files", "main"}   고정 값 = match_refs 순서 그대로 + prompt.auto_pick_ref (D1 — doc 의 화풍·포즈
+                                                역할 그림은 대표 선택에서 뒤로). 64개 넘으면 앞 64개 + 경고
 - fix_link(doc, refs_dir, crop, why) -> link    고정 안 된 크롭이면 seed(why "none" 은 빈 목록)로 links 에 넣고 fixed{at,why,name}.
                                                 이미 고정이면 그대로 돌려준다(update_refs 의 mutate 안에서 쓰는 순수 함수)
 - explicit_refs(root, m) -> {ref_key(이름): [(crop_id, tid, "spec"|"manifest")]}
@@ -291,6 +293,20 @@ def ref_role_of(doc: Any, name: str) -> str:
         rec = next((v for f, v in files.items() if ref_key(f) == k), None)
     role = rec.get("ref_role") if isinstance(rec, dict) else None
     return role if isinstance(role, str) and role in REF_ROLES else REF_ROLE_DEFAULT
+
+
+def pick_roles(doc: Any, names, refs_dir: Any = None) -> dict:
+    """names 중 비-기본 역할인 것 {이름: 역할} — prompt.auto_pick_ref 의 roles 인자(Wave 1 묶음 1-A §12.5 ①: 대표 자동 선택이
+    화풍·포즈 그림을 뒤로 미룬다). 문서가 없거나, refs_dir 를 주었는데 doc.refs_dir 와 다르면 {}(그때 Import 도 역할을 싣지 않는다 —
+    link_extras). 역할을 쓴 적 없는 문서는 늘 {} 라 자동 선택이 예전과 같다."""
+    if not isinstance(doc, dict) or (refs_dir is not None and not same_refs_dir(doc.get("refs_dir"), refs_dir)):
+        return {}
+    roles = {}
+    for name in names:
+        role = ref_role_of(doc, name)
+        if role != REF_ROLE_DEFAULT:
+            roles[name] = role
+    return roles
 
 
 def norm_refs_dir(path: Any) -> str:
@@ -712,13 +728,15 @@ def _name_matches(refs_dir: Any, crop: dict) -> list[str]:
     return store.match_refs(refs_dir, p["nnn"], part=p["part"]) if refs_dir and p["nnn"] else []
 
 
-def seed_link(refs_dir: Any, crop: dict) -> dict:
+def seed_link(refs_dir: Any, crop: dict, doc: dict | None = None) -> dict:
     """고정 값(D1): files = 지금 이름 매칭 결과(match_refs 순서 그대로), main = prompt.auto_pick_ref(크롭 이름, files)(files 가 비면 None)
     — Prepare 가 지금 고르는 파일과 같아 고정해도 cell_key·초안 키가 바뀌지 않는다. 그래서 목록을 자르지 않는다: 이름 매칭이
     MAX_LINK_FILES 를 넘을 때만(드묾) 앞 MAX_LINK_FILES 개 + 경고 로그 — 대표가 그 밖이면 마지막 자리를 대표로 바꿔 Prepare 선택은 지키고,
-    refs_auto·초안 키는 바뀐다(I3 의 유일한 예외, 빠진 파일은 resolve 의 '연결 안 된 파일'로 보임)."""
+    refs_auto·초안 키는 바뀐다(I3 의 유일한 예외, 빠진 파일은 resolve 의 '연결 안 된 파일'로 보임).
+    doc(지금 refs.json — 없으면 None): 화풍·포즈 역할로 적힌 그림은 대표 선택에서 뒤로 미룬다(Wave 1 묶음 1-A §12.5 ① — 반영된 뒤
+    Prepare 가 고르는 것과 같은 규칙. 역할을 쓴 적 없으면 예전과 같다)."""
     files = _name_matches(refs_dir, crop)
-    main = prompt.auto_pick_ref(str(crop["name"]), files) if files else None
+    main = prompt.auto_pick_ref(str(crop["name"]), files, pick_roles(doc, files, refs_dir)) if files else None
     if len(files) > MAX_LINK_FILES:
         logger.warning("%s 크롭 %s 이름 매칭 레퍼런스 %d개 — 앞 %d개만 연결(대표 %s 유지)", _TAG, crop["name"], len(files), MAX_LINK_FILES, main)
         files = files[:MAX_LINK_FILES]
@@ -734,7 +752,7 @@ def fix_link(doc: dict, refs_dir: Any, crop: dict, why: str) -> dict:
         raise ValueError(f"고정 이유는 {FIX_WHY} 중 하나여야 합니다: {why!r}")
     ln = doc["links"].get(crop["id"])
     if ln is None:
-        ln = {"main": None, "files": []} if why == "none" else seed_link(refs_dir, crop)
+        ln = {"main": None, "files": []} if why == "none" else seed_link(refs_dir, crop, doc)
         ln["fixed"] = {"at": _now(), "why": why, "name": crop["name"]}
         doc["links"][crop["id"]] = ln
     return ln

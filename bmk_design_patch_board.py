@@ -3155,7 +3155,8 @@ def build_state(root: str, since_rev: int | None = None) -> dict:
         # none = 의도한 '레퍼런스 없음' 고정(files [] — 부수 효과 아님) — 연결한 파일이 모두 사라진 고정(n 0)과 칩을 가른다.
         # auto = 다른 크롭의 동작이 함께 '없음'으로 고정함(files [] + fixed.auto — 칩 '레퍼런스 없음(자동 고정)')
         ln = doc["links"][mc["id"]] if r is not None and r["linked"] else None
-        c["refs"] = None if r is None else {"n": len(r["refs_auto"]), "main": _pick(mc["name"], r), "fixed": r["linked"],
+        c["refs"] = None if r is None else {"n": len(r["refs_auto"]),
+                                            "main": _pick(mc["name"], r, drefs.pick_roles(doc, r["refs_auto"], refs_dir)), "fixed": r["linked"],
                                             "none": _none_fixed(ln), "auto": ln is not None and not ln["files"] and _auto_fixed(ln)}
     canvas = None
     if m.get("base") and m.get("canvas"):
@@ -4323,9 +4324,10 @@ def _held_rec(doc: dict | None, name: str) -> dict | None:
     return held[k] if k else None
 
 
-def _pick(name: str, r: dict) -> str | None:
-    """Prepare 가 고를 대표(§2.2): 고정된 대표가 refs_auto 안이면 그것, 아니면 prompt.auto_pick_ref(이름 규칙)."""
-    return r["refs_main"] or (dprompt.auto_pick_ref(name, r["refs_auto"]) if r["refs_auto"] else None)
+def _pick(name: str, r: dict, roles=None) -> str | None:
+    """Prepare 가 고를 대표(§2.2): 고정된 대표가 refs_auto 안이면 그것, 아니면 prompt.auto_pick_ref(이름 규칙).
+    roles = refs_auto 의 비기본 역할(drefs.pick_roles·link_extras — 화풍·포즈 그림은 자동 선택에서 뒤로, Wave 1 묶음 1-A §12.5 ①)."""
+    return r["refs_main"] or (dprompt.auto_pick_ref(name, r["refs_auto"], roles) if r["refs_auto"] else None)
 
 
 def _side_of(name: str) -> str | None:
@@ -4449,7 +4451,7 @@ def _match_seeds(refs_dir: str, doc: dict | None, crops: list[dict], name: str, 
             continue
         nnn = store.parse_crop_layer_name(c["name"])["nnn"]
         if nnn and nfn.startswith(store._norm_nnn(nnn) + "_"):
-            out.append((c, drefs.seed_link(refs_dir, c)))
+            out.append((c, drefs.seed_link(refs_dir, c, doc)))
     return out
 
 
@@ -4514,7 +4516,7 @@ def refs_state(root: str, since: int | None = None, *, smart_refs: bool = False)
              {"refs_auto": [], "refs_main": None, "linked": False, "missing": [], "unlinked": []})
         link = doc["links"][cid] if r["linked"] else None
         extras = drefs.link_extras(refs_dir, crop, prov, r["refs_auto"])
-        pick = _pick(name, r)
+        pick = _pick(name, r, extras[1])
         files = [_ref_file(root, refs_dir, doc, f, "main" if f == (link["main"] if link else pick) else "aux", smart_refs=smart_refs)
                  for f in (link["files"] if link else r["refs_auto"])]
         nnn = store.parse_crop_layer_name(name)["nnn"]
@@ -4573,7 +4575,7 @@ def refs_state(root: str, since: int | None = None, *, smart_refs: bool = False)
                 row["manifest"].update(send_all=mc.get("refs_send_all") is True, roles=mc.get("refs_roles") or {})
         if link is not None:  # 고정 풀기 확인 창(§5.7): 풀면 쓰일 이름 매칭 결과와 Prepare 가 고를 대표
             rm = drefs.resolve_refs(refs_dir, crop, None)
-            row["match_files"], row["match_pick"] = rm["refs_auto"], _pick(name, rm)
+            row["match_files"], row["match_pick"] = rm["refs_auto"], _pick(name, rm, drefs.pick_roles(prov, rm["refs_auto"]))
         rows.append(row)
     ids = {c["id"] for c in crops}
     pool, pool_held = _pool_rows(root, m, prov, crops, smart_refs=smart_refs)
@@ -4874,14 +4876,15 @@ def _r_none(ln: dict | None, nnn) -> dict:
     return {"code": "R-none", "level": "warn", "msg": f"레퍼런스 없음(refs_dir 에 '{nnn}_…' 파일 없음)"}
 
 
-def _drop_name(ln: dict, name: str, crop_name: str) -> None:
+def _drop_name(ln: dict, name: str, crop_name: str, doc: dict | None = None) -> None:
     """연결에서 name 을 뺀다(casefold). 대표였으면 남은 것 중 prompt.auto_pick_ref(크롭 이름) — 대표 파일이 사라졌을 때 Prepare 가
-    고르는 것과 같다(R-main). 남은 것이 없으면 null(validate_refs 규칙)."""
+    고르는 것과 같다(R-main). 남은 것이 없으면 null(validate_refs 규칙). doc(쓰는 중인 refs.json): 화풍·포즈 역할 그림은 그 선택에서
+    뒤로 미룬다(Wave 1 묶음 1-A §12.5 ①)."""
     kept = [f for f in ln["files"] if f.casefold() != name.casefold()]
     if len(kept) != len(ln["files"]):
         ln["files"] = kept
         if ln["main"] is not None and ln["main"].casefold() == name.casefold():
-            ln["main"] = dprompt.auto_pick_ref(crop_name, kept) if kept else None
+            ln["main"] = dprompt.auto_pick_ref(crop_name, kept, drefs.pick_roles(doc, kept)) if kept else None
 
 
 def _rename_name(ln: dict, old: str, new: str) -> None:
@@ -5784,7 +5787,7 @@ def ref_save(root: str, rev: int | None, data: dict, *, smart_refs=False) -> dic
            "transform": t}
     with _refs_write_lock(root):
         _refs_at(root, rev, refs_dir)  # 변환하는 동안 다른 창이 썼으면 409 — 같은 rev 면 위 판단(doc·확인)이 그대로
-        seed = drefs.seed_link(refs_dir, crop) if link is None else None
+        seed = drefs.seed_link(refs_dir, crop, doc) if link is None else None
         others = _match_seeds(refs_dir, doc, crops, name, crop_id) if old is None else []
         held = drefs.hold_file(refs_dir, old) if old is not None else None
 
@@ -5802,9 +5805,9 @@ def ref_save(root: str, rev: int | None, data: dict, *, smart_refs=False) -> dic
             ln = _touch(_seeded(d, crop, seed))
             for c, s in others:
                 _seeded(d, c, s, auto=True)
-            _drop_name(ln, name, crop["name"])  # 같은 이름의 옛 대표 · 연결돼 있는데 파일이 사라졌던 이름(R-missing)은 새 그림으로 다시
+            _drop_name(ln, name, crop["name"], d)  # 같은 이름의 옛 대표 · 연결돼 있는데 파일이 사라졌던 이름(R-missing)은 새 그림으로 다시
             if old is not None and old != name:  # 옛 파일의 디스크 이름이 NFD 였음(seed·연결에 그 이름으로 있음)
-                _drop_name(ln, old, crop["name"])
+                _drop_name(ln, old, crop["name"], d)
                 for oln in d["links"].values():  # 그 이름을 연결한(확인한 — where link) 다른 크롭도 새 그림(NFC 이름)으로, 같은 자리
                     if oln is not ln:
                         _rename_name(oln, old, name)
@@ -5849,6 +5852,7 @@ def ref_link(root: str, rev: int | None, op, data: dict, *, smart_refs=False) ->
     되살린 이름을 이름 매칭으로 받게 될 고정 안 된 다른 크롭은 지금 것으로 고정 — _match_seeds) ·
     relink(크롭이 사라진 연결 crop_id 를 크롭 to 로 — to 가 이미 고정이면 409).
     고정 안 된 크롭을 고치는 op(add·main·move·remove·hold·restore)는 먼저 지금 이름 매칭으로 why "edit" 고정한다(D1).
+    smart_refs 의 set_send_all 도 그렇다 — 단 끄는 요청(send_all false)인데 이미 꺼져 있으면 아무것도 쓰지 않는다(고정도 안 함, §12.5 ④).
     → {ok, rev, crop(그 크롭의 GET /refs 행 — relink 는 to), checks} + hold 는 held(보류 이름), restore 는 file(되살린 이름)."""
     ops = _LINK_OPS + ("set_send_all",) if smart_refs else _LINK_OPS
     if op not in ops:
@@ -5902,7 +5906,7 @@ def ref_link(root: str, rev: int | None, op, data: dict, *, smart_refs=False) ->
                     raise FileExistsError(f"refs 에 같은 이름의 파일이 있어 되살릴 수 없습니다: {back}")
                 _need_confirm(data, _explicit_rows(ex, f"{drefs.HELD_DIR}/{name}") + _explicit_rows(ex, back)
                               + _missing_holders(refs_dir, doc, crops, back, crop_id), f"{back} 을 되살립니다")
-            seed = drefs.seed_link(refs_dir, crop) if doc is None or crop_id not in doc["links"] else None
+            seed = drefs.seed_link(refs_dir, crop, doc) if doc is None or crop_id not in doc["links"] else None
             if op == "hold":
                 held = extra["held"] = drefs.hold_file(refs_dir, name)
                 names = {c["id"]: c["name"] for c in crops}
@@ -5911,7 +5915,7 @@ def ref_link(root: str, rev: int | None, op, data: dict, *, smart_refs=False) ->
                     _touch(_seeded(d, crop, seed))
                     for cid, ln in d["links"].items():  # 고아 연결은 고정 때의 이름으로
                         had = bool(ln["files"])
-                        _drop_name(ln, name, names.get(cid) or (ln.get("fixed") or {}).get("name") or "")
+                        _drop_name(ln, name, names.get(cid) or (ln.get("fixed") or {}).get("name") or "", d)
                         if cid != crop_id and had and not ln["files"]:  # 다른 크롭의 보류로 마지막 파일이 빠짐 — 그 크롭이 고른 '없음'이 아님
                             ln["fixed"] = {**(ln.get("fixed") or {}), "auto": True}
                     okey = _record_key(d["files"], name)
@@ -5950,10 +5954,23 @@ def ref_link(root: str, rev: int | None, op, data: dict, *, smart_refs=False) ->
     to = data.get("to")
     if op == "move" and (isinstance(to, bool) or not isinstance(to, int) or to < 0):
         raise _Reject(400, "to 는 0 이상의 정수(새 위치)여야 합니다")
+    # Wave 1 묶음 1-A §12.5 ④: 끄는 요청인데 이미 꺼져 있으면(고정 안 된 영역 · send_all 이 없는 연결) 아무것도 쓰지 않는다 —
+    # 고정 안 된 영역을 why "edit" 로 고정하지 않고, refs.json 이 없으면 만들지 않는다(rev 그대로 — 없으면 null). 낡은 창은 예전처럼 409.
+    turn_off = op == "set_send_all" and data["send_all"] is False
+
+    def already_off(d):
+        return (d or {}).get("links", {}).get(crop_id, {}).get("send_all") is not True
+
+    if turn_off:
+        with _refs_write_lock(root):
+            if already_off(_refs_at(root, rev, refs_dir)):
+                return {"ok": True, "rev": rev, **_ref_reply(root, crop_id, smart_refs=smart_refs)}
 
     def mutate(d):
         if op == "unfix":
             d["links"].pop(crop_id, None)
+            return
+        if turn_off and already_off(d):
             return
         ln = _touch(drefs.fix_link(d, refs_dir, crop, {"fix": "fix", "none": "none"}.get(op, "edit")))
         if edit_send_all:
@@ -5981,7 +5998,7 @@ def ref_link(root: str, rev: int | None, op, data: dict, *, smart_refs=False) ->
                     raise _Reject(400, f"to 는 0–{len(ln['files']) - 1} 이어야 합니다")
                 ln["files"].insert(to, ln["files"].pop(i))
             else:
-                _drop_name(ln, f, crop["name"])
+                _drop_name(ln, f, crop["name"], d)
 
     _r, new_rev = _write_refs(root, rev, refs_dir, mutate)
     return {"ok": True, "rev": new_rev, **_ref_reply(root, crop_id, smart_refs=smart_refs)}
