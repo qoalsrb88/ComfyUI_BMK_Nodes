@@ -71873,10 +71873,246 @@ def wave1b_core_unit():
 # ── 갈래 I ────────────────────────────────────────────────────────────
 # (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 I 의 자리: 기준 다이제스트 상수 · 도우미 _w1bi_* · wave1b_invariant_unit)
 # ──────────────────────────────────────────────────────────────────────
+# 8ab05b9에서 A의 매니페스트 크롭 순서로 수집했다. 표본 파일 시각·경로·프로젝트 키·상태 시계를 고정한 뒤
+# 응답과 목록은 키 순서를 유지한 공백 없는 UTF-8 JSON, 작성기 글은 UTF-8, POST로 저장한 파일은 원본 바이트를 SHA-256 했다.
+W1B_INVARIANT_SHA256 = {
+    "spec": "1e52f24a86d90b2297c039ae5a794cb71fd09b304729954a1d059b50a85d3835",
+    "hashes": "737ceeb3c8f8396902166057060ab1465f0c82d69b1285195e1632836eb3cfd0",
+    "v2_state": "f509ecb48a3f837f76810ce53a40aaca8bfcc71988528fd23e1d4f04e56d4888",
+    "token": "d71b42d250187a29baf6a5dbe0380a10f44c452ae43c56c5a0f700abb38740c2",
+    "writer": "c182e3b691f8c0fda76bdf0c0bcd7486b10fb27e257159e6e0b5d9f8da431aec",
+    "save.001_37acc0": "e62c097857f0336a3b07bf7552b6003a9485fbb087b55545ada8aaeb3580363b",
+    "save.002_638cc6": "ae7b44c537cfc6f2a360ca8c9bdf963f475eb73115712636e191ca0d61c58205",
+    "save.003_b71983": "ef77aa123e312fd0e5d068f07ba48e14072ab7699d879643f3dc044628b690d3",
+    "save.004_957b40": "35c517851f244c7897b91eddd9a94574064762bbbb13847e9d238870423a0d89",
+    "save.005_457dc0": "ef77aa123e312fd0e5d068f07ba48e14072ab7699d879643f3dc044628b690d3",
+    "prepare": "a8d68766e7216697e509cf15ebefeaad7b6881d8a9fdee46abd2917f33121835",
+    "prompt_stale": "f413a86305b8c75d32ab86d981006a00dec40d8e7d66baa571d4679479f67e8f",
+    "state": "8183de6880de5ed5919b4a6210c0b8e87f3e3b9c559a5a1a645634389aff1dea",
+    "unchanged": "f30798417730b8a1a677aefa962cf8fb431d25b98324d92c5cb639a9e4358979",
+}
+
+
+def _w1bi_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _w1bi_variants(m3, style):
+    yield "A", None
+    yield "B", m3
+    yield "C", {"_v2_style": style, **m3}
+    for name, value in [
+        ("string", "ink"), ("list", [style]), ("empty", {}),
+        ("active-string", dict(style, active="true")), ("active-int", dict(style, active=1)),
+        ("note-empty", dict(style, active=True, style_note_en="")),
+        ("note-long", dict(style, active=True, style_note_en="a" * 241)),
+        ("note-lines", dict(style, active=True, style_note_en="thin ink\nsoft shading")),
+        ("note-type", dict(style, active=True, style_note_en=42)),
+    ]:
+        yield "D-" + name, {"_v2_style": value, **m3}
+
+
+async def _w1bi_request(app, method, path, data=None):
+    from aiohttp.test_utils import make_mocked_request
+    from unittest.mock import AsyncMock
+
+    req = make_mocked_request(method, "/bmk/design_patch" + path, app=app, headers={"Content-Type": "application/json"})
+    if data is not None:
+        req.read = AsyncMock(return_value=_w1bi_json(data))
+    response = await (await app.router.resolve(req)).handler(req)
+    assert response.status == 200, f"W2I {method} {path} → {response.status} {response.text}"
+    return json.loads(response.body)
+
+
+async def _w1bi_read(dp, app, off_app, handle, root, project, case, model):
+    from unittest.mock import patch
+    v2 = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_v2")
+    assist = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_assist")
+    path = Path(root, "specs", "_project.json")
+    # 제품 저장기와 다른 들여쓰기로 두어 읽기에서 같은 JSON을 다시 쓰는 경우까지 드러낸다.
+    original = None if project is None else (json.dumps(project, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if original is not None:
+        path.write_bytes(original)
+    key = store.root_key(root)
+    m = store.load_manifest(root)
+    folder = m["source"]["refs_dir"]
+    glossary = store.project_glossary(root, m)
+    p = dp.dprompt
+    views, fingerprints, states, tokens = [], [], [], []
+    values = {}
+    for crop in m["crops"]:
+        cid = crop["id"]
+        view = await _w1bi_request(app, "GET", f"/spec?root={key}&crop_id={cid}")
+        views.append(view)
+        ov = store.load_spec_override(root, cid)
+        spec = p.spec_from_manifest(crop, None, folder, glossary, ov)
+        roles = p.v2_roles(spec, root)
+        fields = p.v2_of(ov)
+        defaults = fields or p.v2_of({"_v2": {}})
+        fingerprints.append([p.v2_input_hash(defaults, model, roles), p.v2_input_hash(defaults, model, roles, manual=True)])
+        state = p.v2_state(fields, model, roles, len(p.render(spec)["images"]))
+        states.append(state)
+        tokens.append(v2._token(dp.dvlm, root, cid, roles)[-12:])
+        if state["source"] == "assist":
+            writer, _ = assist._writer_input(root, view, fields["purpose"], fields["user_instruction_ko"])
+            values["writer"] = writer.encode("utf-8")
+    check([(v["state"], s["source"]) for v, s in zip(views, states)] ==
+          [("template", None), ("body", "manual"), ("template", None), ("body", "assist"), ("blocked", None)],
+          f"W2I {case} 템플릿·직접 입력·유효한 AI 작성본·미작성 지시문")
+    values.update(spec=_w1bi_json(_w1ai_normalize(views, root)), hashes=_w1bi_json(fingerprints),
+                  v2_state=_w1bi_json(states), token=_w1bi_json(tokens))
+
+    dp.BMKDesignPatchPrepare().run(handle, **_v2b_args(dp.board.pl, model))
+    jobs = store.load_manifest(root)["jobs"]
+    check({(j["crop_id"], j["template_version"]) for j in jobs} ==
+          {(v["crop_id"], p.BODY_TEMPLATE if v["state"] == "body" else p.TEMPLATE_VERSION)
+           for v in views if v["state"] != "blocked"}, f"W2I {case} 크롭별 Prepare 템플릿·본문 작업")
+    values["prepare"] = _w1bi_json([[j["crop_id"], j["cell_key"], j["prompt"], j["template_version"], j["variant"]] for j in jobs])
+
+    # 상태 폴링의 refs_files_v는 폴더명까지 해시한다. 표본 폴더 이름만 고정하고 파일명·mtime·크기에서 오는 지문은 그대로 비교한다.
+    norm = dp.refs.norm_refs_dir
+    fixed = norm(folder)
+    with patch.object(dp.refs, "norm_refs_dir", side_effect=lambda d: "<root>/refs" if norm(d) == fixed else norm(d)):
+        state = await _w1bi_request(off_app, "GET", f"/state?root={key}")
+        same = await _w1bi_request(off_app, "GET", f"/state?root={key}&since_rev={state['rev']}")
+    check("style_v" not in state and "style_v" not in same and same.get("unchanged") is True,
+          f"W2I {case} 플래그를 끈 앱의 전체·unchanged 응답")
+    state["time"] = re.sub(r"^\d{2}:\d{2}:\d{2}$", "<time>", state["time"])
+    state["root_key"] = state["root_key"].replace(key, "<key>")
+    values.update(state=_w1bi_json(_w1ai_normalize(state, root)), unchanged=_w1bi_json(_w1ai_normalize(same, root)))
+
+    async def stale():
+        rows = (await _w1bi_request(app, "GET", f"/crop_gen?root={key}"))["crops"]
+        return [[r["crop_id"], r["prompt_stale"]] for r in rows]
+
+    before = await stale()
+    check((path.read_bytes() if path.exists() else None) == original, f"W2I {case} 조회·Prepare 뒤 프로젝트 스펙 바이트")
+    for view in views:
+        cid = view["crop_id"]
+        data = {k: view[k] for k in ("crop_id", "seen", "crop_sig")}
+        await _w1bi_request(app, "POST", "/spec", dict(data, root=key, purpose="add", user_instruction_ko="선을 하나 더해 줘"))
+        values["save." + cid] = path.with_name(cid + ".json").read_bytes()
+    after = await stale()
+    check([cid for cid, old in before if old] == [] and [cid for cid, old in after if old] == [views[3]["crop_id"]],
+          f"W2I {case} 지시문을 바꾼 AI 작성본의 낡음 판정")
+    values["prompt_stale"] = _w1bi_json([before, after])
+    return values
+
+
+def _w1bi_local(dp, root, m3, style):
+    vlm = dp.dvlm
+    m = store.load_manifest(root)
+    ids = {c["id"] for c in m["crops"]}
+    project_id = vlm.PROJECT_SPEC_ID
+    path = Path(root, "specs", project_id + ".json")
+    store.write_json_atomic(str(path), m3)
+    human = vlm.project_style_for(root, "targets")
+    crop = m["crops"][0]
+    ctx = vlm.build_crop_ctx(root, m, crop, refs_dir=m["source"]["refs_dir"], glossary={}, backend="mock", memo={})
+    store.write_json_atomic(str(path.with_name("orphan.json")), {})
+    store.write_json_atomic(str(Path(root, vlm.LEDGER_DIR, vlm.WRITE_MARK)), {"specs": [crop["id"]]})
+
+    def warnings():
+        return vlm._orphan_specs(root, ids), vlm.unwritten_specs(root)
+
+    baseline = warnings()
+    check(human == m3["style_note"] and baseline == (["orphan.json"], [crop["id"]]), "W2I 로컬 M3 화풍·기존 경고 대조군")
+    for active in (False, True):
+        record = dict(style, active=active)
+        # M3가 쓴 화풍과 화풍 키가 없는 경우도 확인한다. 두 경우 모두 사람이 적은 화풍은 없다.
+        for control in ({}, {"style_note": human, "_draft": {"written": {"style_note": human}}}):
+            store.write_json_atomic(str(path), control)
+            expected = vlm.project_style_for(root, "targets")
+            store.write_json_atomic(str(path), {"_v2_style": record, **control})
+            check(expected is None and vlm.project_style_for(root, "targets") == expected,
+                  f"W2I 로컬 {active} 사람 화풍 없는 스펙(_draft 존재 {bool(control)})")
+        # _draft를 중간에 두어 실제 병합이 이를 끝으로 옮기는지도 본다.
+        project = {"_v2_style": record, "_draft": m3["_draft"], "style_note": human}
+        store.write_json_atomic(str(path), project)
+        loaded, error = vlm._load_spec(root, project_id)
+        check(error is None and _w1bi_json(loaded) == _w1bi_json(project), f"W2I 로컬 {active} 프로젝트 스펙 읽기·키 순서")
+        note = vlm.project_style_for(root, "targets")
+        check(note == human and warnings() == baseline, f"W2I 로컬 {active} 사람 화풍·고아·미작성 목록 유지")
+
+        def preserved(doc):
+            return (doc is not None and next(iter(doc), None) == "_v2_style" and list(doc)[-1] == "_draft"
+                    and _w1bi_json(doc["_v2_style"]) == _w1bi_json(record))
+
+        current = {"_v2_style": copy.deepcopy(record), **ctx.spec}
+        merged = vlm.merge_spec(current, None, ctx, mode="refresh", project_style=note, provenance={}, apply_mode="targets")
+        check(preserved(merged.spec) and merged.spec.get("style_note") == human, f"W2I 로컬 {active} 크롭 스펙 병합")
+        new_note = "Use light crosshatching."
+        provenance = {"key": "e" * 24, "attempt": 1, "backend": "mock"}
+        for mode in ("fill", "refresh", "force", "preview"):
+            merged = vlm.merge_project(loaded, new_note, mode=mode, provenance=provenance)
+            check(preserved(merged.merged) and (merged.spec is None if mode == "preview" else preserved(merged.spec)),
+                  f"W2I 로컬 {active} 프로젝트 병합 {mode}의 화풍과 _draft 위치")
+        vlm.write_spec(root, project_id, lambda cur: vlm.merge_project(cur, new_note, mode="force", provenance=provenance))
+        saved, error = vlm._load_spec(root, project_id)
+        check(error is None and preserved(saved) and saved["style_note"] == new_note, f"W2I 로컬 {active} M3 갱신 뒤 디스크 화풍 보존")
+
+
 def wave1b_invariant_unit():
-    """Wave 1 묶음 1-B 불변(명세 D747·D749) — 구현 전 판의 다이제스트를 박아 둔 시험이다(갈래 S·P 의 완료 조건 · 갈래 S·P 는 이 묶음을
-    고치지 않는다). --quick 포함."""
+    """D747·D749 — 화풍 미사용 서버의 기준 바이트와 로컬 Spec Draft의 프로젝트 화풍 보존."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import Mock, patch
+
     section("Wave 1 묶음 1-B — 화풍을 쓰지 않은 프로젝트의 불변 (wave1b_invariant_unit)")
+    dp = _dp_package()
+    srv = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_server")
+    model = "gpt-image-2.6-sunburst"
+    m3 = {"style_note": "Keep soft ink edges.", "_draft": {"version": 1}}
+    style = {"active": False, "style_note_en": "thin ink linework, soft cel shading", "summary_ko": "가는 먹선",
+             "source": "vlm", "ref_file": "design.png", "ref_sha": "a" * 64, "extractor": "dp-style/1",
+             "written_at": "2026-12-09T00:00:00+00:00", "cache": {}}
+
+    async def inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    async def run(out):
+        jobs = types.SimpleNamespace(JobRunner=Mock, routes=lambda runner: ())
+        async with contextlib.AsyncExitStack() as stack:
+            apps = {}
+            for flag in (False, True):
+                config = srv.ServerConfig(str(out), dev_handoff=True, smart_refs=flag, crop_model=True)
+                apps[flag] = srv.make_app(config, jobs_module=jobs)
+                apps[flag].freeze()
+                stack.push_async_callback(apps[flag].cleanup)
+            for case, project in _w1bi_variants(m3, style):
+                home = out / case
+                scope = dp.board.set_scope(_fj_scope(home))
+                try:
+                    handle, root = _w1ai_project(dp, home, "invariant", model, style=False)
+                    values = await _w1bi_read(dp, apps[True], apps[False], handle, root, project, case, model)
+                finally:
+                    dp.board.reset_scope(scope)
+                if case == "A":
+                    baseline = values
+                    actual = {k: hashlib.sha256(v).hexdigest() for k, v in values.items()}
+                    check(actual.keys() == W1B_INVARIANT_SHA256.keys(), "W2I A 다이제스트 항목 전체")
+                    for label, digest in actual.items():
+                        check(digest == W1B_INVARIANT_SHA256.get(label), f"W2I A {label} 기준 바이트")
+                else:
+                    check(values.keys() == baseline.keys(), f"W2I {case} 대조 항목 전체")
+                    for label, value in values.items():
+                        check(value == baseline.get(label), f"W2I {case} {label} A와 바이트 일치")
+        return root
+
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="w1bi_", dir=OUT_ROOT.resolve()) as tmp:
+        out = Path(tmp)
+        # 실제 라우트의 코루틴을 한 스레드에서 끝낸다. 서버 포트·이벤트 루프의 내부 소켓도 열지 않는다.
+        with _v2b_env(dp, out), patch.object(dp.board, "_ENV_PROVIDER", list(dp.board._ENV_PROVIDER)), \
+                patch.object(asyncio, "to_thread", inline), patch.object(srv, "_server_secret", return_value=b"fixture"), \
+                patch.object(dp.refs, "_now", return_value="2020-09-13 12:26:40"), contextlib.closing(run(out)) as call:
+            try:
+                call.send(None)
+            except StopIteration as done:
+                root = done.value
+            else:
+                raise AssertionError("W2I 모의 요청이 비동기 입출력을 기다립니다")
+        with _v2b_env(dp, out, server=False):
+            _w1bi_local(dp, root, m3, style)
 
 
 # ── 갈래 S ────────────────────────────────────────────────────────────
