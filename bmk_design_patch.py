@@ -2178,7 +2178,7 @@ class BMKDesignPatchPrepare:
                 blocked_why = dprompt.send_all_problem(flat_paths, pixel_shas={r: sha_of[p] for r, p in flat_paths.items()})
             if not blocked_why and v2 is not None:
                 if project_spec is ...:
-                    project_spec, _ = dvlm._load_spec(root, dvlm.PROJECT_SPEC_ID)
+                    project_spec = dprompt.load_style_project(root, dvlm)
                 style = dprompt.v2_effective_style(project_spec, spec, v2)
                 state = dprompt.v2_state(v2, crop_model, input_roles, len(dprompt.render(spec)["images"]), style_note=style)
                 if state["state"] == "body" and dprompt.v2_layout(spec) != input_layout:

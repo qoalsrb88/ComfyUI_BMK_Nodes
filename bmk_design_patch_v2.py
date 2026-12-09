@@ -99,7 +99,7 @@ def spec_view(root: str, crop_id: str) -> dict:
         if error:
             raise board._Reject(422, error)
         model, spec, roles, rendered = _inputs(root, m, crop, ov)
-        project, _ = vlm._load_spec(root, vlm.PROJECT_SPEC_ID)
+        project = dprompt.load_style_project(root, vlm)
         seen = _token(vlm, root, crop_id, roles, crop=crop)
     v2 = dprompt.v2_of(ov)
     style = dprompt.v2_effective_style(project, spec, v2)

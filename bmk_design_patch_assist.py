@@ -148,7 +148,7 @@ def _target_lines(crop) -> list[str]:
 
 
 def _hangul(text) -> bool:
-    return any("HANGUL" in unicodedata.name(c, "") for c in text)
+    return dprompt.has_hangul(text)
 
 
 def _output(text, image_count, token, instruction=""):

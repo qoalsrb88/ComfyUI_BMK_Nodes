@@ -126,7 +126,7 @@ def _prompt_inputs(root, m):
         v2 = dprompt.v2_of(ov)
         if v2 and (v2.get("prompt") or {}).get("source") == "assist":
             if not inputs:
-                project, _ = vlm._load_spec(root, vlm.PROJECT_SPEC_ID)
+                project = dprompt.load_style_project(root, vlm)
             inputs[crop["id"]] = (crop, ov, v2, project)
     try:
         glossary = store.project_glossary(root, m) if inputs else {}
