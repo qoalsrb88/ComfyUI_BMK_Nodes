@@ -113,6 +113,7 @@ import copy
 import logging
 import os
 import re
+import unicodedata
 
 import numpy as np
 from PIL import Image
@@ -879,11 +880,39 @@ def v2_style_of(project) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def has_hangul(text: str) -> bool:
+    return any("HANGUL" in unicodedata.name(c, "") for c in text)
+
+
+def style_note_problem(text: str) -> str | None:
+    """앞뒤 공백을 뗀 화풍 글의 공용 검사. 세션 토큰 검사는 저장 경로에서 한다."""
+    problem = text_problem(text, STYLE_NOTE_MAX, "화풍 글", empty_ok=False)
+    if problem:
+        return problem
+    if _INVISIBLE.search(text):
+        return "화풍 글에 보이지 않는 서식 문자가 있습니다 — 빼고 적어 주세요"
+    if _WIDE.search(text):
+        return "화풍 글에 전각 문자가 있습니다 — 반각 영문·숫자·문장 부호로 적어 주세요"
+    if any(unicodedata.category(c) in ("Cc", "Cs") for c in text):
+        return "화풍 글에 줄바꿈·제어 문자 또는 잘못된 유니코드 문자가 있습니다"
+    if has_hangul(text):
+        return "영문 화풍 글에 한글이 있습니다"
+    if "data:image/" in text.lower() or re.search(r"(?:^|\s)/[^\s/]+/", text):
+        return "화풍 글에 비공개 데이터가 있습니다"
+    return None
+
+
+def load_style_project(root: str, vlm) -> dict | None:
+    """작성·생성에서 쓸 프로젝트 스펙. 손상되었거나 읽을 수 없으면 프로젝트 화풍을 생략한다."""
+    try:
+        project, _ = vlm._load_spec(root, vlm.PROJECT_SPEC_ID)
+        return project
+    except (ValueError, RecursionError):
+        return None
+
+
 def project_style_note(project) -> str | None:
-    """켜진 프로젝트 화풍의 영문 글(D732 의 둘째 순위 재료). active 가 true 이고 style_note_en 이 한 줄 · STYLE_NOTE_MAX 자 이내 · 제어 문자·
-    보이지 않는 서식 문자·전각 문자가 없는 비지 않은 문자열일 때만 그 글(앞뒤 공백을 뗀 것), 그 밖(없음·꺼짐·꼴이 틀림)은 None — 손으로 고친
-    파일의 틀린 값은 「화풍 없음」으로 본다(작업을 막지 않는다). 문자 기준은 저장 검사(POST /style · 추출)와 같다 — 줄 경계로 읽히거나
-    눈에 보이지 않는 문자가 든 글은 작성기 입력의 한 줄 자리에 싣지 않는다."""
+    """켜진 프로젝트 화풍의 영문 글. 손으로 고친 파일도 저장 때와 같은 문자·내용 검사를 거친다."""
     style = v2_style_of(project)
     if style is None or style.get("active") is not True:
         return None
@@ -891,11 +920,7 @@ def project_style_note(project) -> str | None:
     if not isinstance(text, str):
         return None
     text = text.strip()
-    if not text or len(text) > STYLE_NOTE_MAX or any(c in text for c in "\n\r\t") or _CONTROL.search(text):
-        return None
-    if _INVISIBLE.search(text) or _WIDE.search(text):
-        return None
-    return text
+    return text if style_note_problem(text) is None else None
 
 
 def style_v(project) -> str | None:

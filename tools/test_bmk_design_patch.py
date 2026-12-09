@@ -71822,6 +71822,12 @@ def wave1b_core_unit():
            {"_v2_style": dict(on, style_note_en="ink\twash")}]
     check([P.project_style_note(x) for x in off] == [None] * len(off), "W2C1 꺼짐·없음·꼴이 틀린 화풍은 None(최상위 style_note 는 보지 않음)")
     check(P.project_style_note({"_v2_style": dict(on, style_note_en="x" * 240)}) == "x" * 240, "W2C1 240자까지")
+    for label, note in _w1bs_bad_notes("fixture-token").items():
+        if label != "토큰":
+            check(P.project_style_note({"_v2_style": dict(on, style_note_en=note)}) is None,
+                  "W2C1 저장할 수 없는 화풍을 읽을 때도 제외 " + label)
+    check(P.project_style_note({"_v2_style": dict(on, style_note_en="café-style gouache")}) == "café-style gouache",
+          "W2C1 악센트가 있는 라틴 화풍은 유효")
 
     v = P.style_v({"_v2_style": on})
     check(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{12}", v) is not None, f"W2C2 style_v 는 12자 지문: {v!r}")
@@ -71915,10 +71921,28 @@ def _w1bc_end_to_end(dp, out):
             first = await write(view)
             plain_text = api.writer_input["prompt"]
             plain = await spec()
+            await _w1bs_deep_project(api, plain)
             state0 = await api.call("GET", "state")
             check(first["status"] == "written" and plain["state"] == "body" and "project_style" not in plain
                   and line not in plain_text and state0["style_v"] is None and not api.path.exists(),
                   "W2C5 화풍 전 — AI 작성본 · project_style 없음 · style_v null · 프로젝트 스펙 파일 없음")
+
+            for label, invalid, displayed in (("서러게이트", "ink\ud800", "ink"), ("한글", "가는 먹선", "가는 먹선")):
+                doc = {"_v2_style": {"active": True, "style_note_en": invalid, "summary_ko": "먹\udfff선", "ref_file": "붓\ud800.png"}}
+                raw = json.dumps(doc, ensure_ascii=True).encode("ascii")
+                api.path.write_bytes(raw)
+                current = await spec()
+                check(current.get("state") == "body" and "project_style" not in current and current.get("input_hash") == plain["input_hash"],
+                      "W2C5 손으로 고친 화풍도 기존 AI 작성 지문 보존 " + label)
+                style = await api.call("GET", "style")
+                check(style.get("active") is False and style.get("style_note_en") == displayed, "W2C5 잘못된 화풍의 표시 글과 꺼짐 상태 " + label)
+                check(style.get("summary_ko") == "먹선" and style.get("ref_file") == "붓.png", "W2C5 요약과 파일 이름에서 서러게이트 제거 " + label)
+                conflict = await api.edit({"seen": "old", "active": False}, status=409)
+                check(conflict.get("reason") == "stale" and conflict.get("style") == style,
+                      "W2C5 낡은 편집 표지에도 같은 화풍 표시값 반환 " + label)
+                await api.call("GET", "state")
+                check(api.path.read_bytes() == raw, "W2C5 조회와 충돌 응답 뒤에도 손으로 고친 파일 바이트 보존 " + label)
+            api.path.unlink()  # 이 시험에서 만든 프로젝트 스펙
 
             got = await api.describe()
             note = api.reply["style_note_en"]
@@ -71935,8 +71959,9 @@ def _w1bc_end_to_end(dp, out):
             again = await write(styled)
             styled_text = api.writer_input["prompt"]
             rewritten = await spec()
-            check(again["status"] == "written" and line + note in styled_text.splitlines()
-                  and styled_text.replace(line + note + "\n", "") == plain_text,
+            before_images, separator, images = plain_text.partition("\nImages:\n")
+            expected = before_images + "\n" + line + note + separator + images
+            check(again["status"] == "written" and separator and styled_text == expected,
                   "W2C5 다시 작성 — 작성기 글에 화풍 줄 하나만 더해짐")
             check(rewritten["state"] == "body" and rewritten["input_hash"] == styled["input_hash"] == rewritten["v2"]["prompt"]["input_hash"],
                   "W2C5 화풍으로 쓴 작성본은 그 지문으로 유효")
@@ -71970,9 +71995,47 @@ def _w1bc_end_to_end(dp, out):
                   and manual_off["state"] == "body" and manual_off["prompt_en"] == manual["prompt_en"]
                   and manual_off["v2"]["prompt"]["input_hash"] == manual["v2"]["prompt"]["input_hash"],
                   "W2C5 직접 입력 본문은 화풍을 켜고 꺼도 유효(본문·수동 지문 불변)")
+            await _w1bc_paid_gate(api, spec, write)
 
     with patch.object(api.srv, "_server_secret", return_value=bytes(32)), patch.dict(os.environ, {"BMK_DP_MOCK_API": "0"}):
         asyncio.run(run())
+
+
+async def _w1bc_paid_gate(api, spec, write):
+    """W2C6 — 실제 Import·Prepare와 제출 관문을 거치고, 마지막 작업 큐 등록만 대체한다."""
+    from unittest.mock import patch
+    root = str(api.root)
+    psd = api.root / "canvas.psd"
+    _layout_node_psd(psd, texture(32, 32, 7))
+    api.bd.layout_start(root)
+    pl = api.bd.pl
+    cur = pl.current(root)
+    imp = dict(cur["settings"]["import"], psd_path=str(psd), refs_dir=str(api.refs), clean_plate_layer="none", crop_pixels_group="none")
+    settings = pl.update(root, cur["rev"], "import", imp)["settings"]
+    handle, _, _ = api.dp.BMKDesignPatchImportPSD().run(api.handle, **imp)
+    await api.edit({"style_note_en": "ink wash", "active": True})
+    await write(await spec(ai_auto=True, purpose="detail", user_instruction_ko="테두리 보정"), force=True)
+    view = await spec()
+    api.dp.BMKDesignPatchPrepare().run(handle, **settings["prepare"])
+    m = store.load_manifest(root)
+    before = store.prepare_inputs_fp(root, m)
+    check(view.get("project_style") == "ink wash" and view["v2"]["prompt"]["source"] == "assist" and m["jobs"]
+          and all(job["crop_id"] == api.cid and job["prompt"] == view["prompt_en"] for job in m["jobs"]),
+          "W2C6 화풍 A의 AI 작성본으로 Prepare 작업 생성")
+    check(before == m["prepare_inputs"] and not api.bd._apply_pending(root, m, settings), "W2C6 화풍 변경 전 반영 완료")
+    plan = await api.call("GET", "pipeline/plan", {"only": api.cid})
+    request = {"root": api.key, "stage": "run", "only": api.cid, "approve": plan["run"]["hash"]}
+    with patch.object(api.app[api.srv._RUNNER_KEY], "submit", return_value={"prompt_id": "fixture"}) as enqueue:
+        accepted = await api.call("POST", "jobs/prompt", request)
+        check(accepted.get("prompt_id") == "fixture" and enqueue.call_count == 1, "W2C6 변경 전 승인 해시로 서버 제출 관문 통과")
+        await api.edit({"style_note_en": "matte gouache"})
+        after = store.load_manifest(root)
+        check(after["rev"] == m["rev"] and store.prepare_inputs_fp(root, after) != before, "W2C6 화풍만 고치면 Prepare 입력 지문 변경")
+        pending = api.bd._apply_pending(root, after, settings)
+        check(bool(pending), "W2C6 화풍 변경 뒤 반영 필요")
+        rejected = await api.call("POST", "jobs/prompt", request, status=409)
+        check(rejected.get("reason") == "apply_needed" and rejected.get("pending") == pending and enqueue.call_count == 1,
+              "W2C6 같은 승인 해시는 409 apply_needed·새 작업 등록 없음")
 
 
 # ── 갈래 I ────────────────────────────────────────────────────────────
@@ -72311,8 +72374,8 @@ class _w1bs_api:
     def project(self):
         scope_token = self.bd.set_scope(self.scope)
         try:
-            _, root = _fx_project(self.dp, self.scope["input"], "ink", [("001_panel | A: panel", [0, 0, 32, 32])],
-                                  texture(32, 32, 7))
+            self.handle, root = _fx_project(self.dp, self.scope["input"], "ink", [("001_panel | A: panel", [0, 0, 32, 32])],
+                                            texture(32, 32, 7))
             self.root, self.key = Path(root), store.root_key(root)
             self.path = self.root / "specs" / "_project.json"
             self.refs = self.root / "refs"
@@ -72367,6 +72430,34 @@ class _w1bs_api:
 
     def stamp(self):
         return self.path.read_bytes(), self.path.stat().st_mtime_ns
+
+
+async def _w1bs_deep_project(api, plain):
+    root = str(api.root)
+    cropgen = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_cropgen")
+    raw = b'{"style_note":"x","deep":' + b'[' * 100_000 + b'0' + b']' * 100_000 + b'}'
+    api.path.write_bytes(raw)
+    try:
+        try:
+            view = await api.call("GET", "spec", {"crop_id": api.cid})
+        except RecursionError:
+            check(False, "W2C5 깊은 프로젝트 스펙이 영역 스펙 조회를 중단")
+        else:
+            check(view == plain, "W2C5 깊은 프로젝트 스펙에서도 화풍 없는 AI 작성본과 같은 조회 결과")
+        # Prepare는 화풍을 읽기 전에 별도로 입력 지문(store._spec_paths)을 계산한다.
+        check(api.dp.dprompt.load_style_project(root, api.dp.dvlm) is None, "W2C5 Prepare의 프로젝트 화풍 읽기는 깊은 JSON에서 없음")
+        try:
+            with api.style.store.manifest_lock(root):
+                inputs, _ = cropgen._prompt_inputs(root, store.load_manifest(root))
+        except RecursionError:
+            check(False, "W2C5 깊은 프로젝트 스펙이 영역별 생성 설정 조회를 중단")
+        else:
+            check(api.cid in inputs and not P.project_style_note(inputs[api.cid][3]), "W2C5 영역별 생성 설정의 프로젝트 화풍 없음")
+        await api.call("GET", "style", status=422)
+        check((await api.call("GET", "state"))["style_v"] is None and api.path.read_bytes() == raw,
+              "W2C5 깊은 프로젝트 스펙의 상태 지문 null·파일 보존")
+    finally:
+        api.path.unlink()  # 이 시험이 만든 깊은 JSON
 
 
 async def _w1bs_manual(api):
@@ -72510,6 +72601,12 @@ async def _w1bs_extraction(api):
     check(not miss["cached"] and miss["forge_calls"] == 1 and len(api.fake.calls) == calls + 1
           and miss["style_note_en"] == api.reply["style_note_en"], "W2S3 보이지 않는 문자가 든 캐시 글 재추출")
     cache = api.read()["_v2_style"]["cache"]
+    blank = await api.edit({"style_note_en": " \t\n"})
+    check(blank["active"] is False and blank["style_note_en"] == "" and cache and api.read()["_v2_style"]["cache"] == cache,
+          "W2S3 공백·탭·개행뿐인 화풍 글은 해제하고 추출 기억은 보존")
+    trimmed = await api.edit({"style_note_en": "ink wash\n"})
+    check(trimmed["active"] is True and trimmed["style_note_en"] == "ink wash" == api.read()["_v2_style"]["style_note_en"],
+          "W2S3 화풍 끝의 개행은 제거한 뒤 저장")
     manual = await api.edit({"style_note_en": "dry brush", "active": False})
     check(manual["source"] == "manual" and manual["summary_ko"] == "" and not manual["active"] and manual["ref_file"] is None
           and api.read()["_v2_style"]["cache"] == cache, "W2S3 직접 편집 때 추출 출처 해제·캐시 보존")

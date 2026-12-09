@@ -13,7 +13,6 @@ import io
 import json
 import logging
 import os
-import re
 import threading
 import time
 import unicodedata
@@ -59,18 +58,12 @@ def _note(value, token, *, empty_ok=False):
     if not isinstance(value, str):
         raise ValueError("화풍 글은 문자열이어야 합니다")
     text = value.strip()
-    problem = dprompt.text_problem(text, dprompt.STYLE_NOTE_MAX, "화풍 글", empty_ok=empty_ok)
+    if empty_ok and not text:
+        return text
+    problem = dprompt.style_note_problem(text)
     if problem:
         raise ValueError(problem)
-    if dprompt._INVISIBLE.search(text):
-        raise ValueError("화풍 글에 보이지 않는 서식 문자가 있습니다 — 빼고 적어 주세요")
-    if dprompt._WIDE.search(text):
-        raise ValueError("화풍 글에 전각 문자가 있습니다 — 반각 영문·숫자·문장 부호로 적어 주세요")
-    if any(unicodedata.category(c) in ("Cc", "Cs") for c in text):
-        raise ValueError("화풍 글에 줄바꿈·제어 문자 또는 잘못된 유니코드 문자가 있습니다")
-    if assist._hangul(text):
-        raise ValueError("영문 화풍 글에 한글이 있습니다")
-    if (token and token in text) or "data:image/" in text.lower() or re.search(r"(?:^|\s)/[^\s/]+/", text):
+    if token and token in text:
         raise ValueError("화풍 글에 비공개 데이터가 있습니다")
     return text
 
@@ -168,6 +161,10 @@ def _view(root):
                     stale = hashlib.file_digest(f, "sha256").hexdigest() != style["ref_sha"]
             except (ValueError, OSError, board._Reject):
                 stale = True
+        for key in ("style_note_en", "summary_ko", "ref_file"):
+            value = view[key]
+            if isinstance(value, str):
+                view[key] = "".join(c for c in value if unicodedata.category(c) != "Cs")
         return {**view, "stale_ref": stale}
 
 
