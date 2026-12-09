@@ -71816,6 +71816,9 @@ def wave1b_core_unit():
            {"_v2_style": dict(on, style_note_en="x" * 241)}, {"_v2_style": {"style_note_en": "x"}}, None, {},
            {"_v2_style": dict(on, style_note_en="ink\x00wash")}, {"_v2_style": dict(on, style_note_en="ink\x07wash")},
            {"_v2_style": dict(on, style_note_en="ink\x7fwash")}, {"_v2_style": dict(on, style_note_en="ink\x85wash")},
+           {"_v2_style": dict(on, style_note_en="ink\u2028wash")}, {"_v2_style": dict(on, style_note_en="ink\u2029wash")},
+           {"_v2_style": dict(on, style_note_en="ink\u200bwash")}, {"_v2_style": dict(on, style_note_en="\ufeffink wash")},
+           {"_v2_style": dict(on, style_note_en="ink\u202ewash")}, {"_v2_style": dict(on, style_note_en="ｉｎｋ wash")},
            {"_v2_style": dict(on, style_note_en="ink\twash")}]
     check([P.project_style_note(x) for x in off] == [None] * len(off), "W2C1 꺼짐·없음·꼴이 틀린 화풍은 None(최상위 style_note 는 보지 않음)")
     check(P.project_style_note({"_v2_style": dict(on, style_note_en="x" * 240)}) == "x" * 240, "W2C1 240자까지")
@@ -71863,16 +71866,28 @@ def wave1b_core_unit():
     check(first[0](("o", "a")) == 60, "W2C3 처리기의 limit 은 그 라우트의 인자(분당 한도·시계)로 만든 것")
 
     def style_paths(flag):
+        # make_app 은 서버 모드·mock 스위치 환경 변수를 걸고, 되돌리는 것은 앱의 cleanup 이다 — 라우트만 보고 버리면 뒤 묶음으로 샌다.
         app = srv.make_app(srv.ServerConfig(str(out / f"data_{int(flag)}"), dev_handoff=True, smart_refs=flag))
-        return sorted(r.resource.canonical for r in app.router.routes() if r.resource is not None and "/style" in r.resource.canonical)
+        try:
+            return sorted(r.resource.canonical for r in app.router.routes() if r.resource is not None and "/style" in r.resource.canonical)
+        finally:
+            app.freeze()
+            asyncio.run(app.cleanup())
 
-    old_mode = os.environ.get(bd.SERVER_ENV)
+    env_keys = (bd.SERVER_ENV, "BMK_DP_MOCK_API", "BMK_DP_FORGE")
+    env_before = {k: os.environ.get(k) for k in env_keys}
+    old_mode = env_before[bd.SERVER_ENV]
     try:
         check(style_paths(False) == [], "W2C4 플래그가 꺼진 앱에는 화풍 라우트가 없다(404)")
         check(style_paths(True) == [bd.API + "/style", bd.API + "/style", bd.API + "/style/describe"], "W2C4 켜진 앱의 화풍 라우트 셋")
         _w1bc_end_to_end(dp, out / "e2e")
     finally:
         bd.set_server_mode(old_mode == "1")
+        if old_mode is None:
+            os.environ.pop(bd.SERVER_ENV, None)
+        else:
+            os.environ[bd.SERVER_ENV] = old_mode
+    check({k: os.environ.get(k) for k in env_keys} == env_before, "W2C4·W2C5 뒤 환경 변수(서버 모드·mock·Forge 스위치) 원복")
 
 
 def _w1bc_end_to_end(dp, out):
