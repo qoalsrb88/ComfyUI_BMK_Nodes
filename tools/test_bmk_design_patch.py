@@ -72212,7 +72212,9 @@ def _w1bs_bad_notes(token):
     return {"길이": "a" * 241, "개행": "soft\nink", "복귀": "soft\rink", "제어": "soft\x01ink",
             "탭": "soft\tink", "한글": "가는 ink", "인용 한글": 'ink "가는"', "토큰": "ink " + token,
             "주소": "https://forge.test/a", "윈도 경로": r"X:\test", "절대 경로": "/Δ/ink",
-            "그림 데이터": "DATA:image/png;base64,abc", "서러게이트": "ink\ud800"}
+            "그림 데이터": "DATA:image/png;base64,abc", "서러게이트": "ink\ud800",
+            "줄 구분": "soft\u2028ink", "문단 구분": "soft\u2029ink", "너비 없는 공백": "soft\u200bink",
+            "BOM": "soft\ufeffink", "방향 제어": "soft\u202eink", "전각 주소": "ｈｔｔｐｓ：／／ｆｏｒｇｅ．ｔｅｓｔ"}
 
 
 def _w1bs_output(style):
@@ -72221,6 +72223,7 @@ def _w1bs_output(style):
     output = lambda data: style._output_style(json.dumps(data), token)
     check(output(good) == ("matte ink", "매트한 먹선"), "W2S1 영문 앞뒤 공백·요약의 줄 경계")
     check(output(dict(good, summary_ko="DATA:image/png;base64,...")) == ("matte ink", ""), "W2S1 그림 데이터 요약 가림")
+    check(output(dict(good, summary_ko="가\ud800")) == ("matte ink", "가"), "W2S1 추출 요약의 짝 없는 서러게이트 제거")
     check(output(dict(good, style_note_en="x" * 240))[0] == "x" * 240, "W2S1 영문 240자 경계")
     expect_raises(lambda: style._output_style("not json", token), "W2S1 JSON 오류")
     for data in ([], {}, {"style_note_en": "ink"}, {"summary_ko": ""}, dict(good, style_note_en=1), dict(good, summary_ko=[])):
@@ -72260,15 +72263,23 @@ class _w1bs_api:
 
     @contextlib.asynccontextmanager
     async def serving(self, *, forge=True, enabled=True):
-        from unittest.mock import patch
+        from unittest.mock import Mock, patch
         assist = self.style.assist
         assist_routes, style_routes = assist.routes, self.style.routes
         cfg = self.srv.ServerConfig(str(self.out / "data"), public_origin="https://studio.test", smart_refs=enabled,
                                     forge=self.style.forge.ForgeConfig("https://forge.test", media_origins=("https://media.test",)) if forge else None,
                                     assist_model="fixture-writer" if forge else None)
         clock = lambda: self.tick
+
+        def timed_style_routes(*args, limit=None, **kw):
+            if limit is not None:
+                reserve, release = limit
+                self.release = Mock(wraps=release)
+                limit = (reserve, self.release)
+            return style_routes(*args, limit=limit, clock=clock, **kw)
+
         with (patch.object(assist, "routes", lambda *a, **kw: assist_routes(*a, clock=clock, **kw)),
-              patch.object(self.style, "routes", lambda *a, **kw: style_routes(*a, clock=clock, **kw))):
+              patch.object(self.style, "routes", timed_style_routes)):
             self.app = self.srv.make_app(cfg, forge_transport=self.transport)
         self.app.freeze()
         try:
@@ -72310,7 +72321,10 @@ class _w1bs_api:
             url += "?" + urllib.parse.urlencode({"root": self.key, **(data or {})})
         req = make_mocked_request(method, url, headers={"Content-Type": "application/json"}, app=self.app)
         req.read = AsyncMock(return_value=json.dumps(data).encode())
-        req.transport.is_closing.return_value = closed
+        if callable(closed):
+            req.transport.is_closing.side_effect = closed
+        else:
+            req.transport.is_closing.return_value = closed
         scope_token = self.bd.set_scope(self.scope if scope is ... else scope)
         try:
             response = await (await self.app.router.resolve(req)).handler(req)
@@ -72399,6 +72413,9 @@ async def _w1bs_manual(api):
     await api.edit({"summary_ko": "새 요약"})
     check(list(api.read()) == list(reordered) and all(api.read()[k] == v for k, v in legacy.items()),
           "W2S2 이미 있던 화풍 키는 해당 위치에서 편집")
+    accented = "café-style gouache"
+    saved = await api.edit({"style_note_en": accented})
+    check(saved["style_note_en"] == accented == api.read()["_v2_style"]["style_note_en"], "W2S2 악센트가 있는 라틴 문자 저장")
 
 
 async def _w1bs_extraction(api):
@@ -72470,6 +72487,13 @@ async def _w1bs_extraction(api):
         api.put(doc)
         miss = await api.describe()
         check(not miss["cached"] and miss["forge_calls"] == 1, "W2S3 낡거나 현재 검사에 걸린 캐시 미스 " + field)
+    doc = api.read()
+    doc["_v2_style"]["cache"][sha]["style_note_en"] = "soft\u200bink"
+    api.put(doc)
+    calls = len(api.fake.calls)
+    miss = await api.describe()
+    check(not miss["cached"] and miss["forge_calls"] == 1 and len(api.fake.calls) == calls + 1
+          and miss["style_note_en"] == api.reply["style_note_en"], "W2S3 보이지 않는 문자가 든 캐시 글 재추출")
     cache = api.read()["_v2_style"]["cache"]
     manual = await api.edit({"style_note_en": "dry brush", "active": False})
     check(manual["source"] == "manual" and manual["summary_ko"] == "" and not manual["active"] and manual["ref_file"] is None
@@ -72496,6 +72520,143 @@ async def _w1bs_extraction(api):
     count = len(api.fake.calls)
     stale = await api.describe(changes={"seen": "old", "force": True}, status=409)
     check(stale["style"] == cleared and stale["reason"] == "stale" and len(api.fake.calls) == count, "W2S3 Forge 전 stale")
+
+
+async def _w1bs_writer_notes(api):
+    from unittest.mock import patch
+    for label, note in _w1bs_bad_notes(api.secret).items():
+        api.tick += 61
+        stamp = api.stamp()
+        with patch.dict(api.reply, style_note_en=note):
+            res = await api.describe(changes={"force": True})
+        check(res.get("reason") == "bad_output" and res["status"] == "failed" and res["forge_calls"] == 1
+              and api.stamp() == stamp, "W2S3 추출 결과 거절·파일 보존 " + label)
+
+
+async def _w1bs_summaries(api):
+    stamp = api.stamp()
+    res = await api.edit({"summary_ko": "가\ud800"}, status=400)
+    check(res.get("error") == "화풍 요약에 잘못된 유니코드 문자가 있습니다." and api.stamp() == stamp,
+          "W2S2 직접 편집 요약의 서러게이트 거절·파일 보존")
+
+    sha = hashlib.sha256((api.refs / api.name).read_bytes()).hexdigest()
+    for label, value, expected in (("여러 줄", "가는\r\n먹선\n질감", "가는 먹선 질감"),
+                                   ("그림 데이터", "DATA:image/png;base64,abc", ""),
+                                   ("401자", "가" * 401, "가" * 400),
+                                   ("토큰", "먹선" + api.secret + "질감", "먹선질감"),
+                                   ("서러게이트", "가\ud800", "가"), ("문자열 아님", 17, "")):
+        doc = api.read()
+        doc["_v2_style"]["summary_ko"] = "이전 요약"
+        doc["_v2_style"]["cache"][sha]["summary_ko"] = value
+        # JSON 이스케이프로 저장해 손으로 입력한 짝 없는 서러게이트도 재현한다.
+        api.path.write_bytes(json.dumps(doc, ensure_ascii=True).encode("ascii"))
+        count = len(api.fake.calls)
+        hit = await api.describe()
+        check(hit.get("cached") is True and hit.get("forge_calls") == 0 and len(api.fake.calls) == count
+              and hit.get("summary_ko") == expected == api.read()["_v2_style"]["summary_ko"],
+              "W2S3 적중한 캐시 요약 정리·전송 0·저장 일치 " + label)
+
+
+async def _w1bs_storage_error(api):
+    from unittest import TestCase
+    from unittest.mock import call, patch
+    api.tick += 61
+    stamp = api.stamp()
+    message = "화풍을 저장하지 못했습니다 — 잠시 뒤 다시 시도해 주세요."
+    denied = PermissionError(13, "fixture write denied", str(api.path))
+    calls = len(api.fake.calls)
+    api.release.reset_mock()
+    with patch.object(api.style.store, "write_json_atomic", side_effect=denied) as writer:
+        manual = await api.edit({"style_note_en": "pencil hatching"}, status=500)
+        check(manual == {"error": message} and str(api.path) not in manual["error"] and api.stamp() == stamp,
+              "W2S5 직접 편집 쓰기 실패의 고정 문구·경로 가림·원본 보존")
+        with TestCase().assertLogs(api.style.__name__, level="INFO") as logs:
+            res = await api.describe(changes={"force": True}, status=500)
+        check(res == {"error": message} and api.stamp() == stamp and writer.call_count == 2 and len(api.fake.calls) == calls + 1,
+              "W2S5 추출 쓰기 실패의 고정 문구·원본 보존")
+        check(len(logs.records) == 1 and re.fullmatch(r"POST /style/describe io_error \d+\.\d{3}s", logs.records[0].getMessage()),
+              "W2S5 추출 쓰기 실패 로그 io_error")
+        check(api.release.call_args_list == [call((api.scope["org"], api.scope["account"]))], "W2S5 쓰기 실패 때 한도 한 번 해제")
+    retried = await api.describe(changes={"force": True})
+    check(retried.get("status") == "written" and retried["forge_calls"] == 1 and len(api.fake.calls) == calls + 2,
+          "W2S5 쓰기 실패 직후 같은 계정에서 다시 추출")
+
+
+async def _w1bs_before_commit(api):
+    from unittest.mock import call, patch
+    api.tick += 61
+    output = api.style._output_style
+    closed = threading.Event()
+    released_once = [call((api.scope["org"], api.scope["account"]))]
+
+    def close_after_output(*args):
+        pair = output(*args)
+        closed.set()
+        return pair
+
+    stamp = api.stamp()
+    calls = len(api.fake.calls)
+    api.release.reset_mock()
+    cancelled = False
+    with patch.object(api.style, "_output_style", close_after_output), patch.dict(api.reply, style_note_en="etched ink"):
+        try:
+            await api.describe(changes={"force": True}, closed=closed.is_set)
+        except asyncio.CancelledError:
+            cancelled = True
+    check(closed.is_set() and cancelled and len(api.fake.calls) == calls + 1 and api.stamp() == stamp,
+          "W2S5 출력 검사 뒤 연결이 끊기면 저장 직전 취소·원본 보존")
+    check(api.release.call_args_list == released_once, "W2S5 저장 직전 끊김에서 한도 한 번 해제")
+
+    def expire_after_output(*args):
+        pair = output(*args)
+        api.tick += 91
+        return pair
+
+    stamp = api.stamp()
+    calls = len(api.fake.calls)
+    api.release.reset_mock()
+    with patch.object(api.style, "_output_style", expire_after_output), patch.dict(api.reply, style_note_en="layered gouache"):
+        res = await api.describe(changes={"force": True})
+    check(res.get("status") == "failed" and res.get("reason") == "timeout" and res["forge_calls"] == 1
+          and len(api.fake.calls) == calls + 1 and api.stamp() == stamp, "W2S5 출력 검사 뒤 마감이면 저장 직전 timeout·원본 보존")
+    check(api.release.call_args_list == released_once, "W2S5 저장 직전 마감에서 한도 한 번 해제")
+
+    # 요청 태스크의 취소가 전송 계층의 닫힘 표시보다 먼저 도착할 수도 있다.
+    # 저장 스레드를 decide 직전에서 기다리게 해 처리기가 끝난 뒤에도 쓰기가 차단되는지 확인한다.
+    vlm = api.bd._vlm()
+    write_spec = vlm.write_spec
+    loop = asyncio.get_running_loop()
+    entered, finished = asyncio.Event(), asyncio.Event()
+    resume = threading.Event()
+
+    def paused_write(root, crop_id, decide):
+        def paused_decide(cur):
+            loop.call_soon_threadsafe(entered.set)
+            if not resume.wait(10):
+                raise AssertionError("저장 스레드 재개 대기 초과")
+            return decide(cur)
+
+        try:
+            return write_spec(root, crop_id, paused_decide)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    stamp = api.stamp()
+    api.release.reset_mock()
+    with patch.object(vlm, "write_spec", paused_write), patch.dict(api.reply, style_note_en="fine stippling"):
+        task = asyncio.create_task(api.describe(changes={"force": True}))
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        finally:
+            resume.set()
+            await asyncio.wait_for(finished.wait(), 10)
+    check(task.cancelled() and api.stamp() == stamp and api.release.call_args_list == released_once,
+          "W2S5 처리기 취소 뒤 재개한 저장 스레드의 원본 보존·한도 한 번 해제")
 
 
 async def _w1bs_races(api):
@@ -72659,6 +72820,10 @@ def wave1b_style_unit():
             await _w1bs_manual(api)
             await _w1bs_extraction(api)
             await _w1bs_races(api)
+            await _w1bs_writer_notes(api)
+            await _w1bs_summaries(api)
+            await _w1bs_storage_error(api)
+            await _w1bs_before_commit(api)
             await _w1bs_lru(api)
             await _w1bs_limit(api)
             await _w1bs_failures(api)
