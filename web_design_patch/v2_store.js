@@ -1830,23 +1830,26 @@ window.DPV2Store = (() => {
     const specReady = !!(patch && patch.meta && patch.meta.specLoaded && !patch.meta.needsApplyForSpec);
     const specImgs = (patch && patch.meta && Array.isArray(patch.meta.specImages)) ? patch.meta.specImages : [];
 
-    // 대표(role==="main") 우선 정렬 (서버 bmk_design_patch_prompt.py 와 동일 · #C97 ① pick 폴백 포함)
-    const mainFile = files.find((f) => f && f.role === "main")
-      || (rc && rc.pick ? files.find((f) => f && f.name === rc.pick) : null)
-      || files[0]
+    // 대표(role==="main") 우선 정렬 — 사라진 파일(missing:true)은 전송 목록에서 제외하고 서버 pick 을 사용한다(Codex #5 · #C97 ①)
+    const presentFiles = files.filter((f) => f && !f.missing);
+    const mainFile = presentFiles.find((f) => f.role === "main")
+      || (rc && rc.pick ? presentFiles.find((f) => f.name === rc.pick) : null)
+      || presentFiles[0]
       || null;
     const orderedFiles = mainFile
-      ? [mainFile, ...files.filter((f) => f && f !== mainFile)]
+      ? [mainFile, ...presentFiles.filter((f) => f !== mainFile)]
       : [];
     const fileByName = new Map();
-    for (const f of orderedFiles) {
+    for (const f of files) {
       if (f && f.name) fileByName.set(f.name, f);
     }
 
+    const fromSpec = !!(smart && !refPending && specReady && specImgs.length > 0);
     let sentFiles;
     let extraInputs;
     let totalInputs;
-    if (smart && !refPending && specReady && specImgs.length > 0) {
+    let isEstimated = false;
+    if (fromSpec) {
       const specRefImgs = specImgs.filter((im) => im && im.role === "ref");
       extraInputs = specImgs.filter((im) => im && im.role && im.role !== "canvas" && im.role !== "ref").length;
       sentFiles = specRefImgs.map((im) => {
@@ -1861,13 +1864,51 @@ window.DPV2Store = (() => {
       totalInputs = Math.max(1, specImgs.length);
     } else {
       // 미반영 구간(refPending 또는 /spec 미로드): S.targets[].refs 는 직전 매니페스트 스냅샷(자동 연결 포함)이므로
-      // 명시적 오버라이드로 오인하면 안 되며, self_restore 만 0장 처리하고 나머지는 대표 우선(orderedFiles) + sendAll 로 계산한다.
+      // 명시적 오버라이드로 오인하면 안 되며, self_restore · refCrop.explicit(타깃 명시 참조 · Codex #3)를 우선 반영한다.
       const targets = (patch && Array.isArray(patch.targets) && patch.targets.length)
         ? patch.targets
         : (patch && Array.isArray(patch.layoutTargets) ? patch.layoutTargets : []);
       const allSelfRestore = targets.length > 0 && targets.every((t) => t && t.mode === "self_restore");
+      const cropExplicit = (rc && Array.isArray(rc.explicit))
+        ? rc.explicit.filter((e) => e && e.crop_id === patch.id && e.file)
+        : [];
+      let explicitMatched = [];
+      if (cropExplicit.length > 0) {
+        const selKey = state.selectedTargetByCrop.get(patch.id);
+        const activeTarget = targets.find((t) => t && (t.key === selKey || t.id === selKey)) || targets[0] || null;
+        const activeTid = activeTarget && (activeTarget.tid || activeTarget.id) ? String(activeTarget.tid || activeTarget.id) : null;
+        if (activeTid) {
+          explicitMatched = cropExplicit.filter((e) => !e.tid || String(e.tid) === activeTid);
+        } else if (targets.length <= 1) {
+          explicitMatched = cropExplicit;
+        }
+        if (targets.length > 1 && explicitMatched.length !== cropExplicit.length) {
+          isEstimated = true;
+        }
+      }
       if (allSelfRestore) {
         sentFiles = [];
+      } else if (explicitMatched.length > 0) {
+        const seenNames = new Set();
+        sentFiles = [];
+        for (const e of explicitMatched) {
+          const fname = String(e.file || "");
+          if (!fname || seenNames.has(fname)) continue;
+          seenNames.add(fname);
+          const matched = fileByName.get(fname);
+          if (matched && matched.missing) continue;
+          sentFiles.push(matched ? {
+            name: matched.name,
+            role: matched.role || "aux",
+            ref_role: matched.ref_role || "design",
+            thumb_url: matched.thumb_url || "",
+          } : {
+            name: fname,
+            role: "aux",
+            ref_role: "design",
+            thumb_url: "",
+          });
+        }
       } else if (!orderedFiles.length) {
         sentFiles = [];
       } else if (sendAll) {
@@ -1908,6 +1949,8 @@ window.DPV2Store = (() => {
       orderedFiles,
       sendAll,
       sentFiles,
+      fromSpec,
+      isEstimated,
       extraInputs,
       totalInputs,
       maxInputs,
@@ -1941,6 +1984,14 @@ window.DPV2Store = (() => {
     return true;
   }
 
+  function syncRefWriteBusy() {
+    const nextBusy = activeRefWritePromises.size > 0 || pendingRefRefreshPromises.size > 0;
+    if (state.refWriteBusy !== nextBusy) {
+      state.refWriteBusy = nextBusy;
+      emit("selection");
+    }
+  }
+
   function trackRefWrite(promise) {
     refsWriteEpoch += 1;
     refsDirtyAfterWrite = true;
@@ -1949,12 +2000,10 @@ window.DPV2Store = (() => {
       refsWriteEpoch += 1;
       refsDirtyAfterWrite = true;
       activeRefWritePromises.delete(p);
-      state.refWriteBusy = activeRefWritePromises.size > 0;
-      emit("selection");
+      syncRefWriteBusy();
     });
     activeRefWritePromises.add(p);
-    state.refWriteBusy = true;
-    emit("selection");
+    syncRefWriteBusy();
     return p;
   }
 
@@ -1996,10 +2045,13 @@ window.DPV2Store = (() => {
   function refreshAfterRefWrite() {
     refsWriteEpoch += 1;
     refsDirtyAfterWrite = true;
+    // Codex #6: 후속 /refs 재조회로 최신 rev 를 받기 전까지 refWriteBusy 를 유지해 연타 시 낡은 rev 409 를 방지한다
     const p = refreshAll(true).finally(() => {
       pendingRefRefreshPromises.delete(p);
+      syncRefWriteBusy();
     });
     pendingRefRefreshPromises.add(p);
+    syncRefWriteBusy();
     return p;
   }
 

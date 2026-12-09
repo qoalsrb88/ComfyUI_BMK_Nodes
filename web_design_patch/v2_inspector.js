@@ -157,6 +157,7 @@ window.DPV2Inspector = (() => {
         roleSaved = true;
         if (roleRes && Object.prototype.hasOwnProperty.call(roleRes, "rev")) {
           rev = roleRes.rev;
+          if (Store.state.R) Store.state.R.rev = rev;
         }
       } catch (e) {
         roleErr = e;
@@ -175,7 +176,10 @@ window.DPV2Inspector = (() => {
           try {
             const r2 = await sendLinkOp(rev, { op: "set_send_all", crop_id: crop.id, send_all: true });
             if (r2 && r2.cancelled) continue;
-            if (r2 && typeof r2.rev === "number") rev = r2.rev;
+            if (r2 && typeof r2.rev === "number") {
+              rev = r2.rev;
+              if (Store.state.R) Store.state.R.rev = rev;
+            }
             autoEnabledCount += 1;
           } catch (e) {
             autoErr = e;
@@ -244,7 +248,10 @@ window.DPV2Inspector = (() => {
           if (r && r.unsupported) {
             return { unsupported: true, error: r.error, changed, err: null };
           }
-          if (r && typeof r.rev === "number") rev = r.rev;
+          if (r && typeof r.rev === "number") {
+            rev = r.rev;
+            if (Store.state.R) Store.state.R.rev = rev;
+          }
           if (p.meta) p.meta.specLoaded = false;
           changed += 1;
         }
@@ -286,6 +293,7 @@ window.DPV2Inspector = (() => {
     const doWrite = async () => {
       try {
         const r = await sendLinkOp(Store.state.R?.rev ?? null, { op: "main", crop_id: patch.id, name: fileName });
+        if (r && typeof r.rev === "number" && Store.state.R) Store.state.R.rev = r.rev;
         return { cancelled: !!(r && r.cancelled), res: r, err: null };
       } catch (e) {
         return { cancelled: false, res: null, err: e };
@@ -358,7 +366,10 @@ window.DPV2Inspector = (() => {
           }
           const r = await sendLinkOp(rev, body);
           if (r && r.cancelled) continue;
-          if (r && typeof r.rev === "number") rev = r.rev;
+          if (r && typeof r.rev === "number") {
+            rev = r.rev;
+            if (Store.state.R) Store.state.R.rev = rev;
+          }
           if (body.send_all === true) autoSendAllCount += 1;
           lastReplies.push(r);
           if (p.meta) p.meta.specLoaded = false; // 레퍼런스 구성 변경 시 /spec seen 지문이 달라짐
@@ -413,6 +424,7 @@ window.DPV2Inspector = (() => {
     const doWrite = async () => {
       try {
         const r = await sendLinkOp(Store.state.R?.rev ?? null, { op: "remove", crop_id: patch.id, name: fileName });
+        if (r && typeof r.rev === "number" && Store.state.R) Store.state.R.rev = r.rev;
         return { cancelled: !!(r && r.cancelled), res: r, err: null };
       } catch (e) {
         return { cancelled: false, res: null, err: e };
@@ -1141,8 +1153,10 @@ window.DPV2Inspector = (() => {
       } else if (sum && sum.overLimit) {
         const refCapNote = Number.isFinite(sum.maxRefs) ? ` · 참조 최대 ${sum.maxRefs}장` : "";
         bannerRows.push({
-          cls: "err",
-          text: `현재 모델 최대 ${sum.maxInputs}장(타깃 포함${refCapNote}) — ${sum.overCount}장 초과로 생성 시 차단됩니다.`,
+          cls: sum.isEstimated ? "warn" : "err",
+          text: sum.isEstimated
+            ? `현재 모델 최대 ${sum.maxInputs}장(타깃 포함${refCapNote}) — 연결 기준 ${sum.overCount}장 초과 예상 (반영 후 확정됩니다).`
+            : `현재 모델 최대 ${sum.maxInputs}장(타깃 포함${refCapNote}) — ${sum.overCount}장 초과로 생성 시 차단됩니다.`,
         });
       }
       if (!isMulti && sum && sum.noDesignWarn) {
@@ -1365,19 +1379,27 @@ window.DPV2Inspector = (() => {
             text: "연결된 레퍼런스가 없습니다. 좌측 보관함 카드를 여기로 끌어다 놓거나 [시트 오리기]를 눌러주세요.",
           }));
         } else {
-          const hasExplicitMain = files.some((x) => x && x.role === "main");
+          const hasExplicitMain = files.some((x) => x && !x.missing && x.role === "main");
           const pickName = (patch && patch.refCrop && patch.refCrop.pick) || "";
-          const hasPickInFiles = !!(pickName && files.some((x) => x && x.name === pickName));
+          const hasPickInFiles = !!(pickName && files.some((x) => x && !x.missing && x.name === pickName));
+          const sentNameSet = new Set((refSummary.sentFiles || []).map((f) => f && f.name).filter(Boolean));
+          let auxIdx = 0;
           files.forEach((rf, i) => {
             const thumb = Api.apiUrl(rf.thumb_url || "");
-            const isMain = rf.role === "main"
-              || (!hasExplicitMain && (hasPickInFiles ? rf.name === pickName : i === 0));
-            const isUnsent = smartRefs && !refSummary.sendAll && !isMain;
+            const isMissing = !!(rf && rf.missing);
+            const isMain = (!isMissing && rf.role === "main")
+              || (!hasExplicitMain && !isMissing && (hasPickInFiles ? rf.name === pickName : i === 0));
+            // Codex #4·#5: 반영 완료(/spec 기준) 및 누락 파일 포함해 실제 전송 여부(refSummary.sentFiles)를 단일 출처로 판정
+            const isUnsent = smartRefs && !sentNameSet.has(rf.name);
             const roleId = Data.normalizeRefRole(rf && rf.ref_role);
             const roleMeta = Data.refRoleInfo(roleId);
-            const subText = isMain
-              ? "대표 레퍼런스"
-              : (isUnsent ? "보조 레퍼런스 · 미전송 (대표만 전송)" : "보조 레퍼런스");
+            const subText = isMissing
+              ? `${rf.role === "main" ? "대표" : "보조"} 레퍼런스 · 파일 없음`
+              : isMain
+                ? (isUnsent ? "대표 레퍼런스 · 미전송 (스펙 지정)" : "대표 레퍼런스")
+                : (isUnsent
+                    ? (refSummary.fromSpec ? "보조 레퍼런스 · 미전송 (스펙 기준)" : "보조 레퍼런스 · 미전송 (대표만 전송)")
+                    : (refSummary.fromSpec && !refSummary.sendAll ? "보조 레퍼런스 · 스펙 지정 전송" : "보조 레퍼런스"));
             const roleBtn = smartRefs
               ? Data.el("button", {
                   type: "button",
@@ -1392,7 +1414,7 @@ window.DPV2Inspector = (() => {
                   },
                 })
               : null;
-            const promoteBtn = (smartRefs && !isMain)
+            const promoteBtn = (smartRefs && !isMain && !isMissing)
               ? Data.el("button", {
                   type: "button",
                   className: "ref-main-promote-btn",
@@ -1405,6 +1427,7 @@ window.DPV2Inspector = (() => {
                   },
                 })
               : null;
+            const roleBadgeText = isMain ? "대표 ★" : `보조 ${++auxIdx}`;
             const row = Data.el("div", { className: "attached-ref-item" + (isUnsent ? " is-unsent" : "") },
               thumb ? Data.el("img", { src: thumb, alt: "" }) : null,
               Data.el("div", { className: "attached-ref-meta" },
@@ -1412,7 +1435,7 @@ window.DPV2Inspector = (() => {
                 Data.el("small", { text: subText }),
               ),
               roleBtn,
-              Data.el("span", { className: "ref-role-badge", text: isMain ? "대표 ★" : `보조 ${i}` }),
+              Data.el("span", { className: "ref-role-badge", text: roleBadgeText }),
               promoteBtn,
               Data.el("button", {
                 type: "button", className: "row-icon-btn", title: "연결 해제",
@@ -1448,9 +1471,11 @@ window.DPV2Inspector = (() => {
           const specRefImgs = (specReady && Array.isArray(patch.meta.specImages))
             ? patch.meta.specImages.filter((im) => im && im.role === "ref")
             : [];
-          // Codex #2: refPending 동안에는 대표/순서가 바뀌어 옛 번호(@참조1)가 반영 뒤 다른 그림에 대응될 수 있으므로
-          // 이전 번호 칩의 클릭 삽입을 잠그고, 반영 후 새 /spec 을 받으면 다시 활성화한다.
-          const mentionPendingLocked = !!refSummary.refPending;
+          // Codex #2: refPending 및 레퍼런스 쓰기 진행 중(refWriteBusy / hasActiveRefWrite)에는
+          // 대표/순서가 바뀌어 옛 번호(@참조1)가 반영 뒤 다른 그림에 대응될 수 있으므로 즉시 칩 클릭 삽입을 잠근다.
+          const refWritePending = !!Store.state.refWriteBusy
+            || (typeof Store.hasActiveRefWrite === "function" && Store.hasActiveRefWrite());
+          const mentionPendingLocked = !!refSummary.refPending || refWritePending;
           specRefImgs.forEach((im, i) => {
             const labelName = im.label || "";
             const thumb = Api.apiUrl(thumbByName.get(labelName) || "");
@@ -1463,7 +1488,9 @@ window.DPV2Inspector = (() => {
               className: chipCls,
               disabled: specLocked || mentionPendingLocked,
               title: mentionPendingLocked
-                ? `${labelName} (${roleMeta.label}) — 레퍼런스 변경이 반영 대기 중입니다. [합성 적용] 또는 생성 시 새 번호가 확정된 뒤 삽입할 수 있습니다.`
+                ? (refWritePending
+                    ? `${labelName} (${roleMeta.label}) — 레퍼런스 변경을 저장·확인하는 중입니다.`
+                    : `${labelName} (${roleMeta.label}) — 레퍼런스 변경이 반영 대기 중입니다. [합성 적용] 또는 생성 시 새 번호가 확정된 뒤 삽입할 수 있습니다.`)
                 : `${labelName} (${roleMeta.label} · ${im.token || `@image${i + 2}`}) — 클릭해 지시문에 삽입`,
               dataset: { mentionTag: `@참조${i + 1}`, refRole: roleMeta.id },
               onClick: () => {
@@ -1476,12 +1503,14 @@ window.DPV2Inspector = (() => {
               Data.el("span", { className: `mention-role-tag ${roleMeta.badgeClass}`, text: roleMeta.short }),
             ));
           });
-          if (patch.meta.needsApplyForSpec || !specReady || refSummary.refPending) {
+          if (patch.meta.needsApplyForSpec || !specReady || refSummary.refPending || refWritePending) {
             mbar.append(Data.el("span", {
               className: "mention-pending-tag",
               id: "mention-pending-tag",
-              title: "레퍼런스 구성 변경이 아직 반영되지 않았습니다 — 생성·AI 작성 시 자동 반영된 뒤 새 번호가 확정됩니다",
-              text: "반영 대기",
+              title: refWritePending
+                ? "레퍼런스 변경을 저장하고 최신 구성을 확인하는 중입니다"
+                : "레퍼런스 구성 변경이 아직 반영되지 않았습니다 — 생성·AI 작성 시 자동 반영된 뒤 새 번호가 확정됩니다",
+              text: refWritePending ? "저장 중" : "반영 대기",
             }));
           }
         } else {
@@ -3668,7 +3697,9 @@ window.DPV2Inspector = (() => {
       const latest = Store.getPatch(p.id) || p;
       const rc = latest && latest.refCrop;
       if (!rc || rc.status !== "pending") return false;
-      if (Api.can("v2_smart_refs") || rc.send_all === true || (rc.manifest && rc.manifest.send_all === true)) {
+      // Codex #1: 플래그를 끈 뒤에도 이전에 send_all 로 반영된 영역(/spec 의 specSendAll)은 보조 변경 시 선행 반영
+      if (Api.can("v2_smart_refs") || rc.send_all === true
+          || (rc.manifest && rc.manifest.send_all === true) || p.meta.specSendAll === true) {
         return true;
       }
       if (p.meta.specState === "blocked") {

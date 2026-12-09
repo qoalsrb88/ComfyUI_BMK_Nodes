@@ -58,7 +58,8 @@ window.DPV2Api = (() => {
     try {
       return await postJson(rel, body, ctrl ? ctrl.signal : undefined);
     } catch (err) {
-      if (err && err.name === "AbortError") {
+      // Codex #7: 응답 헤더 수신 뒤 본문 읽기 중 타임아웃(readJson 이 AbortError 를 감싼 경우)도 signal.aborted 로 구분
+      if ((err && err.name === "AbortError") || (ctrl && ctrl.signal && ctrl.signal.aborted)) {
         throw Object.assign(new Error(timeoutMsg), { isTimeout: true });
       }
       throw err;

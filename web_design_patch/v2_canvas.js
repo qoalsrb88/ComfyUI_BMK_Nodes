@@ -808,21 +808,30 @@ window.DPV2Canvas = (() => {
           }
         }
       }
-      // 표시 순서는 반영 완료 시 /spec.images 순서 우선, 미반영 시 대표(main) 우선 정렬
-      const mainFile = files.find((f) => f && f.role === "main") || files[0] || null;
+      const refSummary = (smartRefs && typeof Store.getPatchRefSummary === "function")
+        ? Store.getPatchRefSummary(patch)
+        : null;
+      const sentNameSet = refSummary
+        ? new Set((refSummary.sentFiles || []).map((f) => f && f.name).filter(Boolean))
+        : null;
+      // 표시 순서는 반영 완료 시 /spec.images 순서 우선, 미반영 시 Store 단일 출처(missing 제외 · pick 우선) 정렬
+      const mainFile = (refSummary && refSummary.orderedFiles && refSummary.orderedFiles[0])
+        || files.find((f) => f && !f.missing && f.role === "main")
+        || files[0]
+        || null;
       const orderedFiles = smartRefs
         ? files.slice().sort((a, b) => {
-            const ra = specRankByName.has(a.name) ? specRankByName.get(a.name) : (a === mainFile ? 100 : 200);
-            const rb = specRankByName.has(b.name) ? specRankByName.get(b.name) : (b === mainFile ? 100 : 200);
+            const ra = specRankByName.has(a.name) ? specRankByName.get(a.name) : (a === mainFile ? 100 : (a.missing ? 300 : 200));
+            const rb = specRankByName.has(b.name) ? specRankByName.get(b.name) : (b === mainFile ? 100 : (b.missing ? 300 : 200));
             return ra - rb;
           })
         : files;
       orderedFiles.slice(0, 3).forEach((rf, i) => {
         const thumb = Api.apiUrl(rf.thumb_url || "");
-        const isMain = rf === mainFile;
+        const isMain = rf === mainFile && !rf.missing;
         const specRank = specRankByName.get(rf.name) || 0;
         const isUnsent = smartRefs
-          ? (useSpecRefs ? specRank === 0 : (!sendAll && !isMain))
+          ? (sentNameSet ? !sentNameSet.has(rf.name) : (useSpecRefs ? specRank === 0 : (!sendAll && !isMain)))
           : false;
         const effectiveRole = (smartRefs && specRank > 0 && specRoleByName.has(rf.name))
           ? specRoleByName.get(rf.name)
