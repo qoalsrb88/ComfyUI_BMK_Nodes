@@ -1061,6 +1061,7 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
         app[_SESSION_KEY], app[_RUNNER_KEY] = sessions, runner
         app[_LOGIN_FAILURES_KEY] = login_failures
         forge_routes = ()
+        assist_limit = None
         if accounts is not None:
             # Forge 라우트는 이 앱 전용이다. 내부 업로드 요청에도 같은 앱 설정을 전달한다.
             accounts.import_received = functools.partial(board.import_received, app=app)
@@ -1071,6 +1072,7 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
                 import bmk_design_patch_assist as assist
             for method, path, handler in assist.routes(accounts, model=config.assist_model):
                 app.router.add_route(method, path, handler)
+                assist_limit = handler.limit  # 지시문 작성과 화풍 추출이 같은 Forge 창구를 부른다 — 한도를 나눠 쓴다(D734)
             app[_FORGE_KEY] = accounts
             app.router.add_post("/api/session/token", session_token)
         for method, path, handler in forge_routes:
@@ -1093,6 +1095,14 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
             except ImportError:
                 import bmk_design_patch_home as home
             home_routes = home.routes(runner)
+        style_routes = ()
+        if config.smart_refs:
+            # 프로젝트 화풍(Wave 1 묶음 1-B) — 플래그가 꺼진 서버에는 라우트가 없다(404). Forge 계정이 없는 서버(mock)에서는 읽기·직접 편집만 된다.
+            try:
+                from . import bmk_design_patch_style as style
+            except ImportError:
+                import bmk_design_patch_style as style
+            style_routes = style.routes(accounts, limit=assist_limit, model=config.assist_model)
         app[board.DEFAULT_UI] = config.default_ui
         stack_routes = board.MASK_STACK_ROUTES if config.mask_stack else ()
         post_routes = ()
@@ -1102,7 +1112,8 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
             except ImportError:
                 import bmk_design_patch_post as post
             post_routes = post.routes(runner, accounts)
-        for method, path, handler in (*jobs_module.routes(runner), *v2.routes(), *crop_routes, *stack_routes, *post_routes, *home_routes):
+        for method, path, handler in (*jobs_module.routes(runner), *v2.routes(), *crop_routes, *stack_routes, *post_routes, *home_routes,
+                                      *style_routes):
             app.router.add_route(method, path, handler)
         app.add_routes([web.get("/", index), web.get("/api/session", session_get), web.post("/api/session", session_post),
                         web.post("/api/session/logout", logout), web.get("/api/preferences", preferences),

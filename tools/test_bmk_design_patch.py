@@ -71781,6 +71781,125 @@ def wave1a_prompt_unit():
 # ── Wave 1 묶음 1-A 끝 ────────────────────────────────────────────────
 
 
+# ══════════════════════════════════════════════════════════════════════
+# UX v2 Wave 1 묶음 1-B (STUDIO_UX_V2_SMART_REFS_SPEC §4 — 프로젝트 화풍 _v2_style · 화풍 추출 · --only 이름 = 묶음)
+#   wave1b_core_unit       감독관 — 화풍 상수 · 읽기 도우미 · 작성 창구의 부하 한도 공유 · 라우트 자리
+#   wave1b_invariant_unit  갈래 I — 화풍을 쓰지 않은 프로젝트의 바이트 불변(D747 — 구현 전 판 7015438 의 다이제스트) · 로컬판 경로의 _v2_style 보존(D749)
+#   wave1b_style_unit      갈래 S — _v2_style 저장 · GET/POST /style · POST /style/describe · GET /state 의 style_v(D728–D731 · D734 · D735 · §4.2 ①–③)
+#   wave1b_prompt_unit     갈래 P — 유효 화풍 · 작성 해시 · 작성기 글 · use_project_style · GET /spec(D732 · D733 · §4.2 ④)
+# 갈래마다 자기 묶음만 고친다(다른 갈래의 묶음·도우미는 건드리지 않는다). 도우미 이름은 _w1b<갈래 글자>_ 로 시작한다.
+# ══════════════════════════════════════════════════════════════════════
+def wave1b_core_unit():
+    """Wave 1 묶음 1-B 공용 자리(명세 D728·D729·D734) — 화풍 상수 · _v2_style 읽기 도우미 · style_v · 작성 창구의 부하 한도 공유 ·
+    플래그가 꺼진 앱에는 화풍 라우트가 없음. --quick 포함."""
+    section("Wave 1 묶음 1-B — 공용 자리 (wave1b_core_unit)")
+    from tempfile import mkdtemp
+
+    dp = _dp_package()
+    bd = dp.board
+    assist = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_assist")
+    srv = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_server")
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="wave1b_core_", dir=OUT_ROOT.resolve()))
+
+    check((P.V2_STYLE_KEY, P.STYLE_EXTRACTOR, P.STYLE_NOTE_MAX, P.STYLE_CACHE_MAX) == ("_v2_style", "dp-style/1", 240, 16), "W2C1 화풍 상수")
+    on = {"active": True, "style_note_en": "  thin ink linework, soft cel shading  ", "summary_ko": "가는 먹선", "source": "vlm",
+          "ref_file": "s.png", "ref_sha": "a" * 64, "extractor": "dp-style/1", "written_at": "2026-12-09T00:00:00+00:00", "cache": {}}
+    check([P.v2_style_of(x) for x in (None, {}, [], "x", {"_v2_style": None}, {"_v2_style": "x"}, {"_v2_style": []})] == [None] * 7,
+          "W2C1 v2_style_of — 파일이 없거나 꼴이 달라도 None")
+    check(P.v2_style_of({"style_note": "m3", "_v2_style": on}) is on, "W2C1 v2_style_of — 객체 그대로")
+    check(P.project_style_note({"_v2_style": on}) == "thin ink linework, soft cel shading", "W2C1 켜진 화풍의 글(앞뒤 공백 뗌)")
+    off = [{"style_note": "m3 only"}, {"_v2_style": dict(on, active=False)}, {"_v2_style": dict(on, active=1)},
+           {"_v2_style": dict(on, active="true")}, {"_v2_style": dict(on, style_note_en="")}, {"_v2_style": dict(on, style_note_en="   ")},
+           {"_v2_style": dict(on, style_note_en=None)}, {"_v2_style": dict(on, style_note_en=["x"])},
+           {"_v2_style": dict(on, style_note_en="a\nb")}, {"_v2_style": dict(on, style_note_en="a\rb")},
+           {"_v2_style": dict(on, style_note_en="x" * 241)}, {"_v2_style": {"style_note_en": "x"}}, None, {}]
+    check([P.project_style_note(x) for x in off] == [None] * len(off), "W2C1 꺼짐·없음·꼴이 틀린 화풍은 None(최상위 style_note 는 보지 않음)")
+    check(P.project_style_note({"_v2_style": dict(on, style_note_en="x" * 240)}) == "x" * 240, "W2C1 240자까지")
+
+    v = P.style_v({"_v2_style": on})
+    check(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{12}", v) is not None, f"W2C2 style_v 는 12자 지문: {v!r}")
+    check([P.style_v(x) for x in (None, {}, {"style_note": "m3"}, {"_v2_style": None})] == [None] * 4, "W2C2 _v2_style 이 없으면 None")
+    same = [{"_v2_style": dict(on, cache={"b" * 64: {"style_note_en": "x"}})}, {"style_note": "m3", "_draft": {"k": 1}, "_v2_style": on},
+            {"_v2_style": dict(reversed(list(on.items())))}]
+    check(all(P.style_v(x) == v for x in same), "W2C2 캐시·같은 파일의 다른 키·키 순서로는 그대로")
+    changed = [dict(on, active=False), dict(on, style_note_en="other"), dict(on, summary_ko="다른 요약"), dict(on, source="manual"),
+               dict(on, ref_file="t.png"), dict(on, written_at="2026-12-09T00:00:01+00:00")]
+    got = {P.style_v({"_v2_style": x}) for x in changed}
+    check(len(got) == len(changed) and v not in got, "W2C2 켬·글·요약·출처·시각이 바뀌면 달라짐")
+    check(P.style_v({"_v2_style": {}}) is not None, "W2C2 빈 _v2_style 도 「있음」")
+
+    # D734: 같은 limiter 를 받은 라우트끼리 계정 동시 1 · 전역 동시 · 분당 한도를 나눠 쓴다
+    now = [0.0]
+    reserve, release = assist.limiter(per_minute=3, global_slots=2, clock=lambda: now[0])
+    check(reserve(("o", "a")) is None, "W2C3 첫 예약")
+    try:
+        reserve(("o", "a"))
+        check(False, "W2C3 같은 계정의 둘째 예약은 거절")
+    except bd._Reject as exc:
+        check(exc.status == 409 and exc.extra == {"reason": "busy"}, "W2C3 같은 계정의 둘째 예약 = 409 busy")
+    check(reserve(("o", "b")) is None, "W2C3 다른 계정은 전역 자리 안에서 예약")
+    try:
+        reserve(("o", "c"))
+        check(False, "W2C3 전역 동시 한도")
+    except bd._Reject as exc:
+        check(exc.extra == {"reason": "busy"}, "W2C3 전역 동시 한도 = 409 busy")
+    release(("o", "a"))
+    release(("o", "b"))
+    check(reserve(("o", "a")) is None, "W2C3 놓은 뒤 다시 예약")
+    release(("o", "a"))
+    check(reserve(("o", "a")) is None, "W2C3 분당 셋째")
+    release(("o", "a"))
+    check(reserve(("o", "a")) == 60, "W2C3 분당 한도 = 다시 시도까지의 초(자리를 잡지 않음)")
+    now[0] = 60.5
+    check(reserve(("o", "a")) is None, "W2C3 1분이 지나면 다시 예약")
+    release(("o", "a"))
+    first, second = (assist.routes(object(), per_minute=1, clock=lambda: now[0])[0][2].limit for _ in range(2))
+    check(first[0](("o", "a")) is None and second[0](("o", "a")) is None, "W2C3 작성 라우트마다 자기 한도(처리기의 limit) — 앱끼리 섞이지 않음")
+    first[1](("o", "a"))
+    check(first[0](("o", "a")) == 60, "W2C3 처리기의 limit 은 그 라우트의 인자(분당 한도·시계)로 만든 것")
+
+    def style_paths(flag):
+        app = srv.make_app(srv.ServerConfig(str(out / f"data_{int(flag)}"), dev_handoff=True, smart_refs=flag))
+        return sorted(r.resource.canonical for r in app.router.routes() if r.resource is not None and "/style" in r.resource.canonical)
+
+    old_mode = os.environ.get(bd.SERVER_ENV)
+    try:
+        check(style_paths(False) == [], "W2C4 플래그가 꺼진 앱에는 화풍 라우트가 없다(404)")
+    finally:
+        bd.set_server_mode(old_mode == "1")
+
+
+# ── 갈래 I ────────────────────────────────────────────────────────────
+# (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 I 의 자리: 기준 다이제스트 상수 · 도우미 _w1bi_* · wave1b_invariant_unit)
+# ──────────────────────────────────────────────────────────────────────
+def wave1b_invariant_unit():
+    """Wave 1 묶음 1-B 불변(명세 D747·D749) — 구현 전 판의 다이제스트를 박아 둔 시험이다(갈래 S·P 의 완료 조건 · 갈래 S·P 는 이 묶음을
+    고치지 않는다). --quick 포함."""
+    section("Wave 1 묶음 1-B — 화풍을 쓰지 않은 프로젝트의 불변 (wave1b_invariant_unit)")
+
+
+# ── 갈래 S ────────────────────────────────────────────────────────────
+# (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 S 의 자리: 도우미 _w1bs_* · wave1b_style_unit)
+# ──────────────────────────────────────────────────────────────────────
+def wave1b_style_unit():
+    """Wave 1 묶음 1-B 갈래 S(명세 D728–D731·D734·D735 · §4.2 ①–③) — _v2_style 저장 꼴 · GET /style · POST /style(직접 편집·끄기) ·
+    POST /style/describe(캐시·추출·출력 검증·한도 공유) · 잠금 안의 seen 재확인 · GET /state 의 style_v. --quick 포함."""
+    section("Wave 1 묶음 1-B — 프로젝트 화풍 저장·라우트 (wave1b_style_unit)")
+
+
+# ── 갈래 P ────────────────────────────────────────────────────────────
+# (이 줄 아래 ~ 묶음 끝 표지 위 = 갈래 P 의 자리: 도우미 _w1bp_* · wave1b_prompt_unit)
+# ──────────────────────────────────────────────────────────────────────
+def wave1b_prompt_unit():
+    """Wave 1 묶음 1-B 갈래 P(명세 D732·D733 · §4.2 ④) — 유효 화풍의 우선순위 · 작성 해시의 조건부 재료 · 작성기 글의 화풍 줄 ·
+    use_project_style · GET /spec 의 조건부 키 · 반영(Prepare)·패치별 모델 판정과의 일치. --quick 포함."""
+    section("Wave 1 묶음 1-B — 화풍의 프롬프트 적용 (wave1b_prompt_unit)")
+
+
+# ── Wave 1 묶음 1-B 끝 ────────────────────────────────────────────────
+
+
 def forge_models_unit():
     """Forge 2단계 공용 — 모델 표(bmk_design_patch_models)·생성 조건 키의 선택 재료 opts·응답 정본의 모델 절. 명세
     _proto/STUDIO_FORGE_MODELS_SPEC.md §3.1–§3.3. --quick 포함."""
@@ -83203,6 +83322,14 @@ if __name__ == "__main__":
         wave1a_refs_unit()
     if want("wave1a_prompt_unit"):
         wave1a_prompt_unit()
+    if want("wave1b_core_unit"):
+        wave1b_core_unit()
+    if want("wave1b_invariant_unit"):
+        wave1b_invariant_unit()
+    if want("wave1b_style_unit"):
+        wave1b_style_unit()
+    if want("wave1b_prompt_unit"):
+        wave1b_prompt_unit()
     if want("ux_v2c_post_pixels_unit"):
         ux_v2c_post_pixels_unit()
     if want("ux_v2c_post_unit"):

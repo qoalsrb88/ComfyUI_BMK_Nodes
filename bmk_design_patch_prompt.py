@@ -779,6 +779,12 @@ BODY_HEAD = "Request:"
 ASSIST_VERSION = "dp-assist/1"   # 입력 해시의 판(재료를 바꾸면 올린다 — 저장된 작성본이 모두 '낡음'이 된다)
 INSTRUCTION_MAX = 2000
 BODY_MAX = 4000
+# 프로젝트 화풍(Wave 1 묶음 1-B — D728): specs/_project.json 의 _v2_style 객체. 같은 파일의 최상위 style_note(로컬판 Spec Draft 의 값)는
+# 서버 쪽이 읽지도 쓰지도 않는다 — 두 값이 서로를 덮거나 무효로 만들지 않게 키를 나눴다.
+V2_STYLE_KEY = "_v2_style"
+STYLE_EXTRACTOR = "dp-style/1"   # 화풍 추출의 지시·출력 규칙의 판(캐시 키의 한쪽 — 바꾸면 저장된 캐시가 모두 빗나간다)
+STYLE_NOTE_MAX = 240
+STYLE_CACHE_MAX = 16             # _v2_style.cache 에 남기는 추출 결과 수(가장 오래 안 쓴 것부터 버린다)
 _TARGET_HEADS = ("Target:", "Targets (change only these):")
 _BODY_TOKEN = re.compile(r"@image(\d+)")
 _BODY_MENTION = re.compile(r"(?i)@?\s*\bimages?\s*#?\s*\d+")   # 그림 번호로 읽힐 수 있는 모든 표기 — @image1 꼴만 받는다
@@ -858,6 +864,39 @@ def v2_of(overrides) -> dict | None:
             return {"invalid": "스펙의 _v2.prompt 값이 잘못되었습니다"}
         prompt = copy.deepcopy(prompt)
     return {"purpose": purpose, "user_instruction_ko": instruction, "ai_auto": ai_auto, "prompt": prompt}
+
+
+def v2_style_of(project) -> dict | None:
+    """specs/_project.json 을 읽은 값에서 _v2_style 객체만 — 파일이 없거나(None·{}) 그 키가 객체가 아니면 None. 사본이 아니다(고치지 말 것)."""
+    value = project.get(V2_STYLE_KEY) if isinstance(project, dict) else None
+    return value if isinstance(value, dict) else None
+
+
+def project_style_note(project) -> str | None:
+    """켜진 프로젝트 화풍의 영문 글(D732 의 둘째 순위 재료). active 가 true 이고 style_note_en 이 한 줄 · STYLE_NOTE_MAX 자 이내의 비지 않은
+    문자열일 때만 그 글(앞뒤 공백을 뗀 것), 그 밖(없음·꺼짐·꼴이 틀림)은 None — 손으로 고친 파일의 틀린 값은 「화풍 없음」으로 본다(작업을 막지 않는다)."""
+    style = v2_style_of(project)
+    if style is None or style.get("active") is not True:
+        return None
+    text = style.get("style_note_en")
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if not text or len(text) > STYLE_NOTE_MAX or "\n" in text or "\r" in text:
+        return None
+    return text
+
+
+def style_v(project) -> str | None:
+    """GET /state 의 style_v(D729). _v2_style 이 없으면 None, 있으면 cache 를 뺀 내용의 짧은 지문 — 화면에 보이는 값(켬·글·요약·출처)이 바뀔 때만
+    달라진다(같은 파일의 다른 키나 캐시만 바뀐 것으로는 그대로)."""
+    style = v2_style_of(project)
+    if style is None:
+        return None
+    import hashlib
+    import json
+    material = {k: v for k, v in style.items() if k != "cache"}
+    return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
 
 
 def v2_update(overrides, *, purpose=None, user_instruction_ko=None, ai_auto=None, prompt=...) -> dict:
