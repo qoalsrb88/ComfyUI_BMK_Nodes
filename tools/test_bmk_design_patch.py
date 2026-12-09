@@ -3940,16 +3940,22 @@ def m2_store_unit():
         # 본체가 퇴역 모델을 badge 에서 빼도(v0.47 계열 — gpt-image-1.5) store 의 행은 옛 기록의 견적용으로 남긴다:
         # badge 에 있는 모델은 값이 모두 같아야 하고, store 에만 있는 모델은 아래 퇴역 목록 안이어야 한다.
         # badge 가 그 모델을 아직 들고 있는 본체(v0.45 계열)에서는 예전처럼 전체가 같아야 한다.
-        retired = {"gpt-image-1.5"}
+        # 퇴역 모델의 행은 badge 가 마지막으로 보여 준 값으로 여기에 고정한다(대조할 badge 가 없어진 뒤에도 값이 바뀌면 잡는다).
+        retired = {"gpt-image-1.5": {"ranges": {"low": [0.009, 0.02], "medium": [0.034, 0.062], "high": [0.133, 0.22]},
+                                     "perImage": [0.0016, 0.0016]}}
+        mine = {"ranges": plain(store._PRICE_RANGES), "perImage": plain(store._PRICE_PER_INPUT_IMAGE)}
+        only_mine = {key: set(mine[key]) - set(tb[key]) for key in mine}
 
-        def vs_badge(table, key):
-            mine = plain(table)
-            only_mine = set(mine) - set(tb[key])
-            return {k: v for k, v in mine.items() if k not in only_mine} == tb[key] and only_mine <= retired
+        def vs_badge(key):
+            return {k: v for k, v in mine[key].items() if k not in only_mine[key]} == tb[key] and only_mine[key] <= set(retired)
 
-        check(vs_badge(store._PRICE_RANGES, "ranges"), "ranges 표 = badge(store 에만 있는 것은 퇴역 모델뿐)")
+        check(vs_badge("ranges"), "ranges 표 = badge(store 에만 있는 것은 퇴역 모델뿐)")
         check(plain(store._PRICE_PRESETS) == tb["presets"], "presets 표 = badge")
-        check(vs_badge(store._PRICE_PER_INPUT_IMAGE, "perImage"), "입력 이미지당 표 = badge(store 에만 있는 것은 퇴역 모델뿐)")
+        check(vs_badge("perImage"), "입력 이미지당 표 = badge(store 에만 있는 것은 퇴역 모델뿐)")
+        check(only_mine["ranges"] == only_mine["perImage"] and set(tb["ranges"]) == set(tb["perImage"]),
+              f"퇴역 모델은 두 표에서 함께 빠짐 {only_mine}")
+        check(all(mine[key].get(m) == row[key] for m, row in retired.items() for key in mine),
+              "퇴역 모델의 행 = 고정한 마지막 badge 값")
         check(store._PRICE_FAMILY == tb["family"] and len(tb["family"]) == 4, f"모델 가족(2.5·2.6 flare/sunburst) = badge {tb['family']}")
         n_ok = n_all = 0
         legacy_sizes = ["1024x1024", "1024x1536", "1536x1024"]
@@ -12509,8 +12515,11 @@ def vlm_node_unit():
                 x, e, _t, s = q()
                 check(s == "ok" and "2" in x and e.get("pending") == 3 and e.get("backend") == "vlm_mock",
                       f"{T} 드라이런 실행, 대기 3(크롭 2 + 화풍) {x} {e.get('pending')}")
+                h_dry = e.get("pending_hash")
                 x, e, _t, s = q()
                 check(x == [], f"{T} 같은 큐 = 캐시(실행 없음) {x}")
+                check(s == "ok" and e.get("pending") == 3 and h_dry and e.get("pending_hash") == h_dry,
+                      f"{T} 캐시된 큐의 결과에도 Draft 출력이 그대로(대기 3·같은 해시) {s} {e.get('pending')}")
                 # (b1) 승인 실행이 폴링 중 인터럽트 → 스펙을 쓰기 전에 끊김 → approve 비운 큐 = 바로 앞 드라이런과 같은 서명
                 #      (fail_plan 은 create 에서만 소비 — 파일을 그대로 둬 mock 스위치 지문이 바뀌지 않게)
                 mock_on(fail_plan={c0: ["interrupt_poll"]})
