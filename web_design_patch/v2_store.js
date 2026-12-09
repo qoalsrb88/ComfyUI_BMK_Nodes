@@ -47,6 +47,9 @@ window.DPV2Store = (() => {
     plan: null,      // GET /pipeline/plan
     planBusyRetry: false, // 직전 GET /pipeline/plan 이 busy/오류 여서 자동 재조회가 필요함
     planBusyRetryCount: 0, // BL-53 ①: 연속 자동 재조회 횟수 (MAX_PLAN_BUSY_RETRIES 상한)
+    planBusyRetryExhausted: false, // BL-55 ①: 자동 재조회 상한 도달 → 수동 [계획 다시 읽기] 표지 노출
+    planBusyRetryError: "", // BL-55 ①: 최근 계획 조회 지연/오류 메시지
+    planReloadBusy: false, // BL-55 ①: 수동 [계획 다시 읽기] 진행 중
     progress: null,  // GET /pipeline/progress
     seams: null,     // GET /seams
     seamsByCrop: new Map(),
@@ -1827,8 +1830,11 @@ window.DPV2Store = (() => {
     const specReady = !!(patch && patch.meta && patch.meta.specLoaded && !patch.meta.needsApplyForSpec);
     const specImgs = (patch && patch.meta && Array.isArray(patch.meta.specImages)) ? patch.meta.specImages : [];
 
-    // 대표(role==="main") 우선 정렬 (서버 bmk_design_patch_prompt.py 와 동일)
-    const mainFile = files.find((f) => f && f.role === "main") || files[0] || null;
+    // 대표(role==="main") 우선 정렬 (서버 bmk_design_patch_prompt.py 와 동일 · #C97 ① pick 폴백 포함)
+    const mainFile = files.find((f) => f && f.role === "main")
+      || (rc && rc.pick ? files.find((f) => f && f.name === rc.pick) : null)
+      || files[0]
+      || null;
     const orderedFiles = mainFile
       ? [mainFile, ...files.filter((f) => f && f !== mainFile)]
       : [];
@@ -2661,6 +2667,8 @@ window.DPV2Store = (() => {
   function resetPlanBusyRetry() {
     state.planBusyRetry = false;
     state.planBusyRetryCount = 0;
+    state.planBusyRetryExhausted = false;
+    state.planBusyRetryError = "";
   }
 
   function syncPlanRoot() {
@@ -2670,6 +2678,7 @@ window.DPV2Store = (() => {
       lastPlanRoot = curRoot;
       planLoadSeq += 1;
       planInFlight = null;
+      state.planReloadBusy = false;
       resetPlanBusyRetry();
       if (hadPrevRoot) {
         state.S = null;
@@ -2701,6 +2710,7 @@ window.DPV2Store = (() => {
     const mySeq = ++planLoadSeq;
     if (opts.resetRetry) {
       state.planBusyRetryCount = 0;
+      state.planBusyRetryExhausted = false;
     } else if (fromAutoRetry || opts.countRetry) {
       state.planBusyRetryCount += 1;
     }
@@ -2728,7 +2738,9 @@ window.DPV2Store = (() => {
         errMsg = (err && err.message) || "계획 조회 실패";
       }
       state.planBusyRetry = true;
-      return { ok: false, busy, error: errMsg };
+      state.planBusyRetryError = errMsg;
+      state.planBusyRetryExhausted = (state.planBusyRetryCount >= MAX_PLAN_BUSY_RETRIES);
+      return { ok: false, busy, error: errMsg, exhausted: state.planBusyRetryExhausted };
     })();
     const slot = { reqRoot, seq: mySeq, manual: !fromAutoRetry, promise: runFetch };
     planInFlight = slot;
@@ -2745,6 +2757,7 @@ window.DPV2Store = (() => {
     const reqRoot = state.root;
     if (opts.resetRetry !== false) {
       state.planBusyRetryCount = 0;
+      state.planBusyRetryExhausted = false;
     }
     let pipeOk = false;
     try {
@@ -2923,19 +2936,22 @@ window.DPV2Store = (() => {
                 statusChanged = true;
                 if (runningChanged && !prev.running) {
                   state.planBusyRetryCount = 0;
+                  state.planBusyRetryExhausted = false;
                 }
               }
             }
           }
-          // BL-46 · BL-53 ①②: 실행 종료 시 전체(pipeline·plan·progress) 1회 재조회,
-          // 직전 계획 조회 실패/busy 시에는 pipeline/plan 단독만 최대 MAX_PLAN_BUSY_RETRIES 회 재조회 후 정지
+          // BL-46 · BL-53 ①② · BL-55 ①: 실행 종료 시 전체(pipeline·plan·progress) 1회 재조회,
+          // 직전 계획 조회 실패/busy 시에는 pipeline/plan 단독만 최대 MAX_PLAN_BUSY_RETRIES 회 재조회 후 정지하고 표지 노출
           if (!planAttemptedInTick && runningChanged && !prev.running) {
             state.planBusyRetryCount = 0;
+            state.planBusyRetryExhausted = false;
             await loadPipelineAndPlan({ resetRetry: false });
             statusChanged = true;
           } else if (!planAttemptedInTick && state.planBusyRetry && !prev.running && state.planBusyRetryCount < MAX_PLAN_BUSY_RETRIES) {
+            const prevExhausted = !!state.planBusyRetryExhausted;
             const planRes = await loadPlanOnly({ fromAutoRetry: true });
-            if (planRes.ok) {
+            if (planRes.ok || !!state.planBusyRetryExhausted !== prevExhausted) {
               statusChanged = true;
             }
           }

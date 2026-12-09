@@ -287,6 +287,18 @@
         </nav>
 
         <div class="inspector-body">
+          <!-- BL-55 ①: 계획 자동 재조회 3회 상한 도달 시 수동 회복 표지 (지시·모델 / 후보 비교 탭 최상단) -->
+          <div class="card-block plan-retry-banner hidden" id="plan-retry-banner" role="status" aria-live="polite">
+            <div class="plan-retry-head">
+              <div class="plan-retry-title-wrap">
+                <span class="plan-retry-dot" aria-hidden="true"></span>
+                <strong id="plan-retry-title">생성 계획 확인 지연</strong>
+              </div>
+              <button type="button" class="mini-btn warn-outline" id="btn-reload-plan" title="서버에서 최신 생성 계획을 지금 다시 불러옵니다 (무료)">계획 다시 읽기</button>
+            </div>
+            <div class="plan-retry-sub" id="plan-retry-sub">자동 재조회를 멈췄습니다. 최신 실패 안내나 준비 상태를 확인하려면 다시 읽어 주세요.</div>
+          </div>
+
           <!-- BL-46 (#C89): 생성 실패 까닭 · 1회성 다시 보내기 (지시·모델 / 후보 비교 탭 최상단) -->
           <div class="card-block run-failure-card hidden" id="run-failure-card" role="region" aria-label="생성 실패 안내">
             <div class="run-failure-head">

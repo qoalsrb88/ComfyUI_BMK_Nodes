@@ -334,6 +334,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .mini-btn.accent-outline:hover:not(:disabled) { background: var(--accent-soft); }
 .mini-btn.danger-outline { border-color: rgba(239, 68, 68, 0.42); color: var(--err); background: transparent; }
 .mini-btn.danger-outline:hover:not(:disabled) { background: var(--err-soft); }
+.mini-btn.warn-outline { border-color: rgba(245, 158, 11, 0.48); color: var(--warn); background: transparent; }
+.mini-btn.warn-outline:hover:not(:disabled) { background: var(--warn-soft); }
 .mini-btn.on { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
 
 .text-link-btn {
@@ -1912,6 +1914,44 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+/* BL-55 ①: 계획 자동 재조회 상한 도달 시 수동 회복 표지 */
+.plan-retry-banner {
+  border-color: rgba(245, 158, 11, 0.48);
+  background: var(--warn-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.plan-retry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.plan-retry-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--warn);
+  font-size: 12px;
+}
+.plan-retry-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  flex-shrink: 0;
+}
+.plan-retry-sub {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
 }
 .fb-mini-btn.ratio-warn {
   border-color: rgba(245, 158, 11, 0.65);

@@ -922,6 +922,64 @@ window.DPV2Inspector = (() => {
     );
   }
 
+  // BL-55 ①: 계획 자동 재조회 3회 상한 도달 시 비차단 회복 표지 및 [계획 다시 읽기]
+  function renderPlanRetryBanner() {
+    const banner = $("plan-retry-banner");
+    if (!banner) return;
+    const activeTab = Store.state.rightTab || "instruct";
+    const visible = activeTab !== "retouch"
+      && !!(Store.state.planBusyRetryExhausted || Store.state.planReloadBusy);
+    banner.classList.toggle("hidden", !visible);
+    if (!visible) return;
+    const subEl = $("plan-retry-sub");
+    if (subEl) {
+      const errTxt = (Store.state.planBusyRetryError || "").trim();
+      subEl.textContent = "자동 재조회를 멈췄습니다. 최신 실패 안내나 준비 상태를 확인하려면 다시 읽어 주세요.";
+      subEl.title = errTxt ? `최근 응답: ${errTxt}` : "";
+    }
+    const btn = $("btn-reload-plan");
+    if (btn) {
+      btn.disabled = !!(Store.state.planReloadBusy || Store.state.runFlowBusy);
+      btn.textContent = Store.state.planReloadBusy ? "다시 읽는 중…" : "계획 다시 읽기";
+    }
+  }
+
+  async function reloadPlanManually() {
+    if (Store.state.planReloadBusy || Store.state.runFlowBusy) {
+      return { ok: false, reason: "busy" };
+    }
+    const reqRoot = Store.state.root || "";
+    Store.state.planReloadBusy = true;
+    renderPlanRetryBanner();
+    let res = null;
+    try {
+      res = typeof Store.loadPlanOnly === "function"
+        ? await Store.loadPlanOnly({ resetRetry: true })
+        : await Store.loadPipelineAndPlan({ resetRetry: true }).then((r) => ({
+            ok: !!(r && r.planOk),
+            busy: !!(r && r.planRes && r.planRes.busy),
+            error: (r && r.planRes && r.planRes.error) || "",
+          }));
+    } finally {
+      Store.state.planReloadBusy = false;
+    }
+    if ((Store.state.root || "") !== reqRoot) {
+      renderPlanRetryBanner();
+      return res || { ok: false, superseded: true };
+    }
+    if (res && res.ok) {
+      Store.emit("state");
+      Store.toast("최신 생성 계획을 불러왔습니다.", "ok");
+    } else if (!res || !res.superseded) {
+      Store.emit("state");
+      const reason = (res && res.error) ? ` (${res.error})` : "";
+      Store.toast(`생성 계획 확인이 계속 지연되고 있습니다${reason} — 잠시 동안 자동으로 다시 확인합니다.`, "err");
+    } else {
+      renderPlanRetryBanner();
+    }
+    return res || { ok: false, error: "계획 조회 실패" };
+  }
+
   function renderRunFailureCard(selList) {
     const card = $("run-failure-card");
     if (!card) return;
@@ -1105,6 +1163,7 @@ window.DPV2Inspector = (() => {
     const patch = Store.primaryPatch();
     const selList = Store.selectedPatches();
     const isMulti = selList.length > 1;
+    renderPlanRetryBanner();
     renderRunFailureCard(selList);
 
     // 탭 배지
@@ -1306,9 +1365,13 @@ window.DPV2Inspector = (() => {
             text: "연결된 레퍼런스가 없습니다. 좌측 보관함 카드를 여기로 끌어다 놓거나 [시트 오리기]를 눌러주세요.",
           }));
         } else {
+          const hasExplicitMain = files.some((x) => x && x.role === "main");
+          const pickName = (patch && patch.refCrop && patch.refCrop.pick) || "";
+          const hasPickInFiles = !!(pickName && files.some((x) => x && x.name === pickName));
           files.forEach((rf, i) => {
             const thumb = Api.apiUrl(rf.thumb_url || "");
-            const isMain = rf.role === "main" || (i === 0 && !files.some((x) => x && x.role === "main"));
+            const isMain = rf.role === "main"
+              || (!hasExplicitMain && (hasPickInFiles ? rf.name === pickName : i === 0));
             const isUnsent = smartRefs && !refSummary.sendAll && !isMain;
             const roleId = Data.normalizeRefRole(rf && rf.ref_role);
             const roleMeta = Data.refRoleInfo(roleId);
@@ -5091,6 +5154,8 @@ window.DPV2Inspector = (() => {
     // 실행 도크 버튼
     const btnRun = $("btn-run-selected");
     if (btnRun) btnRun.addEventListener("click", () => runSelectedGeneration(false));
+    const btnReloadPlan = $("btn-reload-plan");
+    if (btnReloadPlan) btnReloadPlan.addEventListener("click", () => reloadPlanManually());
     const btnRetryFailed = $("btn-retry-failed");
     if (btnRetryFailed) btnRetryFailed.addEventListener("click", () => {
       const failedTargets = Store.selectedPatches().filter((p) => (
@@ -5182,6 +5247,8 @@ window.DPV2Inspector = (() => {
     renderPatchList,
     renderRefVault,
     renderRefLimitBanner,
+    renderPlanRetryBanner,
+    reloadPlanManually,
     renderRunFailureCard,
     renderInspector,
     renderRunDock,
