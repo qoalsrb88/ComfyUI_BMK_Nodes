@@ -916,5 +916,74 @@
       "error": "다른 프로젝트(보관함 포함)가 이 이름을 표시 이름으로 쓰고 있습니다 — 다른 이름을 써 주세요",
       "reason": "name_taken"
     }
+  },
+  "style_empty": {
+    "method": "GET",
+    "path": "{API}/style?root=0123456789ab",
+    "response": {
+      "ok": true,
+      "seen": "null",
+      "active": false,
+      "style_note_en": "",
+      "summary_ko": "",
+      "source": null,
+      "ref_file": null,
+      "stale_ref": false,
+      "written_at": null
+    }
+  },
+  "style_edit": {
+    "method": "POST",
+    "path": "{API}/style",
+    "request": {
+      "root": "0123456789ab",
+      "seen": "null",
+      "style_note_en": "thin ink lines, soft cel shading",
+      "summary_ko": "가는 먹선과 부드러운 셀 명암입니다."
+    },
+    "response": {
+      "ok": true,
+      "seen": "[1796285700000000000, 307]",
+      "active": true,
+      "style_note_en": "thin ink lines, soft cel shading",
+      "summary_ko": "가는 먹선과 부드러운 셀 명암입니다.",
+      "source": "manual",
+      "ref_file": null,
+      "stale_ref": false,
+      "written_at": "2026-12-03T08:15:00+00:00"
+    }
+  },
+  "style_describe": {
+    "method": "POST",
+    "path": "{API}/style/describe",
+    "request": {
+      "root": "0123456789ab",
+      "seen": "[1796285700000000000, 307]",
+      "ref_file": "ref_style_sample.png"
+    },
+    "response": {
+      "ok": true,
+      "seen": "[1796285710000000000, 709]",
+      "active": true,
+      "style_note_en": "thin crisp dark ink linework, matte fabric texture",
+      "summary_ko": "가는 먹선과 매트한 천 질감입니다.",
+      "source": "vlm",
+      "ref_file": "ref_style_sample.png",
+      "stale_ref": false,
+      "written_at": "2026-12-03T08:15:10+00:00",
+      "status": "written",
+      "cached": false,
+      "forge_calls": 1
+    }
+  },
+  "state_style_v": {
+    "_comment": "smart_refs가 켜진 앱에서 직접 편집 직후의 /state 응답 중 관련 필드. 전체 응답과 unchanged 응답에 같은 지문이 들어간다.",
+    "method": "GET",
+    "path": "{API}/state?root=0123456789ab&since_rev=1",
+    "response": {
+      "unchanged": true,
+      "rev": 1,
+      "style_v": "b8dabdf7de6a"
+    }
   }
 }
