@@ -50,6 +50,11 @@ _TIMEOUT = "화풍 추출 시간이 초과되었습니다."
 _LOGGER = logging.getLogger(__name__)
 
 
+class _SaveError(board._Reject):
+    def __init__(self):
+        super().__init__(500, "화풍을 저장하지 못했습니다 — 잠시 뒤 다시 시도해 주세요.")
+
+
 def _note(value, token, *, empty_ok=False):
     if not isinstance(value, str):
         raise ValueError("화풍 글은 문자열이어야 합니다")
@@ -57,6 +62,10 @@ def _note(value, token, *, empty_ok=False):
     problem = dprompt.text_problem(text, dprompt.STYLE_NOTE_MAX, "화풍 글", empty_ok=empty_ok)
     if problem:
         raise ValueError(problem)
+    if dprompt._INVISIBLE.search(text):
+        raise ValueError("화풍 글에 보이지 않는 서식 문자가 있습니다 — 빼고 적어 주세요")
+    if dprompt._WIDE.search(text):
+        raise ValueError("화풍 글에 전각 문자가 있습니다 — 반각 영문·숫자·문장 부호로 적어 주세요")
     if any(unicodedata.category(c) in ("Cc", "Cs") for c in text):
         raise ValueError("화풍 글에 줄바꿈·제어 문자 또는 잘못된 유니코드 문자가 있습니다")
     if assist._hangul(text):
@@ -64,6 +73,13 @@ def _note(value, token, *, empty_ok=False):
     if (token and token in text) or "data:image/" in text.lower() or re.search(r"(?:^|\s)/[^\s/]+/", text):
         raise ValueError("화풍 글에 비공개 데이터가 있습니다")
     return text
+
+
+def _display_summary(value, token):
+    if not isinstance(value, str) or "data:image/" in value.lower():
+        return ""
+    # display가 서러게이트를 포함한 제어·서식 문자를 지우기 전에 줄 경계를 공백으로 보존한다.
+    return forge.display(" ".join(value.splitlines()), token, size=400)
 
 
 def _output_style(text, token):
@@ -74,10 +90,7 @@ def _output_style(text, token):
     if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in ("style_note_en", "summary_ko")):
         raise ValueError("화풍 추출 결과에 style_note_en·summary_ko 문자열이 필요합니다.")
     note = _note(data["style_note_en"], token)
-    summary = data["summary_ko"]
-    # display 는 제어 문자를 지우므로 줄 경계를 공백으로 먼저 보존한다.
-    summary = "" if "data:image/" in summary.lower() else forge.display(" ".join(summary.splitlines()), token, size=400)
-    return note, summary
+    return note, _display_summary(data["summary_ko"], token)
 
 
 def _ref_path(root, name):
@@ -205,16 +218,17 @@ def _cached(style, sha, token):
         note = _note(entry.get("style_note_en"), token)
     except ValueError:
         return None
-    summary = entry.get("summary_ko")
-    return note, summary if isinstance(summary, str) else ""
+    return note, _display_summary(entry.get("summary_ko"), token)
 
 
 def _extracted(previous, name, sha, note, summary, cached):
     stamp = _now()
     cache = _cache(previous).copy()
     old = cache.pop(sha, None)
-    cache[sha] = old if cached else {"style_note_en": note, "summary_ko": summary, "extractor": dprompt.STYLE_EXTRACTOR,
-                                     "written_at": stamp}
+    if cached:
+        cache[sha] = {**old, "summary_ko": summary}
+    else:
+        cache[sha] = {"style_note_en": note, "summary_ko": summary, "extractor": dprompt.STYLE_EXTRACTOR, "written_at": stamp}
     while len(cache) > dprompt.STYLE_CACHE_MAX:
         del cache[next(iter(cache))]
     return {"active": True, "style_note_en": note, "summary_ko": summary, "source": "vlm", "ref_file": name,
@@ -295,18 +309,31 @@ def routes(accounts=None, *, limit: tuple | None = None, model: str | None = Non
             data["style_note_en"] = _note(data["style_note_en"], session_token(board.current_scope()), empty_ok=True)
         if "summary_ko" in data:
             summary = data["summary_ko"]
+            if isinstance(summary, str) and any(unicodedata.category(c) == "Cs" for c in summary):
+                raise board._Reject(400, "화풍 요약에 잘못된 유니코드 문자가 있습니다.")
             problem = dprompt.text_problem(summary, 400, "화풍 요약")
             if problem:
                 raise board._Reject(400, problem)
             if "\n" in summary or "\r" in summary or "data:image/" in summary.lower():
                 raise board._Reject(400, "화풍 요약에 줄바꿈이나 그림 데이터가 있습니다.")
-        return board._json(await asyncio.to_thread(_save, root, data["seen"], lambda prev: _edited(prev, data)))
+        try:
+            view = await asyncio.to_thread(_save, root, data["seen"], lambda prev: _edited(prev, data))
+        except OSError:
+            raise _SaveError() from None
+        return board._json(view)
 
     async def save_description(root, data, sha, pair, cached, check):
         def change(previous):
             return _extracted(previous, data["ref_file"], sha, *pair, cached)
 
-        view = await asyncio.to_thread(_save, root, data["seen"], change, check)
+        try:
+            view = await asyncio.to_thread(_save, root, data["seen"], change, check)
+        except (TimeoutError, asyncio.TimeoutError):
+            if not cached:
+                raise  # Forge 추출의 전체 마감은 write가 timeout 응답으로 돌려준다.
+            raise _SaveError() from None
+        except OSError:
+            raise _SaveError() from None
         return {**view, "status": "written", "cached": cached, "forge_calls": 0 if cached else 1}
 
     async def write(root, scope, data, raw, sha, deadline, connected):
@@ -403,6 +430,9 @@ def routes(accounts=None, *, limit: tuple | None = None, model: str | None = Non
             return board._json(payload)
         except asyncio.CancelledError:
             result = "cancelled"
+            raise
+        except _SaveError:
+            result = "io_error"
             raise
         except board._Reject as exc:
             result = exc.extra.get("reason", "rejected")
