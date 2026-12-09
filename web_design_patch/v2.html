@@ -176,6 +176,7 @@
               <button type="button" class="mini-btn accent-outline" id="btn-open-sheet-cut" title="시트에서 영역 오려내기 · 4점 원근 맞추기 (R)">오리기</button>
             </div>
           </div>
+          <div class="vault-filter-bar hidden" id="vault-filter-bar" role="tablist" aria-label="레퍼런스 역할 필터"></div>
           <div class="ref-vault-grid" id="ref-vault-grid"></div>
         </section>
       </aside>
@@ -286,6 +287,18 @@
         </nav>
 
         <div class="inspector-body">
+          <!-- BL-55 ①: 계획 자동 재조회 3회 상한 도달 시 수동 회복 표지 (지시·모델 / 후보 비교 탭 최상단) -->
+          <div class="card-block plan-retry-banner hidden" id="plan-retry-banner" role="status" aria-live="polite">
+            <div class="plan-retry-head">
+              <div class="plan-retry-title-wrap">
+                <span class="plan-retry-dot" aria-hidden="true"></span>
+                <strong id="plan-retry-title">생성 계획 확인 지연</strong>
+              </div>
+              <button type="button" class="mini-btn warn-outline" id="btn-reload-plan" title="서버에서 최신 생성 계획을 지금 다시 불러옵니다 (무료)">계획 다시 읽기</button>
+            </div>
+            <div class="plan-retry-sub" id="plan-retry-sub">자동 재조회를 멈췄습니다. 최신 실패 안내나 준비 상태를 확인하려면 다시 읽어 주세요.</div>
+          </div>
+
           <!-- BL-46 (#C89): 생성 실패 까닭 · 1회성 다시 보내기 (지시·모델 / 후보 비교 탭 최상단) -->
           <div class="card-block run-failure-card hidden" id="run-failure-card" role="region" aria-label="생성 실패 안내">
             <div class="run-failure-head">
@@ -352,6 +365,8 @@
                     <button type="button" class="mini-btn" id="btn-slot-forge">Forge</button>
                   </div>
                 </div>
+                <div class="ref-send-all-bar hidden" id="ref-send-all-bar"></div>
+                <div class="ref-limit-banner hidden" id="ref-limit-banner" role="alert"></div>
                 <div class="attached-refs-list" id="attached-refs-list"></div>
               </div>
 
@@ -809,6 +824,9 @@
         <small class="sp-ratio-hint" id="snap-ratio-hint">나노바나나 등 지정 비율 모델에서 허용 비율(1% 오차)로 자동 흡착</small>
       </div>
     </div>
+
+    <!-- Wave 1-A: 레퍼런스 역할 3선택 팝오버 (디자인 · 화풍 · 포즈) -->
+    <div class="ref-role-popover hidden" id="ref-role-popover" role="menu" aria-label="레퍼런스 역할 선택"></div>
 
     <!-- 50/50 분할 레퍼런스 시트 오리기 & 4점 원근 하위 뎁스 오버레이 -->
     <div class="sheet-overlay hidden" id="sheet-overlay">

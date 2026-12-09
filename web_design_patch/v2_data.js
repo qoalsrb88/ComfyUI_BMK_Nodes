@@ -167,6 +167,41 @@ window.DPV2Data = (() => {
     { val: 1, label: "1px", tag: "자유", desc: "격자 제한 없이 픽셀 단위 조절" },
   ];
 
+  // Wave 1-A (D718 · #C94): 레퍼런스 파일 역할 3종 메타 (단일 출처)
+  const REF_ROLES = [
+    {
+      id: "design",
+      label: "디자인",
+      short: "디자인",
+      desc: "의상·장식·소품·인물 외형 참조 (기본값)",
+      badgeClass: "role-design",
+    },
+    {
+      id: "style",
+      label: "화풍",
+      short: "화풍",
+      desc: "선화·명암·재질·색감 마감만 참조 (포즈·구도 제외)",
+      badgeClass: "role-style",
+    },
+    {
+      id: "pose_guide",
+      label: "포즈",
+      short: "포즈",
+      desc: "3D 블로킹·포즈·원근·비율 구조만 참조",
+      badgeClass: "role-pose",
+    },
+  ];
+
+  function normalizeRefRole(role) {
+    if (role === "style" || role === "pose_guide") return role;
+    return "design";
+  }
+
+  function refRoleInfo(role) {
+    const id = normalizeRefRole(role);
+    return REF_ROLES.find((r) => r.id === id) || REF_ROLES[0];
+  }
+
   // 공용 인라인 SVG 아이콘 팩 (외부 리소스 0개 · 다크/라이트 6종 테마 currentColor 자동 추종)
   const ICON_DEFS = {
     projects: [["rect", { x: 3, y: 3, width: 7, height: 7, rx: 1 }], ["rect", { x: 14, y: 3, width: 7, height: 7, rx: 1 }], ["rect", { x: 3, y: 14, width: 7, height: 7, rx: 1 }], ["rect", { x: 14, y: 14, width: 7, height: 7, rx: 1 }]],
@@ -847,8 +882,8 @@ window.DPV2Data = (() => {
   }
 
   return {
-    THEMES, POINT_COLORS, LAYOUT_PRESETS, PURPOSES, SNAP_STEPS, MODEL_GUIDE, RATIO_SIZES, THINKING_LABELS, COMPLEXITY_LABELS, TARGET_ACCEPT,
+    THEMES, POINT_COLORS, LAYOUT_PRESETS, PURPOSES, SNAP_STEPS, REF_ROLES, MODEL_GUIDE, RATIO_SIZES, THINKING_LABELS, COMPLEXITY_LABELS, TARGET_ACCEPT,
     el, svgEl, icon, appendSvgIcon, askDialogConfirm, askDialogChoice, showDialogNotice, hexMix, hexToRgba, computeAutoCropFrame,
-    validateTargetFile, validateProjectName, suggestProjectName, projectDisplayName, formatRelativeTime, formatElapsed, trafficLight, buildSwitchUrl, purposeInfo, purposeColor, modelCatalog, findModelExact, findModel, formatCandidateModelTag, formatModelSummary,
+    validateTargetFile, validateProjectName, suggestProjectName, projectDisplayName, formatRelativeTime, formatElapsed, trafficLight, buildSwitchUrl, purposeInfo, purposeColor, normalizeRefRole, refRoleInfo, modelCatalog, findModelExact, findModel, formatCandidateModelTag, formatModelSummary,
   };
 })();

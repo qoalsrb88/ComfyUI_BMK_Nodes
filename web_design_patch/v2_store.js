@@ -47,6 +47,9 @@ window.DPV2Store = (() => {
     plan: null,      // GET /pipeline/plan
     planBusyRetry: false, // 직전 GET /pipeline/plan 이 busy/오류 여서 자동 재조회가 필요함
     planBusyRetryCount: 0, // BL-53 ①: 연속 자동 재조회 횟수 (MAX_PLAN_BUSY_RETRIES 상한)
+    planBusyRetryExhausted: false, // BL-55 ①: 자동 재조회 상한 도달 → 수동 [계획 다시 읽기] 표지 노출
+    planBusyRetryError: "", // BL-55 ①: 최근 계획 조회 지연/오류 메시지
+    planReloadBusy: false, // BL-55 ①: 수동 [계획 다시 읽기] 진행 중
     progress: null,  // GET /pipeline/progress
     seams: null,     // GET /seams
     seamsByCrop: new Map(),
@@ -95,6 +98,8 @@ window.DPV2Store = (() => {
     assistBusy: false,
     runFlowBusy: false,
     freeApplyBusy: false,
+    refWriteBusy: false,
+    vaultRoleFilter: "all", // all | design | style | pose_guide (Wave 1-A)
     pickBusyKeys: new Set(),
     syncState: "idle", // idle | syncing | err
     syncMsg: "준비 중",
@@ -446,6 +451,7 @@ window.DPV2Store = (() => {
         specInputHash: "",
         promptInputHash: "",
         specImages: [],
+        specSendAll: false,
         dirtySpec: false,
         rawDirty: false,
         rawNeedsConfirm: false,
@@ -752,6 +758,8 @@ window.DPV2Store = (() => {
     if ("input_hash" in res) m.specInputHash = res.input_hash || "";
     if ("model" in res && typeof res.model === "string") m.specModel = res.model;
     if (Array.isArray(res.images)) m.specImages = res.images;
+    // Wave 1-A (#C94 §12.2 5절): GET /spec 의 최상위 send_all: true 는 마지막 반영 매니페스트 기준
+    m.specSendAll = res.send_all === true;
     // BL-45 (#C76): 저장 직후이거나, 스펙 상태·모델·입력 해시·seen 이 실패 시점과 달라졌으면(스펙 해소 포함) 이전 AI 작성 실패 사유를 지운다
     if (m.lastAssistError) {
       const curSig = specAssistErrorSig(m);
@@ -1323,6 +1331,8 @@ window.DPV2Store = (() => {
         layoutTargets: Array.isArray(raw.targets) ? raw.targets : [],
         stateCrop: sc,
         refCrop: rc,
+        sendAll: Api.can("v2_smart_refs") ? !!(rc && rc.send_all === true) : false,
+        refStatus: (rc && typeof rc.status === "string") ? rc.status : "same",
         targets: cropTargets,
         target: activeTarget,
         candidates: activeTarget ? (activeTarget.candidates || []) : [],
@@ -1800,6 +1810,188 @@ window.DPV2Store = (() => {
   const activeRefWritePromises = new Set();
   const pendingRefRefreshPromises = new Set();
 
+  function setVaultRoleFilter(role) {
+    const valid = role === "design" || role === "style" || role === "pose_guide" ? role : "all";
+    if (state.vaultRoleFilter === valid) return;
+    state.vaultRoleFilter = valid;
+    emit("selection");
+  }
+
+  // Wave 1-A (D725 · D726 · #C94 §12.5 ② · Codex #3/#4):
+  // 반영 완료 상태(!refPending && specLoaded)에서는 서버가 확정한 GET /spec images 를 단일 출처로 사용해
+  // 타깃 명시적 refs·self_restore·guide·before_paste 까지 정확히 반영하고,
+  // 미반영 구간에서는 self_restore·명시적 refs·대표 우선(main first) 순서로 예상치를 계산한다.
+  function getPatchRefSummary(patch) {
+    const smart = Api.can("v2_smart_refs");
+    const rc = patch && patch.refCrop;
+    const files = (rc && Array.isArray(rc.files)) ? rc.files : [];
+    const sendAll = smart && !!(rc && rc.send_all === true);
+    const refPending = !!(rc && rc.status === "pending");
+    const specReady = !!(patch && patch.meta && patch.meta.specLoaded && !patch.meta.needsApplyForSpec);
+    const specImgs = (patch && patch.meta && Array.isArray(patch.meta.specImages)) ? patch.meta.specImages : [];
+
+    // 대표(role==="main") 우선 정렬 — 사라진 파일(missing:true)은 전송 목록에서 제외하고 서버 pick 을 사용한다(Codex #5 · #C97 ①)
+    const presentFiles = files.filter((f) => f && !f.missing);
+    const mainFile = presentFiles.find((f) => f.role === "main")
+      || (rc && rc.pick ? presentFiles.find((f) => f.name === rc.pick) : null)
+      || presentFiles[0]
+      || null;
+    const orderedFiles = mainFile
+      ? [mainFile, ...presentFiles.filter((f) => f !== mainFile)]
+      : [];
+    const fileByName = new Map();
+    for (const f of files) {
+      if (f && f.name) fileByName.set(f.name, f);
+    }
+
+    const fromSpec = !!(smart && !refPending && specReady && specImgs.length > 0);
+    let sentFiles;
+    let extraInputs;
+    let totalInputs;
+    let isEstimated = false;
+    if (fromSpec) {
+      const specRefImgs = specImgs.filter((im) => im && im.role === "ref");
+      extraInputs = specImgs.filter((im) => im && im.role && im.role !== "canvas" && im.role !== "ref").length;
+      sentFiles = specRefImgs.map((im) => {
+        const matched = im.label ? fileByName.get(im.label) : null;
+        return {
+          name: im.label || (matched ? matched.name : ""),
+          role: matched ? matched.role : "aux",
+          ref_role: im.ref_role || "design",
+          thumb_url: matched ? matched.thumb_url : "",
+        };
+      });
+      totalInputs = Math.max(1, specImgs.length);
+    } else {
+      // 미반영 구간(refPending 또는 /spec 미로드): S.targets[].refs 는 직전 매니페스트 스냅샷(자동 연결 포함)이므로
+      // 명시적 오버라이드로 오인하면 안 되며, self_restore · refCrop.explicit(타깃 명시 참조 · Codex #3)를 우선 반영한다.
+      const targets = (patch && Array.isArray(patch.targets) && patch.targets.length)
+        ? patch.targets
+        : (patch && Array.isArray(patch.layoutTargets) ? patch.layoutTargets : []);
+      const allSelfRestore = targets.length > 0 && targets.every((t) => t && t.mode === "self_restore");
+      const cropExplicit = (rc && Array.isArray(rc.explicit))
+        ? rc.explicit.filter((e) => e && e.crop_id === patch.id && e.file)
+        : [];
+      let explicitMatched = [];
+      if (cropExplicit.length > 0) {
+        const selKey = state.selectedTargetByCrop.get(patch.id);
+        const activeTarget = targets.find((t) => t && (t.key === selKey || t.id === selKey)) || targets[0] || null;
+        const activeTid = activeTarget && (activeTarget.tid || activeTarget.id) ? String(activeTarget.tid || activeTarget.id) : null;
+        if (activeTid) {
+          explicitMatched = cropExplicit.filter((e) => !e.tid || String(e.tid) === activeTid);
+        } else if (targets.length <= 1) {
+          explicitMatched = cropExplicit;
+        }
+        if (targets.length > 1 && explicitMatched.length !== cropExplicit.length) {
+          isEstimated = true;
+        }
+      }
+      if (allSelfRestore) {
+        sentFiles = [];
+      } else if (explicitMatched.length > 0) {
+        const seenNames = new Set();
+        sentFiles = [];
+        for (const e of explicitMatched) {
+          const fname = String(e.file || "");
+          if (!fname || seenNames.has(fname)) continue;
+          seenNames.add(fname);
+          const matched = fileByName.get(fname);
+          if (matched && matched.missing) continue;
+          sentFiles.push(matched ? {
+            name: matched.name,
+            role: matched.role || "aux",
+            ref_role: matched.ref_role || "design",
+            thumb_url: matched.thumb_url || "",
+          } : {
+            name: fname,
+            role: "aux",
+            ref_role: "design",
+            thumb_url: "",
+          });
+        }
+      } else if (!orderedFiles.length) {
+        sentFiles = [];
+      } else if (sendAll) {
+        sentFiles = orderedFiles.slice();
+      } else {
+        sentFiles = [orderedFiles[0]];
+      }
+      extraInputs = specImgs.filter((im) => im && im.role && im.role !== "canvas" && im.role !== "ref").length;
+      totalInputs = 1 + extraInputs + sentFiles.length;
+    }
+
+    const mi = patch && patch.modelInfo;
+    const maxInputs = (mi && Number.isFinite(mi.max_inputs) && mi.max_inputs > 0) ? mi.max_inputs : null;
+    const maxRefs = (mi && Number.isFinite(mi.max_refs) && mi.max_refs >= 0)
+      ? mi.max_refs
+      : (maxInputs !== null ? Math.max(0, maxInputs - 1) : null);
+    const overLimit = smart && maxInputs !== null && totalInputs > maxInputs;
+    const overCount = overLimit ? (totalInputs - maxInputs) : 0;
+    let designCount = 0;
+    let styleCount = 0;
+    let poseCount = 0;
+    for (const f of sentFiles) {
+      const role = Data.normalizeRefRole(f && f.ref_role);
+      if (role === "style") styleCount += 1;
+      else if (role === "pose_guide") poseCount += 1;
+      else designCount += 1;
+    }
+    const instText = (patch && patch.meta && typeof patch.meta.user_instruction_ko === "string")
+      ? patch.meta.user_instruction_ko.trim()
+      : "";
+    const manualBody = (patch && patch.meta && patch.meta.promptSource === "manual" && typeof patch.meta.body_en === "string")
+      ? patch.meta.body_en.trim()
+      : "";
+    const noDesignWarn = smart && sentFiles.length > 0 && designCount === 0 && !instText && !manualBody;
+    return {
+      smart,
+      files,
+      orderedFiles,
+      sendAll,
+      sentFiles,
+      fromSpec,
+      isEstimated,
+      extraInputs,
+      totalInputs,
+      maxInputs,
+      maxRefs,
+      overLimit,
+      overCount,
+      designCount,
+      styleCount,
+      poseCount,
+      noDesignWarn,
+      refPending,
+    };
+  }
+
+  // Wave 1-A (#C94 §12.3 12번 · Codex #7): 서버 undelete 응답의 문자열 role_dropped + file 및 객체 형태 모두 안내한다
+  function notifyRoleDropped(res) {
+    const dropped = res && res.role_dropped;
+    if (!dropped) return false;
+    if (typeof dropped === "string") {
+      const roleLabel = Data.refRoleInfo(dropped).label;
+      const fileName = (res && typeof res.file === "string" && res.file.trim()) ? res.file.trim() : "";
+      const who = fileName ? `${fileName}(${roleLabel})` : roleLabel;
+      toast(`레퍼런스 복원 과정에서 역할 태그가 기본(디자인)으로 초기화되었습니다: ${who}`);
+      return true;
+    }
+    if (typeof dropped !== "object") return false;
+    const entries = Object.entries(dropped);
+    if (!entries.length) return false;
+    const parts = entries.map(([name, role]) => `${name}(${Data.refRoleInfo(role).label})`);
+    toast(`레퍼런스 복원 과정에서 역할 태그가 기본(디자인)으로 초기화되었습니다: ${parts.join(", ")}`);
+    return true;
+  }
+
+  function syncRefWriteBusy() {
+    const nextBusy = activeRefWritePromises.size > 0 || pendingRefRefreshPromises.size > 0;
+    if (state.refWriteBusy !== nextBusy) {
+      state.refWriteBusy = nextBusy;
+      emit("selection");
+    }
+  }
+
   function trackRefWrite(promise) {
     refsWriteEpoch += 1;
     refsDirtyAfterWrite = true;
@@ -1808,8 +2000,10 @@ window.DPV2Store = (() => {
       refsWriteEpoch += 1;
       refsDirtyAfterWrite = true;
       activeRefWritePromises.delete(p);
+      syncRefWriteBusy();
     });
     activeRefWritePromises.add(p);
+    syncRefWriteBusy();
     return p;
   }
 
@@ -1851,10 +2045,13 @@ window.DPV2Store = (() => {
   function refreshAfterRefWrite() {
     refsWriteEpoch += 1;
     refsDirtyAfterWrite = true;
+    // Codex #6: 후속 /refs 재조회로 최신 rev 를 받기 전까지 refWriteBusy 를 유지해 연타 시 낡은 rev 409 를 방지한다
     const p = refreshAll(true).finally(() => {
       pendingRefRefreshPromises.delete(p);
+      syncRefWriteBusy();
     });
     pendingRefRefreshPromises.add(p);
+    syncRefWriteBusy();
     return p;
   }
 
@@ -1866,20 +2063,24 @@ window.DPV2Store = (() => {
     return activeRefWritePromises.size > 0 || pendingRefRefreshPromises.size > 0 || refsDirtyAfterWrite;
   }
 
-  async function ensureFreshRefsAfterWrite() {
+  async function ensureFreshRefsAfterWrite(opts = {}) {
+    let needForce = !!(opts && opts.forceReload);
     for (let attempt = 0; attempt < 4; attempt += 1) {
       while (activeRefWritePromises.size > 0 || pendingRefRefreshPromises.size > 0) {
         const batch = [...activeRefWritePromises, ...pendingRefRefreshPromises];
         await Promise.allSettled(batch);
       }
-      if (!refsDirtyAfterWrite && refsLoadedOnce && state.R) return true;
+      if (!needForce && !refsDirtyAfterWrite && refsLoadedOnce && state.R) return true;
       const res = await loadRefsDetailed(true);
-      if (res.ok && !refsDirtyAfterWrite && refsLoadedOnce && state.R) return true;
+      if (res.ok && !refsDirtyAfterWrite && refsLoadedOnce && state.R) {
+        needForce = false;
+        return true;
+      }
       if (!res.superseded && activeRefWritePromises.size === 0 && pendingRefRefreshPromises.size === 0) {
         return false;
       }
     }
-    return !refsDirtyAfterWrite && refsLoadedOnce && !!state.R;
+    return !needForce && !refsDirtyAfterWrite && refsLoadedOnce && !!state.R;
   }
 
   // ── V2-B 패치별 생성 설정(crop_gen · STUDIO_UX_V2B_SPEC §10.3 · #C19) ──
@@ -2518,6 +2719,8 @@ window.DPV2Store = (() => {
   function resetPlanBusyRetry() {
     state.planBusyRetry = false;
     state.planBusyRetryCount = 0;
+    state.planBusyRetryExhausted = false;
+    state.planBusyRetryError = "";
   }
 
   function syncPlanRoot() {
@@ -2527,6 +2730,7 @@ window.DPV2Store = (() => {
       lastPlanRoot = curRoot;
       planLoadSeq += 1;
       planInFlight = null;
+      state.planReloadBusy = false;
       resetPlanBusyRetry();
       if (hadPrevRoot) {
         state.S = null;
@@ -2558,6 +2762,7 @@ window.DPV2Store = (() => {
     const mySeq = ++planLoadSeq;
     if (opts.resetRetry) {
       state.planBusyRetryCount = 0;
+      state.planBusyRetryExhausted = false;
     } else if (fromAutoRetry || opts.countRetry) {
       state.planBusyRetryCount += 1;
     }
@@ -2585,7 +2790,9 @@ window.DPV2Store = (() => {
         errMsg = (err && err.message) || "계획 조회 실패";
       }
       state.planBusyRetry = true;
-      return { ok: false, busy, error: errMsg };
+      state.planBusyRetryError = errMsg;
+      state.planBusyRetryExhausted = (state.planBusyRetryCount >= MAX_PLAN_BUSY_RETRIES);
+      return { ok: false, busy, error: errMsg, exhausted: state.planBusyRetryExhausted };
     })();
     const slot = { reqRoot, seq: mySeq, manual: !fromAutoRetry, promise: runFetch };
     planInFlight = slot;
@@ -2602,6 +2809,7 @@ window.DPV2Store = (() => {
     const reqRoot = state.root;
     if (opts.resetRetry !== false) {
       state.planBusyRetryCount = 0;
+      state.planBusyRetryExhausted = false;
     }
     let pipeOk = false;
     try {
@@ -2780,19 +2988,22 @@ window.DPV2Store = (() => {
                 statusChanged = true;
                 if (runningChanged && !prev.running) {
                   state.planBusyRetryCount = 0;
+                  state.planBusyRetryExhausted = false;
                 }
               }
             }
           }
-          // BL-46 · BL-53 ①②: 실행 종료 시 전체(pipeline·plan·progress) 1회 재조회,
-          // 직전 계획 조회 실패/busy 시에는 pipeline/plan 단독만 최대 MAX_PLAN_BUSY_RETRIES 회 재조회 후 정지
+          // BL-46 · BL-53 ①② · BL-55 ①: 실행 종료 시 전체(pipeline·plan·progress) 1회 재조회,
+          // 직전 계획 조회 실패/busy 시에는 pipeline/plan 단독만 최대 MAX_PLAN_BUSY_RETRIES 회 재조회 후 정지하고 표지 노출
           if (!planAttemptedInTick && runningChanged && !prev.running) {
             state.planBusyRetryCount = 0;
+            state.planBusyRetryExhausted = false;
             await loadPipelineAndPlan({ resetRetry: false });
             statusChanged = true;
           } else if (!planAttemptedInTick && state.planBusyRetry && !prev.running && state.planBusyRetryCount < MAX_PLAN_BUSY_RETRIES) {
+            const prevExhausted = !!state.planBusyRetryExhausted;
             const planRes = await loadPlanOnly({ fromAutoRetry: true });
-            if (planRes.ok) {
+            if (planRes.ok || !!state.planBusyRetryExhausted !== prevExhausted) {
               statusChanged = true;
             }
           }
@@ -4378,7 +4589,7 @@ window.DPV2Store = (() => {
     currentCandidate, selectCandidate, selectTargetForCrop, moveCropZ, isPickBusy, pickCandidateGuarded,
     selectPatch, selectAllPatches, getCommonOrMixed,
     pushHistory, undoHistory, redoHistory, jumpHistory,
-    loadLayout, loadRefs, trackRefWrite, refreshAfterRefWrite, getRefsWriteEpoch, hasActiveRefWrite, ensureFreshRefsAfterWrite, loadPlanOnly, loadPipelineAndPlan, loadSeams, refreshAll,
+    loadLayout, loadRefs, setVaultRoleFilter, getPatchRefSummary, notifyRoleDropped, trackRefWrite, refreshAfterRefWrite, getRefsWriteEpoch, hasActiveRefWrite, ensureFreshRefsAfterWrite, loadPlanOnly, loadPipelineAndPlan, loadSeams, refreshAll,
     applyCropGenResponse, invalidateCropGen, isCropGenUnavailable, loadCropGen, saveProjectPrepare, getDerivedExportIncludeBase, getLastExportIncludeBase, setLastExportIncludeBase, saveExportSettings, buildCropGenModelPatch, genEntryToPatch, buildGroupedChanges, updateCropGen, countCropGenOverrides, countCustomModelOverrides,
     startPolling, stopPolling,
     addCrop, updateCrop, updateCropFresh, deleteCrop,
