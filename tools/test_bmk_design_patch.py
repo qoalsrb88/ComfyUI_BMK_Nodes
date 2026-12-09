@@ -799,6 +799,7 @@ def prompt_unit():
     _src = Path(P.__file__).read_text(encoding="utf-8")
     _tree = ast.parse(_src)
     _allowed = {"__future__", "copy", "json", "logging", "os", "re", "typing", "math", "hashlib",
+                "unicodedata",  # 표준 라이브러리 — 화풍 글 검사(style_note_problem · has_hangul, Wave 1 묶음 1-B)
                 "numpy", "PIL", "scipy", "cv2", "psd_tools", "bmk_design_patch_store"}
     _imports = set()
     for node in ast.walk(_tree):
@@ -71781,6 +71782,1472 @@ def wave1a_prompt_unit():
 # ── Wave 1 묶음 1-A 끝 ────────────────────────────────────────────────
 
 
+# ══════════════════════════════════════════════════════════════════════
+# UX v2 Wave 1 묶음 1-B (STUDIO_UX_V2_SMART_REFS_SPEC §4 — 프로젝트 화풍 _v2_style · 화풍 추출 · --only 이름 = 묶음)
+#   wave1b_core_unit       감독관 — 화풍 상수 · 읽기 도우미 · 작성 창구의 부하 한도 공유 · 라우트 자리
+#   wave1b_invariant_unit  갈래 I — 화풍을 쓰지 않은 프로젝트의 바이트 불변(D747 — 구현 전 판 7015438 의 다이제스트) · 로컬판 경로의 _v2_style 보존(D749)
+#   wave1b_style_unit      갈래 S — _v2_style 저장 · GET/POST /style · POST /style/describe · GET /state 의 style_v(D728–D731 · D734 · D735 · §4.2 ①–③)
+#   wave1b_prompt_unit     갈래 P — 유효 화풍 · 작성 해시 · 작성기 글 · use_project_style · GET /spec(D732 · D733 · §4.2 ④)
+# 갈래마다 자기 묶음만 고친다(다른 갈래의 묶음·도우미는 건드리지 않는다). 도우미 이름은 _w1b<갈래 글자>_ 로 시작한다.
+# ══════════════════════════════════════════════════════════════════════
+def wave1b_core_unit():
+    """Wave 1 묶음 1-B 공용 자리(명세 D728·D729·D734) — 화풍 상수 · _v2_style 읽기 도우미 · style_v · 작성 창구의 부하 한도 공유 ·
+    플래그가 꺼진 앱에는 화풍 라우트가 없음. --quick 포함."""
+    section("Wave 1 묶음 1-B — 공용 자리 (wave1b_core_unit)")
+    from tempfile import mkdtemp
+
+    dp = _dp_package()
+    bd = dp.board
+    assist = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_assist")
+    srv = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_server")
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="wave1b_core_", dir=OUT_ROOT.resolve()))
+
+    check((P.V2_STYLE_KEY, P.STYLE_EXTRACTOR, P.STYLE_NOTE_MAX, P.STYLE_CACHE_MAX) == ("_v2_style", "dp-style/1", 240, 16), "W2C1 화풍 상수")
+    on = {"active": True, "style_note_en": "  thin ink linework, soft cel shading  ", "summary_ko": "가는 먹선", "source": "vlm",
+          "ref_file": "s.png", "ref_sha": "a" * 64, "extractor": "dp-style/1", "written_at": "2026-12-09T00:00:00+00:00", "cache": {}}
+    check([P.v2_style_of(x) for x in (None, {}, [], "x", {"_v2_style": None}, {"_v2_style": "x"}, {"_v2_style": []})] == [None] * 7,
+          "W2C1 v2_style_of — 파일이 없거나 꼴이 달라도 None")
+    check(P.v2_style_of({"style_note": "m3", "_v2_style": on}) is on, "W2C1 v2_style_of — 객체 그대로")
+    check(P.project_style_note({"_v2_style": on}) == "thin ink linework, soft cel shading", "W2C1 켜진 화풍의 글(앞뒤 공백 뗌)")
+    off = [{"style_note": "m3 only"}, {"_v2_style": dict(on, active=False)}, {"_v2_style": dict(on, active=1)},
+           {"_v2_style": dict(on, active="true")}, {"_v2_style": dict(on, style_note_en="")}, {"_v2_style": dict(on, style_note_en="   ")},
+           {"_v2_style": dict(on, style_note_en=None)}, {"_v2_style": dict(on, style_note_en=["x"])},
+           {"_v2_style": dict(on, style_note_en="a\nb")}, {"_v2_style": dict(on, style_note_en="a\rb")},
+           {"_v2_style": dict(on, style_note_en="x" * 241)}, {"_v2_style": {"style_note_en": "x"}}, None, {},
+           {"_v2_style": dict(on, style_note_en="ink\x00wash")}, {"_v2_style": dict(on, style_note_en="ink\x07wash")},
+           {"_v2_style": dict(on, style_note_en="ink\x7fwash")}, {"_v2_style": dict(on, style_note_en="ink\x85wash")},
+           {"_v2_style": dict(on, style_note_en="ink\u2028wash")}, {"_v2_style": dict(on, style_note_en="ink\u2029wash")},
+           {"_v2_style": dict(on, style_note_en="ink\u200bwash")}, {"_v2_style": dict(on, style_note_en="\ufeffink wash")},
+           {"_v2_style": dict(on, style_note_en="ink\u202ewash")}, {"_v2_style": dict(on, style_note_en="ｉｎｋ wash")},
+           {"_v2_style": dict(on, style_note_en="ink\twash")}]
+    check([P.project_style_note(x) for x in off] == [None] * len(off), "W2C1 꺼짐·없음·꼴이 틀린 화풍은 None(최상위 style_note 는 보지 않음)")
+    check(P.project_style_note({"_v2_style": dict(on, style_note_en="x" * 240)}) == "x" * 240, "W2C1 240자까지")
+    for label, note in _w1bs_bad_notes("fixture-token").items():
+        if label != "토큰":
+            check(P.project_style_note({"_v2_style": dict(on, style_note_en=note)}) is None,
+                  "W2C1 저장할 수 없는 화풍을 읽을 때도 제외 " + label)
+    check(P.project_style_note({"_v2_style": dict(on, style_note_en="café-style gouache")}) == "café-style gouache",
+          "W2C1 악센트가 있는 라틴 화풍은 유효")
+
+    v = P.style_v({"_v2_style": on})
+    check(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{12}", v) is not None, f"W2C2 style_v 는 12자 지문: {v!r}")
+    check([P.style_v(x) for x in (None, {}, {"style_note": "m3"}, {"_v2_style": None})] == [None] * 4, "W2C2 _v2_style 이 없으면 None")
+    same = [{"_v2_style": dict(on, cache={"b" * 64: {"style_note_en": "x"}})}, {"style_note": "m3", "_draft": {"k": 1}, "_v2_style": on},
+            {"_v2_style": dict(reversed(list(on.items())))}]
+    check(all(P.style_v(x) == v for x in same), "W2C2 캐시·같은 파일의 다른 키·키 순서로는 그대로")
+    changed = [dict(on, active=False), dict(on, style_note_en="other"), dict(on, summary_ko="다른 요약"), dict(on, source="manual"),
+               dict(on, ref_file="t.png"), dict(on, written_at="2026-12-09T00:00:01+00:00")]
+    got = {P.style_v({"_v2_style": x}) for x in changed}
+    check(len(got) == len(changed) and v not in got, "W2C2 켬·글·요약·출처·시각이 바뀌면 달라짐")
+    check(P.style_v({"_v2_style": {}}) is not None, "W2C2 빈 _v2_style 도 「있음」")
+
+    # D734: 같은 limiter 를 받은 라우트끼리 계정 동시 1 · 전역 동시 · 분당 한도를 나눠 쓴다
+    now = [0.0]
+    reserve, release = assist.limiter(per_minute=3, global_slots=2, clock=lambda: now[0])
+    check(reserve(("o", "a")) is None, "W2C3 첫 예약")
+    try:
+        reserve(("o", "a"))
+        check(False, "W2C3 같은 계정의 둘째 예약은 거절")
+    except bd._Reject as exc:
+        check(exc.status == 409 and exc.extra == {"reason": "busy"}, "W2C3 같은 계정의 둘째 예약 = 409 busy")
+    check(reserve(("o", "b")) is None, "W2C3 다른 계정은 전역 자리 안에서 예약")
+    try:
+        reserve(("o", "c"))
+        check(False, "W2C3 전역 동시 한도")
+    except bd._Reject as exc:
+        check(exc.extra == {"reason": "busy"}, "W2C3 전역 동시 한도 = 409 busy")
+    release(("o", "a"))
+    release(("o", "b"))
+    check(reserve(("o", "a")) is None, "W2C3 놓은 뒤 다시 예약")
+    release(("o", "a"))
+    check(reserve(("o", "a")) is None, "W2C3 분당 셋째")
+    release(("o", "a"))
+    check(reserve(("o", "a")) == 60, "W2C3 분당 한도 = 다시 시도까지의 초(자리를 잡지 않음)")
+    now[0] = 60.5
+    check(reserve(("o", "a")) is None, "W2C3 1분이 지나면 다시 예약")
+    release(("o", "a"))
+    first, second = (assist.routes(object(), per_minute=1, clock=lambda: now[0])[0][2].limit for _ in range(2))
+    check(first[0](("o", "a")) is None and second[0](("o", "a")) is None, "W2C3 작성 라우트마다 자기 한도(처리기의 limit) — 앱끼리 섞이지 않음")
+    first[1](("o", "a"))
+    check(first[0](("o", "a")) == 60, "W2C3 처리기의 limit 은 그 라우트의 인자(분당 한도·시계)로 만든 것")
+
+    def style_paths(flag):
+        # make_app 은 서버 모드·mock 스위치 환경 변수를 걸고, 되돌리는 것은 앱의 cleanup 이다 — 라우트만 보고 버리면 뒤 묶음으로 샌다.
+        app = srv.make_app(srv.ServerConfig(str(out / f"data_{int(flag)}"), dev_handoff=True, smart_refs=flag))
+        try:
+            return sorted(r.resource.canonical for r in app.router.routes() if r.resource is not None and "/style" in r.resource.canonical)
+        finally:
+            app.freeze()
+            asyncio.run(app.cleanup())
+
+    env_keys = (bd.SERVER_ENV, "BMK_DP_MOCK_API", "BMK_DP_FORGE")
+    env_before = {k: os.environ.get(k) for k in env_keys}
+    old_mode = env_before[bd.SERVER_ENV]
+    try:
+        check(style_paths(False) == [], "W2C4 플래그가 꺼진 앱에는 화풍 라우트가 없다(404)")
+        check(style_paths(True) == [bd.API + "/style", bd.API + "/style", bd.API + "/style/describe"], "W2C4 켜진 앱의 화풍 라우트 셋")
+        _w1bc_end_to_end(dp, out / "e2e")
+    finally:
+        bd.set_server_mode(old_mode == "1")
+        if old_mode is None:
+            os.environ.pop(bd.SERVER_ENV, None)
+        else:
+            os.environ[bd.SERVER_ENV] = old_mode
+    check({k: os.environ.get(k) for k in env_keys} == env_before, "W2C4·W2C5 뒤 환경 변수(서버 모드·mock·Forge 스위치) 원복")
+
+
+def _w1bc_end_to_end(dp, out):
+    """W2C5 — 세 갈래를 한 앱에서 잇는다: 화풍 추출 → GET /state 의 style_v → GET /spec 의 project_style·작성 지문 → 작성기 글 → 끄기·크롭별 끄기."""
+    from unittest.mock import patch
+
+    api = _w1bs_api(dp, out)
+    line = "Style / Finish guidance (apply rendering finish only; do not alter pose, composition, or subject): "
+
+    async def run():
+        async with api.serving():
+            api.project()
+            crop = {"root": api.key, "crop_id": api.cid}
+
+            async def spec(**fields):
+                if not fields:
+                    return await api.call("GET", "spec", crop)
+                cur = await api.call("GET", "spec", crop)
+                return await api.call("POST", "spec", {**crop, "crop_sig": cur["crop_sig"], "seen": cur["seen"], **fields})
+
+            async def write(view, **fields):
+                return await api.call("POST", "prompt/assist", {**crop, "seen": view["seen"], "crop_sig": view["crop_sig"], **fields})
+
+            view = await spec(purpose="detail", user_instruction_ko="테두리 보정")
+            first = await write(view)
+            plain_text = api.writer_input["prompt"]
+            plain = await spec()
+            await _w1bs_deep_project(api, plain)
+            state0 = await api.call("GET", "state")
+            check(first["status"] == "written" and plain["state"] == "body" and "project_style" not in plain
+                  and line not in plain_text and state0["style_v"] is None and not api.path.exists(),
+                  "W2C5 화풍 전 — AI 작성본 · project_style 없음 · style_v null · 프로젝트 스펙 파일 없음")
+
+            for label, invalid, displayed in (("서러게이트", "ink\ud800", "ink"), ("한글", "가는 먹선", "가는 먹선")):
+                doc = {"_v2_style": {"active": True, "style_note_en": invalid, "summary_ko": "먹\udfff선", "ref_file": "붓\ud800.png",
+                                     "source": "vlm\ud800", "written_at": "\ud800"}}
+                raw = json.dumps(doc, ensure_ascii=True).encode("ascii")
+                api.path.write_bytes(raw)
+                current = await spec()
+                check(current.get("state") == "body" and "project_style" not in current and current.get("input_hash") == plain["input_hash"],
+                      "W2C5 손으로 고친 화풍도 기존 AI 작성 지문 보존 " + label)
+                style = await api.call("GET", "style")
+                check(style.get("active") is False and style.get("style_note_en") == displayed, "W2C5 잘못된 화풍의 표시 글과 꺼짐 상태 " + label)
+                check(style.get("summary_ko") == "먹선" and style.get("ref_file") == "붓.png", "W2C5 요약과 파일 이름에서 서러게이트 제거 " + label)
+                check(style.get("source") == "vlm" and style.get("written_at") == "", "W2C5 출처와 작성 시각에서 서러게이트 제거 " + label)
+                conflict = await api.edit({"seen": "old", "active": False}, status=409)
+                check(conflict.get("reason") == "stale" and conflict.get("style") == style,
+                      "W2C5 낡은 편집 표지에도 같은 화풍 표시값 반환 " + label)
+                await api.call("GET", "state")
+                check(api.path.read_bytes() == raw, "W2C5 조회와 충돌 응답 뒤에도 손으로 고친 파일 바이트 보존 " + label)
+            api.path.unlink()  # 이 시험에서 만든 프로젝트 스펙
+
+            got = await api.describe()
+            note = api.reply["style_note_en"]
+            polled = await api.call("GET", "state", {"since_rev": state0["rev"]})
+            styled = await spec()
+            check(got["status"] == "written" and got["active"] and got["style_note_en"] == note and got["forge_calls"] == 1,
+                  "W2C5 화풍 추출 — 저장·켜짐")
+            check(polled.get("unchanged") is True and polled["style_v"] == P.style_v(api.read()) is not None,
+                  "W2C5 추출 뒤 unchanged 응답의 style_v(판 번호는 그대로)")
+            check(styled["project_style"] == note and styled["state"] == "blocked" and styled["input_hash"] != plain["input_hash"]
+                  and styled["seen"] == plain["seen"] and styled["v2"] == plain["v2"],
+                  "W2C5 화풍이 켜지면 GET /spec 에 project_style · 새 작성 지문 · 전의 AI 작성본은 낡음(편집 표지·저장값은 그대로)")
+
+            again = await write(styled)
+            styled_text = api.writer_input["prompt"]
+            rewritten = await spec()
+            before_images, separator, images = plain_text.partition("\nImages:\n")
+            expected = before_images + "\n" + line + note + separator + images
+            check(again["status"] == "written" and separator and styled_text == expected,
+                  "W2C5 다시 작성 — 작성기 글에 화풍 줄 하나만 더해짐")
+            check(rewritten["state"] == "body" and rewritten["input_hash"] == styled["input_hash"] == rewritten["v2"]["prompt"]["input_hash"],
+                  "W2C5 화풍으로 쓴 작성본은 그 지문으로 유효")
+
+            off = await api.edit({"active": False})
+            dropped = await spec()
+            check(off["active"] is False and off["style_note_en"] == note and "project_style" not in dropped
+                  and dropped["input_hash"] == plain["input_hash"] and dropped["state"] == "blocked",
+                  "W2C5 프로젝트 화풍을 끄면 화풍 없는 지문 — 화풍으로 쓴 작성본은 낡음")
+            on = await api.edit({"active": True})
+            check(on["active"] is True and (await spec())["state"] == "body", "W2C5 다시 켜면 그 작성본이 다시 유효(재작성 없이)")
+
+            edited = await api.edit({"style_note_en": "flat gouache, visible paper grain"})
+            moved = await spec()
+            check(edited["source"] == "manual" and moved["project_style"] == edited["style_note_en"] and moved["state"] == "blocked"
+                  and moved["input_hash"] not in (plain["input_hash"], styled["input_hash"]),
+                  "W2C5 화풍 글을 직접 고치면 작성 지문이 달라짐")
+
+            opted = await spec(use_project_style=False)
+            check(opted["v2"]["use_project_style"] is False and "project_style" not in opted and opted["input_hash"] == plain["input_hash"],
+                  "W2C5 크롭에서 끄면 그 크롭만 화풍 없는 지문")
+            back = await spec(use_project_style=True)
+            check("use_project_style" not in back["v2"] and back["project_style"] == edited["style_note_en"], "W2C5 크롭에서 다시 따름")
+
+            # 직접 입력 본문: 글·지문은 화풍과 무관하다. project_style 키는 「이 크롭에서 AI 작성을 하면 실릴 화풍」이라 그대로 나온다
+            manual = await spec(raw_prompt_override="Repair the rim in @image1.")
+            await api.edit({"active": False})
+            manual_off = await spec()
+            check(manual["state"] == "body" and manual["v2"]["prompt"]["source"] == "manual"
+                  and manual["project_style"] == edited["style_note_en"] and "project_style" not in manual_off
+                  and manual_off["state"] == "body" and manual_off["prompt_en"] == manual["prompt_en"]
+                  and manual_off["v2"]["prompt"]["input_hash"] == manual["v2"]["prompt"]["input_hash"],
+                  "W2C5 직접 입력 본문은 화풍을 켜고 꺼도 유효(본문·수동 지문 불변)")
+            await _w1bc_paid_gate(api, spec, write)
+
+    with patch.object(api.srv, "_server_secret", return_value=bytes(32)), patch.dict(os.environ, {"BMK_DP_MOCK_API": "0"}):
+        asyncio.run(run())
+
+
+async def _w1bc_paid_gate(api, spec, write):
+    """W2C6 — 실제 Import·Prepare와 제출 관문을 거치고, 마지막 작업 큐 등록만 대체한다."""
+    from unittest.mock import patch
+    root = str(api.root)
+    psd = api.root / "canvas.psd"
+    _layout_node_psd(psd, texture(32, 32, 7))
+    api.bd.layout_start(root)
+    pl = api.bd.pl
+    cur = pl.current(root)
+    imp = dict(cur["settings"]["import"], psd_path=str(psd), refs_dir=str(api.refs), clean_plate_layer="none", crop_pixels_group="none")
+    settings = pl.update(root, cur["rev"], "import", imp)["settings"]
+    handle, _, _ = api.dp.BMKDesignPatchImportPSD().run(api.handle, **imp)
+    await api.edit({"style_note_en": "ink wash", "active": True})
+    await write(await spec(ai_auto=True, purpose="detail", user_instruction_ko="테두리 보정"), force=True)
+    view = await spec()
+    api.dp.BMKDesignPatchPrepare().run(handle, **settings["prepare"])
+    m = store.load_manifest(root)
+    before = store.prepare_inputs_fp(root, m)
+    check(view.get("project_style") == "ink wash" and view["v2"]["prompt"]["source"] == "assist" and m["jobs"]
+          and all(job["crop_id"] == api.cid and job["prompt"] == view["prompt_en"] for job in m["jobs"]),
+          "W2C6 화풍 A의 AI 작성본으로 Prepare 작업 생성")
+    check(before == m["prepare_inputs"] and not api.bd._apply_pending(root, m, settings), "W2C6 화풍 변경 전 반영 완료")
+    plan = await api.call("GET", "pipeline/plan", {"only": api.cid})
+    request = {"root": api.key, "stage": "run", "only": api.cid, "approve": plan["run"]["hash"]}
+    with patch.object(api.app[api.srv._RUNNER_KEY], "submit", return_value={"prompt_id": "fixture"}) as enqueue:
+        accepted = await api.call("POST", "jobs/prompt", request)
+        check(accepted.get("prompt_id") == "fixture" and enqueue.call_count == 1, "W2C6 변경 전 승인 해시로 서버 제출 관문 통과")
+        await api.edit({"style_note_en": "matte gouache"})
+        after = store.load_manifest(root)
+        check(after["rev"] == m["rev"] and store.prepare_inputs_fp(root, after) != before, "W2C6 화풍만 고치면 Prepare 입력 지문 변경")
+        pending = api.bd._apply_pending(root, after, settings)
+        check(bool(pending), "W2C6 화풍 변경 뒤 반영 필요")
+        rejected = await api.call("POST", "jobs/prompt", request, status=409)
+        check(rejected.get("reason") == "apply_needed" and rejected.get("pending") == pending and enqueue.call_count == 1,
+              "W2C6 같은 승인 해시는 409 apply_needed·새 작업 등록 없음")
+
+
+# ── 갈래 I ────────────────────────────────────────────────────────────
+# (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 I 의 자리: 기준 다이제스트 상수 · 도우미 _w1bi_* · wave1b_invariant_unit)
+# ──────────────────────────────────────────────────────────────────────
+# 8ab05b9에서 A의 매니페스트 크롭 순서로 수집했다. 표본 파일 시각·경로·프로젝트 키·상태 시계를 고정한 뒤
+# 응답과 목록은 키 순서를 유지한 공백 없는 UTF-8 JSON, 작성기 글은 UTF-8, POST로 저장한 파일은 원본 바이트를 SHA-256 했다.
+W1B_INVARIANT_SHA256 = {
+    "spec": "1e52f24a86d90b2297c039ae5a794cb71fd09b304729954a1d059b50a85d3835",
+    "hashes": "737ceeb3c8f8396902166057060ab1465f0c82d69b1285195e1632836eb3cfd0",
+    "v2_state": "f509ecb48a3f837f76810ce53a40aaca8bfcc71988528fd23e1d4f04e56d4888",
+    "token": "d71b42d250187a29baf6a5dbe0380a10f44c452ae43c56c5a0f700abb38740c2",
+    "writer": "c182e3b691f8c0fda76bdf0c0bcd7486b10fb27e257159e6e0b5d9f8da431aec",
+    "save.001_37acc0": "e62c097857f0336a3b07bf7552b6003a9485fbb087b55545ada8aaeb3580363b",
+    "save.002_638cc6": "ae7b44c537cfc6f2a360ca8c9bdf963f475eb73115712636e191ca0d61c58205",
+    "save.003_b71983": "ef77aa123e312fd0e5d068f07ba48e14072ab7699d879643f3dc044628b690d3",
+    "save.004_957b40": "35c517851f244c7897b91eddd9a94574064762bbbb13847e9d238870423a0d89",
+    "save.005_457dc0": "ef77aa123e312fd0e5d068f07ba48e14072ab7699d879643f3dc044628b690d3",
+    "prepare": "a8d68766e7216697e509cf15ebefeaad7b6881d8a9fdee46abd2917f33121835",
+    "prompt_stale": "f413a86305b8c75d32ab86d981006a00dec40d8e7d66baa571d4679479f67e8f",
+    "state": "8183de6880de5ed5919b4a6210c0b8e87f3e3b9c559a5a1a645634389aff1dea",
+    "unchanged": "f30798417730b8a1a677aefa962cf8fb431d25b98324d92c5cb639a9e4358979",
+}
+
+
+def _w1bi_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _w1bi_variants(m3, style):
+    yield "A", None
+    yield "B", m3
+    yield "C", {"_v2_style": style, **m3}
+    for name, value in [
+        ("string", "ink"), ("list", [style]), ("empty", {}),
+        ("active-string", dict(style, active="true")), ("active-int", dict(style, active=1)),
+        ("note-empty", dict(style, active=True, style_note_en="")),
+        ("note-long", dict(style, active=True, style_note_en="a" * 241)),
+        ("note-lines", dict(style, active=True, style_note_en="thin ink\nsoft shading")),
+        ("note-type", dict(style, active=True, style_note_en=42)),
+    ]:
+        yield "D-" + name, {"_v2_style": value, **m3}
+
+
+async def _w1bi_request(app, method, path, data=None):
+    from aiohttp.test_utils import make_mocked_request
+    from unittest.mock import AsyncMock
+
+    req = make_mocked_request(method, "/bmk/design_patch" + path, app=app, headers={"Content-Type": "application/json"})
+    if data is not None:
+        req.read = AsyncMock(return_value=_w1bi_json(data))
+    response = await (await app.router.resolve(req)).handler(req)
+    assert response.status == 200, f"W2I {method} {path} → {response.status} {response.text}"
+    return json.loads(response.body)
+
+
+async def _w1bi_read(dp, app, off_app, handle, root, project, case, model):
+    from unittest.mock import patch
+    v2 = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_v2")
+    assist = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_assist")
+    path = Path(root, "specs", "_project.json")
+    # 제품 저장기와 다른 들여쓰기로 두어 읽기에서 같은 JSON을 다시 쓰는 경우까지 드러낸다.
+    original = None if project is None else (json.dumps(project, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if original is not None:
+        path.write_bytes(original)
+    key = store.root_key(root)
+    m = store.load_manifest(root)
+    folder = m["source"]["refs_dir"]
+    glossary = store.project_glossary(root, m)
+    p = dp.dprompt
+    views, fingerprints, states, tokens = [], [], [], []
+    values = {}
+    for crop in m["crops"]:
+        cid = crop["id"]
+        view = await _w1bi_request(app, "GET", f"/spec?root={key}&crop_id={cid}")
+        views.append(view)
+        ov = store.load_spec_override(root, cid)
+        spec = p.spec_from_manifest(crop, None, folder, glossary, ov)
+        roles = p.v2_roles(spec, root)
+        fields = p.v2_of(ov)
+        defaults = fields or p.v2_of({"_v2": {}})
+        fingerprints.append([p.v2_input_hash(defaults, model, roles), p.v2_input_hash(defaults, model, roles, manual=True)])
+        state = p.v2_state(fields, model, roles, len(p.render(spec)["images"]))
+        states.append(state)
+        tokens.append(v2._token(dp.dvlm, root, cid, roles)[-12:])
+        if state["source"] == "assist":
+            writer, _ = assist._writer_input(root, view, fields["purpose"], fields["user_instruction_ko"])
+            values["writer"] = writer.encode("utf-8")
+    check([(v["state"], s["source"]) for v, s in zip(views, states)] ==
+          [("template", None), ("body", "manual"), ("template", None), ("body", "assist"), ("blocked", None)],
+          f"W2I {case} 템플릿·직접 입력·유효한 AI 작성본·미작성 지시문")
+    values.update(spec=_w1bi_json(_w1ai_normalize(views, root)), hashes=_w1bi_json(fingerprints),
+                  v2_state=_w1bi_json(states), token=_w1bi_json(tokens))
+
+    dp.BMKDesignPatchPrepare().run(handle, **_v2b_args(dp.board.pl, model))
+    jobs = store.load_manifest(root)["jobs"]
+    check({(j["crop_id"], j["template_version"]) for j in jobs} ==
+          {(v["crop_id"], p.BODY_TEMPLATE if v["state"] == "body" else p.TEMPLATE_VERSION)
+           for v in views if v["state"] != "blocked"}, f"W2I {case} 크롭별 Prepare 템플릿·본문 작업")
+    values["prepare"] = _w1bi_json([[j["crop_id"], j["cell_key"], j["prompt"], j["template_version"], j["variant"]] for j in jobs])
+
+    # 상태 폴링의 refs_files_v는 폴더명까지 해시한다. 표본 폴더 이름만 고정하고 파일명·mtime·크기에서 오는 지문은 그대로 비교한다.
+    norm = dp.refs.norm_refs_dir
+    fixed = norm(folder)
+    with patch.object(dp.refs, "norm_refs_dir", side_effect=lambda d: "<root>/refs" if norm(d) == fixed else norm(d)):
+        state = await _w1bi_request(off_app, "GET", f"/state?root={key}")
+        same = await _w1bi_request(off_app, "GET", f"/state?root={key}&since_rev={state['rev']}")
+    check("style_v" not in state and "style_v" not in same and same.get("unchanged") is True,
+          f"W2I {case} 플래그를 끈 앱의 전체·unchanged 응답")
+    state["time"] = re.sub(r"^\d{2}:\d{2}:\d{2}$", "<time>", state["time"])
+    state["root_key"] = state["root_key"].replace(key, "<key>")
+    values.update(state=_w1bi_json(_w1ai_normalize(state, root)), unchanged=_w1bi_json(_w1ai_normalize(same, root)))
+
+    async def stale():
+        rows = (await _w1bi_request(app, "GET", f"/crop_gen?root={key}"))["crops"]
+        return [[r["crop_id"], r["prompt_stale"]] for r in rows]
+
+    before = await stale()
+    check((path.read_bytes() if path.exists() else None) == original, f"W2I {case} 조회·Prepare 뒤 프로젝트 스펙 바이트")
+    for view in views:
+        cid = view["crop_id"]
+        data = {k: view[k] for k in ("crop_id", "seen", "crop_sig")}
+        await _w1bi_request(app, "POST", "/spec", dict(data, root=key, purpose="add", user_instruction_ko="선을 하나 더해 줘"))
+        values["save." + cid] = path.with_name(cid + ".json").read_bytes()
+    after = await stale()
+    check([cid for cid, old in before if old] == [] and [cid for cid, old in after if old] == [views[3]["crop_id"]],
+          f"W2I {case} 지시문을 바꾼 AI 작성본의 낡음 판정")
+    values["prompt_stale"] = _w1bi_json([before, after])
+    return values
+
+
+def _w1bi_local(dp, root, m3, style):
+    vlm = dp.dvlm
+    m = store.load_manifest(root)
+    ids = {c["id"] for c in m["crops"]}
+    project_id = vlm.PROJECT_SPEC_ID
+    path = Path(root, "specs", project_id + ".json")
+    store.write_json_atomic(str(path), m3)
+    human = vlm.project_style_for(root, "targets")
+    crop = m["crops"][0]
+    ctx = vlm.build_crop_ctx(root, m, crop, refs_dir=m["source"]["refs_dir"], glossary={}, backend="mock", memo={})
+    store.write_json_atomic(str(path.with_name("orphan.json")), {})
+    store.write_json_atomic(str(Path(root, vlm.LEDGER_DIR, vlm.WRITE_MARK)), {"specs": [crop["id"]]})
+
+    def warnings():
+        return vlm._orphan_specs(root, ids), vlm.unwritten_specs(root)
+
+    baseline = warnings()
+    check(human == m3["style_note"] and baseline == (["orphan.json"], [crop["id"]]), "W2I 로컬 M3 화풍·기존 경고 대조군")
+    for active in (False, True):
+        record = dict(style, active=active)
+        # M3가 쓴 화풍과 화풍 키가 없는 경우도 확인한다. 두 경우 모두 사람이 적은 화풍은 없다.
+        for control in ({}, {"style_note": human, "_draft": {"written": {"style_note": human}}}):
+            store.write_json_atomic(str(path), control)
+            expected = vlm.project_style_for(root, "targets")
+            store.write_json_atomic(str(path), {"_v2_style": record, **control})
+            check(expected is None and vlm.project_style_for(root, "targets") == expected,
+                  f"W2I 로컬 {active} 사람 화풍 없는 스펙(_draft 존재 {bool(control)})")
+        # _draft를 중간에 두어 실제 병합이 이를 끝으로 옮기는지도 본다.
+        project = {"_v2_style": record, "_draft": m3["_draft"], "style_note": human}
+        store.write_json_atomic(str(path), project)
+        loaded, error = vlm._load_spec(root, project_id)
+        check(error is None and _w1bi_json(loaded) == _w1bi_json(project), f"W2I 로컬 {active} 프로젝트 스펙 읽기·키 순서")
+        note = vlm.project_style_for(root, "targets")
+        check(note == human and warnings() == baseline, f"W2I 로컬 {active} 사람 화풍·고아·미작성 목록 유지")
+
+        def preserved(doc):
+            return (doc is not None and next(iter(doc), None) == "_v2_style" and list(doc)[-1] == "_draft"
+                    and _w1bi_json(doc["_v2_style"]) == _w1bi_json(record))
+
+        current = {"_v2_style": copy.deepcopy(record), **ctx.spec}
+        merged = vlm.merge_spec(current, None, ctx, mode="refresh", project_style=note, provenance={}, apply_mode="targets")
+        check(preserved(merged.spec) and merged.spec.get("style_note") == human, f"W2I 로컬 {active} 크롭 스펙 병합")
+        new_note = "Use light crosshatching."
+        provenance = {"key": "e" * 24, "attempt": 1, "backend": "mock"}
+        for mode in ("fill", "refresh", "force", "preview"):
+            merged = vlm.merge_project(loaded, new_note, mode=mode, provenance=provenance)
+            check(preserved(merged.merged) and (merged.spec is None if mode == "preview" else preserved(merged.spec)),
+                  f"W2I 로컬 {active} 프로젝트 병합 {mode}의 화풍과 _draft 위치")
+        vlm.write_spec(root, project_id, lambda cur: vlm.merge_project(cur, new_note, mode="force", provenance=provenance))
+        saved, error = vlm._load_spec(root, project_id)
+        check(error is None and preserved(saved) and saved["style_note"] == new_note, f"W2I 로컬 {active} M3 갱신 뒤 디스크 화풍 보존")
+
+
+def wave1b_invariant_unit():
+    """D747·D749 — 화풍 미사용 서버의 기준 바이트와 로컬 Spec Draft의 프로젝트 화풍 보존."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import Mock, patch
+
+    section("Wave 1 묶음 1-B — 화풍을 쓰지 않은 프로젝트의 불변 (wave1b_invariant_unit)")
+    dp = _dp_package()
+    srv = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_server")
+    model = "gpt-image-2.6-sunburst"
+    m3 = {"style_note": "Keep soft ink edges.", "_draft": {"version": 1}}
+    style = {"active": False, "style_note_en": "thin ink linework, soft cel shading", "summary_ko": "가는 먹선",
+             "source": "vlm", "ref_file": "design.png", "ref_sha": "a" * 64, "extractor": "dp-style/1",
+             "written_at": "2026-12-09T00:00:00+00:00", "cache": {}}
+
+    async def inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    async def run(out):
+        jobs = types.SimpleNamespace(JobRunner=Mock, routes=lambda runner: ())
+        async with contextlib.AsyncExitStack() as stack:
+            apps = {}
+            for flag in (False, True):
+                config = srv.ServerConfig(str(out), dev_handoff=True, smart_refs=flag, crop_model=True)
+                apps[flag] = srv.make_app(config, jobs_module=jobs)
+                apps[flag].freeze()
+                stack.push_async_callback(apps[flag].cleanup)
+            for case, project in _w1bi_variants(m3, style):
+                home = out / case
+                scope = dp.board.set_scope(_fj_scope(home))
+                try:
+                    handle, root = _w1ai_project(dp, home, "invariant", model, style=False)
+                    values = await _w1bi_read(dp, apps[True], apps[False], handle, root, project, case, model)
+                finally:
+                    dp.board.reset_scope(scope)
+                if case == "A":
+                    baseline = values
+                    actual = {k: hashlib.sha256(v).hexdigest() for k, v in values.items()}
+                    check(actual.keys() == W1B_INVARIANT_SHA256.keys(), "W2I A 다이제스트 항목 전체")
+                    for label, digest in actual.items():
+                        check(digest == W1B_INVARIANT_SHA256.get(label), f"W2I A {label} 기준 바이트")
+                else:
+                    check(values.keys() == baseline.keys(), f"W2I {case} 대조 항목 전체")
+                    for label, value in values.items():
+                        check(value == baseline.get(label), f"W2I {case} {label} A와 바이트 일치")
+        return root
+
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="w1bi_", dir=OUT_ROOT.resolve()) as tmp:
+        out = Path(tmp)
+        # 실제 라우트의 코루틴을 한 스레드에서 끝낸다. 서버 포트·이벤트 루프의 내부 소켓도 열지 않는다.
+        with _v2b_env(dp, out), patch.object(dp.board, "_ENV_PROVIDER", list(dp.board._ENV_PROVIDER)), \
+                patch.object(asyncio, "to_thread", inline), patch.object(srv, "_server_secret", return_value=b"fixture"), \
+                patch.object(dp.refs, "_now", return_value="2020-09-13 12:26:40"), contextlib.closing(run(out)) as call:
+            try:
+                call.send(None)
+            except StopIteration as done:
+                root = done.value
+            else:
+                raise AssertionError("W2I 모의 요청이 비동기 입출력을 기다립니다")
+        with _v2b_env(dp, out, server=False):
+            _w1bi_local(dp, root, m3, style)
+
+
+# ── 갈래 S ────────────────────────────────────────────────────────────
+# (이 줄 아래 ~ 다음 갈래 표지 위 = 갈래 S 의 자리: 도우미 _w1bs_* · wave1b_style_unit)
+# ──────────────────────────────────────────────────────────────────────
+def _w1bs_bad_notes(token):
+    return {"길이": "a" * 241, "개행": "soft\nink", "복귀": "soft\rink", "제어": "soft\x01ink",
+            "탭": "soft\tink", "한글": "가는 ink", "인용 한글": 'ink "가는"', "토큰": "ink " + token,
+            "주소": "https://forge.test/a", "윈도 경로": r"X:\test", "절대 경로": "/Δ/ink",
+            "그림 데이터": "DATA:image/png;base64,abc", "서러게이트": "ink\ud800",
+            "줄 구분": "soft\u2028ink", "문단 구분": "soft\u2029ink", "너비 없는 공백": "soft\u200bink",
+            "BOM": "soft\ufeffink", "방향 제어": "soft\u202eink", "전각 주소": "ｈｔｔｐｓ：／／ｆｏｒｇｅ．ｔｅｓｔ"}
+
+
+def _w1bs_output(style):
+    token = "fake-session-token"
+    good = {"style_note_en": " matte ink ", "summary_ko": "매트한\r\n먹선"}
+    output = lambda data: style._output_style(json.dumps(data), token)
+    check(output(good) == ("matte ink", "매트한 먹선"), "W2S1 영문 앞뒤 공백·요약의 줄 경계")
+    check(output(dict(good, summary_ko="DATA:image/png;base64,...")) == ("matte ink", ""), "W2S1 그림 데이터 요약 가림")
+    check(output(dict(good, summary_ko="가\ud800")) == ("matte ink", "가"), "W2S1 추출 요약의 짝 없는 서러게이트 제거")
+    check(output(dict(good, style_note_en="x" * 240))[0] == "x" * 240, "W2S1 영문 240자 경계")
+    expect_raises(lambda: style._output_style("not json", token), "W2S1 JSON 오류")
+    for data in ([], {}, {"style_note_en": "ink"}, {"summary_ko": ""}, dict(good, style_note_en=1), dict(good, summary_ko=[])):
+        expect_raises(lambda: output(data), "W2S1 객체·필수 문자열 검사")
+    for label, note in {"빈 글": "  ", **_w1bs_bad_notes(token)}.items():
+        expect_raises(lambda: output(dict(good, style_note_en=note)), "W2S1 추출 거절 " + label)
+
+
+class _w1bs_api:
+    """실제 앱에 등록된 처리기를 메모리 요청으로 호출한다. 합성 프로젝트와 Forge 전송 기록은 묶음별로 격리한다."""
+
+    def __init__(self, dp, out):
+        self.dp, self.bd, self.out = dp, dp.board, out
+        self.scope = _fj_scope(out / "home")
+        self.other = dict(_fj_scope(out / "other"), account="other")
+        self.srv = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_server")
+        self.style = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_style")
+        self.dev = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_forge_dev")
+        self.fake = self.dev.FakeForge()
+        self.secret = self.dev.issue_token(self.scope["account"])
+        self.tick = 0.0
+        self.gate = None
+        self.writer_input = {}
+        self.reply = dict(style_note_en="thin ink, soft cel shading", summary_ko="가는 먹선입니다.")
+
+    async def transport(self, method, url, headers, body, timeout):
+        res = await self.fake.handle(method, url, headers, body, timeout)
+        if urllib.parse.urlsplit(url).path == "/api/image/prompt/assist":
+            self.writer_input = json.loads(body)
+            if self.writer_input["prompt"] == self.style.STYLE_REQUEST and res[0] == 200:
+                return self.dev._json(200, {"success": True, "text": json.dumps(self.reply)})
+            if self.gate:
+                arrived, resume = self.gate
+                arrived.set()
+                await resume.wait()
+        return res
+
+    @contextlib.asynccontextmanager
+    async def serving(self, *, forge=True, enabled=True):
+        from unittest.mock import Mock, patch
+        assist = self.style.assist
+        assist_routes, style_routes = assist.routes, self.style.routes
+        cfg = self.srv.ServerConfig(str(self.out / "data"), public_origin="https://studio.test", smart_refs=enabled,
+                                    forge=self.style.forge.ForgeConfig("https://forge.test", media_origins=("https://media.test",)) if forge else None,
+                                    assist_model="fixture-writer" if forge else None)
+        clock = lambda: self.tick
+
+        def timed_style_routes(*args, limit=None, **kw):
+            if limit is not None:
+                reserve, release = limit
+                self.reserve, self.release = Mock(wraps=reserve), Mock(wraps=release)
+                limit = (self.reserve, self.release)
+            return style_routes(*args, limit=limit, clock=clock, **kw)
+
+        with (patch.object(assist, "routes", lambda *a, **kw: assist_routes(*a, clock=clock, **kw)),
+              patch.object(self.style, "routes", timed_style_routes)):
+            self.app = self.srv.make_app(cfg, forge_transport=self.transport)
+        self.app.freeze()
+        try:
+            if forge:
+                sessions = self.app[self.srv._SESSION_KEY]
+                identity = dict(organization_id=self.scope["org"], account_id=self.scope["account"], name="fixture")
+                sid = sessions.create(identity, self.scope, "fixture")
+                sessions.set_token(sid, self.secret, None)
+                sessions.mark_access(self.scope["org"], self.scope["account"], sessions.clock())
+            yield
+        finally:
+            await self.app.cleanup()
+
+    def project(self):
+        scope_token = self.bd.set_scope(self.scope)
+        try:
+            self.handle, root = _fx_project(self.dp, self.scope["input"], "ink", [("001_panel | A: panel", [0, 0, 32, 32])],
+                                            texture(32, 32, 7))
+            self.root, self.key = Path(root), store.root_key(root)
+            self.path = self.root / "specs" / "_project.json"
+            self.refs = self.root / "refs"
+            self.refs.mkdir(exist_ok=True)
+            self.name = "sheet.png"
+            Image.new("RGBA", (1728, 432), (140, 80, 40, 128)).save(self.refs / self.name)
+            m = store.load_manifest(root)
+            m["source"] = dict(m.get("source") or {}, refs_dir=str(self.refs))
+            store.save_manifest(root, m)
+            self.cid, self.base = m["crops"][0]["id"], self.root / m["base"]
+            pl = self.bd.pl
+            pl.update(root, 0, "prepare", dict(pl.defaults(root)["prepare"], model="gpt-image-2.6-sunburst"))
+        finally:
+            self.bd.reset_scope(scope_token)
+
+    async def call(self, method, path, data=None, *, status=200, scope=..., closed=False):
+        from aiohttp.test_utils import make_mocked_request
+        from unittest.mock import AsyncMock
+        url = self.bd.API + "/" + path
+        if method == "GET":
+            url += "?" + urllib.parse.urlencode({"root": self.key, **(data or {})})
+        req = make_mocked_request(method, url, headers={"Content-Type": "application/json"}, app=self.app)
+        req.read = AsyncMock(return_value=json.dumps(data).encode())
+        if callable(closed):
+            req.transport.is_closing.side_effect = closed
+        else:
+            req.transport.is_closing.return_value = closed
+        scope_token = self.bd.set_scope(self.scope if scope is ... else scope)
+        try:
+            response = await (await self.app.router.resolve(req)).handler(req)
+            check(response.status == status, f"W2S {method} /{path} HTTP {response.status} (기대 {status})")
+            self.headers = response.headers
+            return json.loads(response.text)
+        finally:
+            self.bd.reset_scope(scope_token)
+
+    def params(self):
+        return {"root": self.key, "seen": self.bd._vlm()._spec_seen(str(self.path))}
+
+    async def edit(self, data, **kw):
+        return await self.call("POST", "style", {**self.params(), **data}, **kw)
+
+    async def describe(self, *, name=None, changes=None, **kw):
+        data = {**self.params(), "ref_file": self.name if name is None else name, **(changes or {})}
+        return await self.call("POST", "style/describe", data, **kw)
+
+    def read(self):
+        return json.loads(self.path.read_bytes())
+
+    def put(self, doc):
+        store.write_json_atomic(str(self.path), doc)
+
+    def stamp(self):
+        return self.path.read_bytes(), self.path.stat().st_mtime_ns
+
+
+async def _w1bs_deep_project(api, plain):
+    root = str(api.root)
+    cropgen = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_cropgen")
+    raw = b'{"style_note":"x","deep":' + b'[' * 100_000 + b'0' + b']' * 100_000 + b'}'
+    api.path.write_bytes(raw)
+    try:
+        try:
+            view = await api.call("GET", "spec", {"crop_id": api.cid})
+        except RecursionError:
+            check(False, "W2C5 깊은 프로젝트 스펙이 영역 스펙 조회를 중단")
+        else:
+            check(view == plain, "W2C5 깊은 프로젝트 스펙에서도 화풍 없는 AI 작성본과 같은 조회 결과")
+        # Prepare는 화풍을 읽기 전에 별도로 입력 지문(store._spec_paths)을 계산한다.
+        check(api.dp.dprompt.load_style_project(root, api.dp.dvlm) is None, "W2C5 Prepare의 프로젝트 화풍 읽기는 깊은 JSON에서 없음")
+        try:
+            with api.style.store.manifest_lock(root):
+                inputs, _ = cropgen._prompt_inputs(root, store.load_manifest(root))
+        except RecursionError:
+            check(False, "W2C5 깊은 프로젝트 스펙이 영역별 생성 설정 조회를 중단")
+        else:
+            check(api.cid in inputs and not P.project_style_note(inputs[api.cid][3]), "W2C5 영역별 생성 설정의 프로젝트 화풍 없음")
+        await api.call("GET", "style", status=422)
+        check((await api.call("GET", "state"))["style_v"] is None and api.path.read_bytes() == raw,
+              "W2C5 깊은 프로젝트 스펙의 상태 지문 null·파일 보존")
+    finally:
+        api.path.unlink()  # 이 시험이 만든 깊은 JSON
+
+
+async def _w1bs_manual(api):
+    fixture = json.loads((PKG / "tools/fixtures/server_api.json").read_bytes())
+    empty = fixture["style_empty"]["response"]
+    check(await api.call("GET", "style") == empty and not api.path.exists(), "W2S2 빈 프로젝트 응답·파일 없음")
+    null_state = await api.call("GET", "state")
+    check(null_state["style_v"] is None and not api.path.exists(), "W2S2 전체 state 화풍 없음·파일 없음")
+    check(await api.edit({"active": False}) == empty and not api.path.exists(), "W2S2 빈 프로젝트 끄기 무기록")
+    legacy = {"style_note": "legacy finish", "other": [3, 1], "_draft": {"written": {"style_note": "draft"}}}
+    api.put(legacy)
+    original = api.stamp()
+    view = await api.call("GET", "style")
+    check(view == dict(empty, seen=api.params()["seen"]), "W2S2 M3 화풍과 초안은 독립")
+    check((await api.edit({"active": True}, status=400))["reason"] == "no_style", "W2S2 켤 글 없음")
+    for bad in ({}, {"alien": 1}, {"active": 1}, {"seen": None}, {"root": None}, {"style_note_en": 1},
+                {"style_note_en": "", "active": True}, *({"summary_ko": val} for val in
+                  (3, "가" * 401, "가\n나", "가\r나", "가\x02나", "https://forge.test", "DATA:image/PNG"))):
+        await api.edit(bad, status=400)
+    for value in _w1bs_bad_notes(api.secret).values():
+        await api.edit({"style_note_en": value}, status=400)
+    await api.edit({"active": False})
+    check(api.stamp() == original, "W2S2 무변화·거절 뒤 기존 파일 바이트·수정 시각 보존")
+    req = fixture["style_edit"]["request"]
+    manual = await api.edit({k: req[k] for k in ("style_note_en", "summary_ko")})
+    check(manual == dict(fixture["style_edit"]["response"], seen=api.params()["seen"], written_at=manual["written_at"]),
+          "W2S2 직접 편집 응답·공개 필드")
+    doc = api.read()
+    style = doc["_v2_style"]
+    check(list(doc) == ["style_note", "other", "_v2_style", "_draft"] and all(doc[k] == v for k, v in legacy.items()),
+          "W2S2 기존 최상위 값·순서와 _draft 앞 삽입")
+    check(list(style) == ["active", "style_note_en", "summary_ko", "source", "ref_file", "ref_sha", "extractor", "written_at", "cache"]
+          and all(style[k] is None for k in ("ref_file", "ref_sha", "extractor")) and style["cache"] == {}
+          and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", style["written_at"]), "W2S2 저장 순서·직접 편집 출처·UTC 초")
+    first_state = await api.call("GET", "state")
+    check(first_state["rev"] == null_state["rev"] and re.fullmatch(r"[0-9a-f]{12}", first_state["style_v"]), "W2S2 전체 state 지문")
+    v = await api.edit({"summary_ko": "수정한 요약"})
+    polled = await api.call("GET", "state", {"since_rev": first_state["rev"]})
+    check(v == dict(manual, seen=v["seen"], summary_ko="수정한 요약") and polled["unchanged"]
+          and polled["style_v"] == P.style_v(api.read()) != first_state["style_v"], "W2S2 요약만 바뀌어도 unchanged에 새 지문")
+    stamp = api.stamp()
+    check(await api.edit({"style_note_en": manual["style_note_en"], "active": True}) == v and api.stamp() == stamp,
+          "W2S2 같은 글·활성·시각·바이트 무변화")
+    stale = await api.edit({"seen": "old", "summary_ko": "다른 창"}, status=409)
+    check(stale["reason"] == "stale" and stale["style"] == v and api.stamp() == stamp, "W2S2 수동 편집 stale의 현재 본문")
+    for malformed in ("wrong", {"active": True, "style_note_en": 2, "summary_ko": [], "source": {},
+                                "ref_file": False, "written_at": 0}, {"active": True, "style_note_en": "x" * 241}):
+        api.put({**doc, "_v2_style": malformed})
+        got = await api.call("GET", "style")
+        check(got == dict(empty, seen=api.params()["seen"], style_note_en="x" * 241 if isinstance(malformed, dict)
+                          and isinstance(malformed.get("style_note_en"), str) else ""), "W2S2 수동으로 깨진 필드의 응답")
+    api.path.write_bytes(b"{")
+    stamp = api.stamp()
+    broken = await api.call("GET", "style", status=422)
+    check("JSON" in broken["error"] and (await api.call("GET", "state"))["style_v"] is None and api.stamp() == stamp,
+          "W2S2 깨진 프로젝트 읽기 오류·폴링 null·원본 보존")
+    reordered = {"_v2_style": style, **legacy}
+    api.put(reordered)
+    await api.edit({"summary_ko": "새 요약"})
+    check(list(api.read()) == list(reordered) and all(api.read()[k] == v for k, v in legacy.items()),
+          "W2S2 이미 있던 화풍 키는 해당 위치에서 편집")
+    accented = "café-style gouache"
+    saved = await api.edit({"style_note_en": accented})
+    check(saved["style_note_en"] == accented == api.read()["_v2_style"]["style_note_en"], "W2S2 악센트가 있는 라틴 문자 저장")
+
+
+async def _w1bs_extraction(api):
+    from unittest.mock import patch
+    path = api.refs / api.name
+    raw = path.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    calls = len(api.fake.calls)
+    paths = {(r.method, r.resource.canonical) for r in api.app.router.routes() if "/style" in r.resource.canonical}
+    check(paths == {(method, api.bd.API + path) for method, path in
+                    (("GET", "/style"), ("POST", "/style"), ("POST", "/style/describe"))}, "W2S3 플래그 켠 앱의 라우트 셋")
+    result = await api.describe()
+    view = await api.call("GET", "style")
+    check(result == dict(view, cached=False, status="written", forge_calls=1) and view["active"] and view["source"] == "vlm"
+          and view["ref_file"] == api.name and not view["stale_ref"] and all(view[k] == v for k, v in api.reply.items()),
+          "W2S3 추출 성공 응답과 읽기 일치")
+    check(len(api.fake.calls) == calls + 1 and list(api.fake.calls)[-1] == ("POST", "/api/image/prompt/assist"), "W2S3 작성기 1회만")
+    req = api.writer_input
+    expected_system = ("Analyze ONLY the rendering finish of this image: line art weight/color, shading style, brushstroke/paint texture, "
+                       "material rendering, and color grading finish. Do NOT mention characters, outfits, equipment, poses, anatomy, "
+                       "composition, background, objects, or light source direction. Return ONLY a JSON object with `style_note_en` "
+                       "(concise English noun-phrase style description, <= 240 chars, lowercase comma-separated phrases) and "
+                       "`summary_ko` (1 Korean sentence <= 100 chars).")
+    check(req["system"] == expected_system and req["prompt"] == "Describe the rendering finish of the attached image as instructed."
+          and req["model"] == "fixture-writer", "W2S3 작성기 입력 계약 원문·모델")
+    prefix, image = req["image"].split(",", 1)
+    with Image.open(io.BytesIO(base64.b64decode(image, validate=True))) as jpg, Image.open(io.BytesIO(raw)) as original:
+        pixel = P.flatten_ref(original)[0, 0]
+        check(prefix == "data:image/jpeg;base64" and jpg.format == "JPEG" and jpg.size == (1536, 384)
+              and max(abs(jpg.getpixel((0, 0))[i] - int(pixel[i])) for i in range(3)) <= 2, "W2S3 레퍼런스 평탄화·축소·JPEG")
+    record = api.read()["_v2_style"]
+    entry = record["cache"][sha]
+    check(entry == {**api.reply, "extractor": "dp-style/1", "written_at": result["written_at"]} and record["ref_sha"] == sha
+          and list(entry) == ["style_note_en", "summary_ko", "extractor", "written_at"], "W2S3 원본 파일 sha256·캐시 필드")
+    for active in (False, True):
+        toggled = await api.edit({"style_note_en": view["style_note_en"], "active": active})
+        check(toggled == dict(view, active=active, seen=toggled["seen"]) and api.read()["_v2_style"]["cache"] == {sha: entry},
+              f"W2S3 같은 글·활성 {active}·추출 출처 보존")
+    await api.edit({"active": False})
+    restored = await api.edit({"active": True})
+    check(restored == dict(view, seen=restored["seen"]), "W2S3 활성만으로 저장된 추출 글·출처 되살림")
+    path.write_bytes(raw + b"changed")
+    check((await api.call("GET", "style"))["stale_ref"], "W2S3 레퍼런스 바이트 변경")
+    path.unlink()
+    check((await api.call("GET", "style"))["stale_ref"], "W2S3 사라진 레퍼런스")
+    path.write_bytes(raw)
+    # 원화의 투명한 부분은 가장 가까운 불투명 픽셀 색으로 채워져야 한다.
+    base_picture = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+    base_picture.putpixel((16, 16), (10, 100, 120, 255))
+    base_picture.save(api.base)
+    base = await api.describe(name="__base__")
+    base_bytes = api.base.read_bytes()
+    check(base["ref_file"] == "__base__" and not base["stale_ref"]
+          and api.read()["_v2_style"]["ref_sha"] == hashlib.sha256(base_bytes).hexdigest(), "W2S3 원화 추출·파일 지문")
+    with Image.open(io.BytesIO(base64.b64decode(api.writer_input["image"].split(",", 1)[1]))) as jpg:
+        check(max(abs(a - b) for a, b in zip(jpg.getpixel((0, 0)), (10, 100, 120))) <= 2, "W2S3 원화 평탄화 방식")
+    api.base.write_bytes(base_bytes + b"changed")
+    check((await api.call("GET", "style"))["stale_ref"], "W2S3 원화 바이트 변경")
+    api.base.write_bytes(base_bytes)
+    count = len(api.fake.calls)
+    hit = await api.describe()
+    check(hit["cached"] and hit["forge_calls"] == 0 and len(api.fake.calls) == count
+          and list(api.read()["_v2_style"]["cache"])[-1] == sha, "W2S3 캐시 재선택·전송 0·최근 순서")
+    forced = await api.describe(changes={"force": True})
+    check(not forced["cached"] and forced["forge_calls"] == 1 and len(api.fake.calls) == count + 1, "W2S3 강제 재추출")
+    for field, obsolete in (("extractor", "dp-style/0"), ("style_note_en", api.secret)):
+        doc = api.read()
+        doc["_v2_style"]["cache"][sha][field] = obsolete
+        api.put(doc)
+        miss = await api.describe()
+        check(not miss["cached"] and miss["forge_calls"] == 1, "W2S3 낡거나 현재 검사에 걸린 캐시 미스 " + field)
+    doc = api.read()
+    doc["_v2_style"]["cache"][sha]["style_note_en"] = "soft\u200bink"
+    api.put(doc)
+    calls = len(api.fake.calls)
+    miss = await api.describe()
+    check(not miss["cached"] and miss["forge_calls"] == 1 and len(api.fake.calls) == calls + 1
+          and miss["style_note_en"] == api.reply["style_note_en"], "W2S3 보이지 않는 문자가 든 캐시 글 재추출")
+    cache = api.read()["_v2_style"]["cache"]
+    blank = await api.edit({"style_note_en": " \t\n"})
+    check(blank["active"] is False and blank["style_note_en"] == "" and cache and api.read()["_v2_style"]["cache"] == cache,
+          "W2S3 공백·탭·개행뿐인 화풍 글은 해제하고 추출 기억은 보존")
+    trimmed = await api.edit({"style_note_en": "ink wash\n"})
+    check(trimmed["active"] is True and trimmed["style_note_en"] == "ink wash" == api.read()["_v2_style"]["style_note_en"],
+          "W2S3 화풍 끝의 개행은 제거한 뒤 저장")
+    manual = await api.edit({"style_note_en": "dry brush", "active": False})
+    check(manual["source"] == "manual" and manual["summary_ko"] == "" and not manual["active"] and manual["ref_file"] is None
+          and api.read()["_v2_style"]["cache"] == cache, "W2S3 직접 편집 때 추출 출처 해제·캐시 보존")
+    cleared = await api.edit({"style_note_en": " "})
+    check(not cleared["active"] and all(cleared[k] == "" for k in ("style_note_en", "summary_ko"))
+          and cleared["source"] is None and api.read()["_v2_style"]["cache"] == cache, "W2S3 해제·캐시 보존")
+    stamp = api.stamp()
+    check(await api.edit({"style_note_en": ""}) == cleared and api.stamp() == stamp, "W2S3 재해제 시각·바이트 보존")
+    held = api.refs / api.style.drefs.HELD_DIR
+    held.mkdir(exist_ok=True)
+    (held / "held.png").write_bytes(raw)
+    await api.describe(name="held.png", status=404)
+    await api.describe(name=held.name + "/held.png", status=400)
+    await api.describe(name="gone.png", status=404)
+    await api.describe(name="../sheet.png", status=400)
+    await api.describe(changes={"ref_file": 2}, status=400)
+    await api.describe(changes={"force": 0}, status=400)
+    await api.describe(changes={"extra": True}, status=400)
+    await api.describe(scope=api.other, status=404)
+    check((await api.describe(scope=None, status=401))["reason"] == "no_session", "W2S3 세션 없는 추출")
+    with patch.dict(os.environ, {"BMK_DP_MOCK_API": "1"}):
+        check((await api.describe(status=409))["reason"] == "no_backend", "W2S3 mock 우선 프로젝트")
+    count = len(api.fake.calls)
+    stale = await api.describe(changes={"seen": "old", "force": True}, status=409)
+    check(stale["style"] == cleared and stale["reason"] == "stale" and len(api.fake.calls) == count, "W2S3 Forge 전 stale")
+
+
+async def _w1bs_writer_notes(api):
+    from unittest.mock import patch
+    for label, note in _w1bs_bad_notes(api.secret).items():
+        api.tick += 61
+        stamp = api.stamp()
+        with patch.dict(api.reply, style_note_en=note):
+            res = await api.describe(changes={"force": True})
+        check(res.get("reason") == "bad_output" and res["status"] == "failed" and res["forge_calls"] == 1
+              and api.stamp() == stamp, "W2S3 추출 결과 거절·파일 보존 " + label)
+
+
+async def _w1bs_summaries(api):
+    from unittest.mock import patch
+    stamp = api.stamp()
+    res = await api.edit({"summary_ko": "가\ud800"}, status=400)
+    check(res.get("error") == "화풍 요약에 잘못된 유니코드 문자가 있습니다." and api.stamp() == stamp,
+          "W2S2 직접 편집 요약의 서러게이트 거절·파일 보존")
+
+    sha = hashlib.sha256((api.refs / api.name).read_bytes()).hexdigest()
+    middle = len(api.secret) // 2
+    split_token = api.secret[:middle] + "\n" + api.secret[middle:]
+    for label, value, expected in (("여러 줄", "가는\r\n먹선\n질감", "가는 먹선 질감"),
+                                   ("그림 데이터", "DATA:image/png;base64,abc", ""),
+                                   ("401자", "가" * 401, "가" * 400),
+                                   ("토큰", "먹선" + api.secret + "질감", "먹선질감"),
+                                   ("줄바꿈으로 갈린 토큰", split_token, ""),
+                                   ("서러게이트", "가\ud800", "가"), ("문자열 아님", 17, "")):
+        doc = api.read()
+        doc["_v2_style"]["summary_ko"] = "이전 요약"
+        doc["_v2_style"]["cache"][sha]["summary_ko"] = value
+        # JSON 이스케이프로 저장해 손으로 입력한 짝 없는 서러게이트도 재현한다.
+        api.path.write_bytes(json.dumps(doc, ensure_ascii=True).encode("ascii"))
+        count = len(api.fake.calls)
+        hit = await api.describe()
+        check(hit.get("cached") is True and hit.get("forge_calls") == 0 and len(api.fake.calls) == count
+              and hit.get("summary_ko") == expected == api.read()["_v2_style"]["summary_ko"],
+              "W2S3 적중한 캐시 요약 정리·전송 0·저장 일치 " + label)
+        check(api.read()["_v2_style"]["cache"][sha]["summary_ko"] == expected, "W2S3 적중 뒤 캐시 항목의 요약 정리 " + label)
+
+    api.tick += 61
+    with patch.dict(api.reply, summary_ko=split_token):
+        fresh = await api.describe(changes={"force": True})
+    saved = api.read()["_v2_style"]
+    check(fresh.get("status") == "written" and fresh.get("summary_ko") == "" == saved["summary_ko"] == saved["cache"][sha]["summary_ko"],
+          "W2S3 줄바꿈으로 갈린 토큰을 새 추출의 응답·저장·캐시에서 제거")
+
+
+async def _w1bs_storage_error(api):
+    from unittest import TestCase
+    from unittest.mock import call, patch
+    api.tick += 61
+    stamp = api.stamp()
+    message = "화풍을 저장하지 못했습니다 — 잠시 뒤 다시 시도해 주세요."
+    denied = PermissionError(13, "fixture write denied", str(api.path))
+    calls = len(api.fake.calls)
+    api.release.reset_mock()
+    with patch.object(api.style.store, "write_json_atomic", side_effect=denied) as writer:
+        manual = await api.edit({"style_note_en": "pencil hatching"}, status=500)
+        check(manual == {"error": message} and str(api.path) not in manual["error"] and api.stamp() == stamp,
+              "W2S5 직접 편집 쓰기 실패의 고정 문구·경로 가림·원본 보존")
+        with TestCase().assertLogs(api.style.__name__, level="INFO") as logs:
+            res = await api.describe(changes={"force": True}, status=500)
+        check(res == {"error": message} and api.stamp() == stamp and writer.call_count == 2 and len(api.fake.calls) == calls + 1,
+              "W2S5 추출 쓰기 실패의 고정 문구·원본 보존")
+        check(len(logs.records) == 1 and re.fullmatch(r"POST /style/describe io_error \d+\.\d{3}s", logs.records[0].getMessage()),
+              "W2S5 추출 쓰기 실패 로그 io_error")
+        check(api.release.call_args_list == [call((api.scope["org"], api.scope["account"]))], "W2S5 쓰기 실패 때 한도 한 번 해제")
+    retried = await api.describe(changes={"force": True})
+    check(retried.get("status") == "written" and retried["forge_calls"] == 1 and len(api.fake.calls) == calls + 2,
+          "W2S5 쓰기 실패 직후 같은 계정에서 다시 추출")
+
+    await api.edit({"active": False})  # 같은 초에 캐시를 다시 써도 실제 저장이 필요하게 한다.
+    stamp = api.stamp()
+    calls = len(api.fake.calls)
+    api.reserve.reset_mock()
+    api.release.reset_mock()
+    with patch.object(api.style.store, "write_json_atomic", side_effect=denied) as writer:
+        hit = await api.describe(status=500)
+    check(hit == {"error": message} and writer.call_count == 1 and api.stamp() == stamp and len(api.fake.calls) == calls
+          and api.reserve.call_count == api.release.call_count == 0, "W2S5 적중 쓰기 실패의 고정 문구·파일 보존·예약과 해제 없음")
+
+    with (patch.object(api.style.store, "write_json_atomic", side_effect=TimeoutError("timed out")),
+          TestCase().assertLogs(api.style.__name__, level="INFO") as logs):
+        expired = await api.describe(changes={"force": True}, status=500)
+    check(expired == {"error": message} and api.stamp() == stamp and len(api.fake.calls) == calls + 1
+          and api.reserve.call_args_list == api.release.call_args_list == [call((api.scope["org"], api.scope["account"]))],
+          "W2S5 쓰기 중 OS 시간 초과는 500·원본 보존·예약 반환")
+    check(len(logs.records) == 1 and re.fullmatch(r"POST /style/describe io_error \d+\.\d{3}s", logs.records[0].getMessage()),
+          "W2S5 쓰기 중 OS 시간 초과 로그 io_error")
+
+
+async def _w1bs_encoding(api):
+    message = {"error": "프로젝트 스펙에 저장할 수 없는 문자가 있습니다 — 파일을 확인해 주세요."}
+    api.tick += 61
+    style = {"active": True, "source": "vlm", "style_note_en": "ink wash", "ref_file": "ref\ud800.png"}
+    api.path.write_bytes(json.dumps({"_v2_style": style}).encode("ascii"))
+    stamp = api.stamp()
+    check(await api.edit({"active": False}, status=422) == message and api.stamp() == stamp,
+          "W2S5 직접 편집이 보존할 파일 이름의 인코딩 실패는 고정 문구·파일 보존")
+
+    sha = hashlib.sha256((api.refs / api.name).read_bytes()).hexdigest()
+    cache = {sha: {**api.reply, "extractor": api.style.dprompt.STYLE_EXTRACTOR}, "other": {"summary_ko": "\ud800"}}
+    for cached, doc in ((False, {"user_field": "\ud800"}), (True, {"_v2_style": {"cache": cache}})):
+        api.path.write_bytes(json.dumps(doc).encode("ascii"))
+        stamp = api.stamp()
+        calls = len(api.fake.calls)
+        api.reserve.reset_mock()
+        api.release.reset_mock()
+        res = await api.describe(status=422)
+        check(res == message and api.stamp() == stamp, f"W2S5 인코딩할 수 없는 추출 문서의 고정 문구·파일 보존 (cached={cached})")
+        check(len(api.fake.calls) == calls and api.reserve.call_args_list == api.release.call_args_list,
+              f"W2S5 인코딩할 수 없는 추출 문서의 Forge 호출 0·예약 잔여 0 (cached={cached})")
+
+    for extract in (False, True):
+        api.path.write_bytes(json.dumps({"_v2_style": {"style_note_en": "ink\ud800"}}).encode("ascii"))
+        if extract:
+            res = await api.describe()
+            expected = api.reply["style_note_en"]
+        else:
+            res = await api.edit({"style_note_en": "matte ink"})
+            expected = "matte ink"
+        check(res.get("active") is True and res.get("style_note_en") == expected == api.read()["_v2_style"]["style_note_en"],
+              f"W2S5 이번 저장에서 교체할 화풍 글만 깨진 경우 복구 (extract={extract})")
+
+
+async def _w1bs_before_commit(api):
+    from unittest.mock import call, patch
+    api.tick += 61
+    output = api.style._output_style
+    closed = threading.Event()
+    released_once = [call((api.scope["org"], api.scope["account"]))]
+
+    def close_after_output(*args):
+        pair = output(*args)
+        closed.set()
+        return pair
+
+    stamp = api.stamp()
+    calls = len(api.fake.calls)
+    api.release.reset_mock()
+    cancelled = False
+    with patch.object(api.style, "_output_style", close_after_output), patch.dict(api.reply, style_note_en="etched ink"):
+        try:
+            await api.describe(changes={"force": True}, closed=closed.is_set)
+        except asyncio.CancelledError:
+            cancelled = True
+    check(closed.is_set() and cancelled and len(api.fake.calls) == calls + 1 and api.stamp() == stamp,
+          "W2S5 출력 검사 뒤 연결이 끊기면 저장 직전 취소·원본 보존")
+    check(api.release.call_args_list == released_once, "W2S5 저장 직전 끊김에서 한도 한 번 해제")
+
+    def expire_after_output(*args):
+        pair = output(*args)
+        api.tick += 91
+        return pair
+
+    stamp = api.stamp()
+    calls = len(api.fake.calls)
+    api.release.reset_mock()
+    with patch.object(api.style, "_output_style", expire_after_output), patch.dict(api.reply, style_note_en="layered gouache"):
+        res = await api.describe(changes={"force": True})
+    check(res.get("status") == "failed" and res.get("reason") == "timeout" and res["forge_calls"] == 1
+          and len(api.fake.calls) == calls + 1 and api.stamp() == stamp, "W2S5 출력 검사 뒤 마감이면 저장 직전 timeout·원본 보존")
+    check(api.release.call_args_list == released_once, "W2S5 저장 직전 마감에서 한도 한 번 해제")
+
+    # 요청 태스크의 취소가 전송 계층의 닫힘 표시보다 먼저 도착할 수도 있다.
+    # 저장 스레드를 decide 직전에서 기다리게 해 처리기가 끝난 뒤에도 쓰기가 차단되는지 확인한다.
+    vlm = api.bd._vlm()
+    write_spec = vlm.write_spec
+    loop = asyncio.get_running_loop()
+    entered, finished = asyncio.Event(), asyncio.Event()
+    resume = threading.Event()
+
+    def paused_write(root, crop_id, decide):
+        def paused_decide(cur):
+            loop.call_soon_threadsafe(entered.set)
+            if not resume.wait(10):
+                raise AssertionError("저장 스레드 재개 대기 초과")
+            return decide(cur)
+
+        try:
+            return write_spec(root, crop_id, paused_decide)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    stamp = api.stamp()
+    api.release.reset_mock()
+    with patch.object(vlm, "write_spec", paused_write), patch.dict(api.reply, style_note_en="fine stippling"):
+        task = asyncio.create_task(api.describe(changes={"force": True}))
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        finally:
+            resume.set()
+            await asyncio.wait_for(finished.wait(), 10)
+    check(task.cancelled() and api.stamp() == stamp and api.release.call_args_list == released_once,
+          "W2S5 처리기 취소 뒤 재개한 저장 스레드의 원본 보존·한도 한 번 해제")
+
+
+async def _w1bs_races(api):
+    from unittest.mock import patch
+    vlm = api.bd._vlm()
+    original_write = vlm.write_spec
+    for case in ("직접 편집", "캐시 적중", "캐시 미스"):
+        def changed(root, crop_id, decide):
+            def race(cur):
+                # 원래 write_spec 이 스펙을 읽은 뒤 콜백이 실행되기 직전에 다른 편집기가 쓴다.
+                doc = api.read()
+                doc["_v2_style"]["summary_ko"] = "다른 창에서 저장 " + case
+                api.put(doc)
+                return decide(cur)
+            return original_write(root, crop_id, race)
+
+        count = len(api.fake.calls)
+        with patch.object(vlm, "write_spec", changed):
+            if case == "직접 편집":
+                res = await api.edit({"style_note_en": "other ink"}, status=409)
+            else:
+                res = await api.describe(changes={"force": case == "캐시 미스"}, status=409)
+        view = await api.call("GET", "style")
+        check(res["reason"] == "stale" and res["style"] == view and view["summary_ko"] == "다른 창에서 저장 " + case
+              and len(api.fake.calls) == count + int(case == "캐시 미스"), "W2S4 잠금 안 stale·최신 본문 " + case)
+
+
+async def _w1bs_failures(api):
+    from unittest.mock import patch
+    accounts = api.app[api.srv._FORGE_KEY]
+    api.tick += 61
+    stamp = api.stamp()
+    (api.refs / "broken.png").write_bytes(b"not a picture")
+    await api.describe(name="broken.png", status=422)
+    error = api.style.forge.ForgeError
+    for where, method, result, reason, n in (
+            (accounts, "ensure_access", error("unreachable", kind="timeout"), "timeout", 0),
+            (accounts.client, "prompt_assist", TimeoutError(), "timeout", 1),
+            (accounts.client, "prompt_assist", {"ok": False, "error": "failed " + api.secret}, "writer", 1),
+            (accounts.client, "prompt_assist", {"ok": False, "error": "data:image/jpeg;base64,bad"}, "writer", 1),
+            (accounts.client, "prompt_assist", {"ok": True, "text": "invalid"}, "bad_output", 1)):
+        kwargs = {"side_effect": result} if isinstance(result, Exception) else {"return_value": result}
+        with patch.object(where, method, **kwargs) as mocked:
+            res = await api.describe(changes={"force": True})
+        check(res == dict(ok=True, status="failed", reason=reason, seen=api.params()["seen"], cached=False, forge_calls=n,
+                          error=res["error"]) and mocked.await_count == 1 and api.secret not in res["error"] and api.stamp() == stamp,
+              "W2S5 작성 실패 응답·무재시도·원본 보존 " + reason)
+        if isinstance(result, dict) and "data:image/" in result.get("error", ""):
+            check(res["error"] == "", "W2S5 그림 데이터 오류 문구 가림")
+    for reason, status, tag in (("forbidden", 403, "no_access"), ("unreachable", 503, "forge_unreachable")):
+        with patch.object(accounts, "ensure_access", side_effect=error(reason)):
+            check((await api.describe(changes={"force": True}, status=status))["reason"] == tag, "W2S5 접근 확인 " + tag)
+    async def slow_access(scope):
+        api.tick += 30
+
+    async def late_reply(token, **kw):
+        check(kw["timeout"] == 60, "W2S5 권한 확인 30초를 뺀 마감 전달")
+        api.tick += 60
+        return {"ok": True, "text": json.dumps(api.reply)}
+
+    with patch.object(accounts, "ensure_access", slow_access), patch.object(accounts.client, "prompt_assist", late_reply):
+        res = await api.describe(changes={"force": True})
+    check(res["reason"] == "timeout" and res["forge_calls"] == 1 and api.stamp() == stamp, "W2S5 전체 마감 뒤 도착한 정상 응답 무기록")
+    for forced in (False, True):
+        try:
+            await api.describe(changes={"force": forced}, closed=True)
+        except asyncio.CancelledError:
+            check(api.stamp() == stamp, f"W2S5 끊긴 요청 저장 생략 (force={forced})")
+        else:
+            check(False, "W2S5 끊긴 요청 취소")
+    with patch.object(accounts.client, "prompt_assist", side_effect=error("unauthorized")):
+        check((await api.describe(changes={"force": True}, status=401))["reason"] == "forge_auth"
+              and accounts.context(api.scope)["token_of"]() is None and api.stamp() == stamp, "W2S5 작성 인증 오류·토큰 거부")
+
+
+async def _w1bs_lru(api):
+    # 매 요청이 같은 초에 끝나도 재선택은 현재 ref_sha 변경과 한 번에 저장되어 올바른 항목이 빠진다.
+    from unittest.mock import patch
+    keys = []
+    doc = api.read()
+    doc["_v2_style"]["cache"] = {}
+    api.put(doc)
+    api.tick += 61
+    with patch.object(api.style, "_now", return_value="2026-12-03T08:15:00+00:00"):
+        for i in range(17):
+            if i == 10:
+                api.tick += 61
+            if i == 16:
+                before = len(api.fake.calls)
+                hit = await api.describe(name="lru0.png")
+                check(hit["cached"] and len(api.fake.calls) == before and list(api.read()["_v2_style"]["cache"]) == keys[1:] + keys[:1],
+                      "W2S6 같은 초에 16건 중 첫 항목 재선택·디스크 순서")
+                stamp = api.stamp()
+                await api.describe(name="lru0.png")
+                check(api.stamp() == stamp, "W2S6 같은 초에 현재 항목을 다시 선택하면 파일 그대로")
+            name = f"lru{i}.png"
+            path = api.refs / name
+            Image.new("RGB", (8, 8), (i, 80, 80)).save(path)
+            keys.append(hashlib.sha256(path.read_bytes()).hexdigest())
+            await api.describe(name=name)
+    check(list(api.read()["_v2_style"]["cache"]) == [*keys[2:16], keys[0], keys[16]], "W2S6 17번째 추출은 가장 오래된 둘째 항목만 축출")
+    vlm = api.bd._vlm()
+    stamp = api.stamp()
+
+    def reorder_only(cur):
+        record = cur["_v2_style"]
+        reversed_cache = dict(reversed(list(record["cache"].items())))
+        return vlm.MergeResult({**cur, "_v2_style": dict(record, cache=reversed_cache)}, True, [], False, False, [])
+
+    with api.style.store.manifest_lock(str(api.root)):
+        result, _ = vlm.write_spec(str(api.root), vlm.PROJECT_SPEC_ID, reorder_only)
+    check(not result.changed and api.stamp() == stamp, "W2S6 공용 저장기의 키 순서만 바꾼 쓰기 생략")
+
+
+async def _w1bs_limit(api):
+    api.tick += 61
+    await api.describe()  # 한도를 소비하는 다른 분에 적중 항목을 마련해 둔다.
+    api.tick += 61
+    crop = {"root": api.key, "crop_id": api.cid}
+    view = await api.call("GET", "spec", crop)
+    edit = {**crop, "crop_sig": view["crop_sig"], "seen": view["seen"], "purpose": "detail", "user_instruction_ko": "테두리 보정"}
+    view = await api.call("POST", "spec", edit)
+    arrived, resume = asyncio.Event(), asyncio.Event()
+    api.gate = arrived, resume
+    task = asyncio.create_task(api.call("POST", "prompt/assist", {**crop, "seen": view["seen"], "crop_sig": view["crop_sig"]}))
+    try:
+        await asyncio.wait_for(arrived.wait(), 10)
+        count = len(api.fake.calls)
+        hit = await api.describe()
+        busy = await api.describe(changes={"force": True}, status=409)
+        check(hit["cached"] and hit["forge_calls"] == 0 and busy["reason"] == "busy" and len(api.fake.calls) == count,
+              "W2S7 지시문 작성 중 캐시 적중은 예약 없이 성공·미스는 busy")
+    finally:
+        resume.set()
+        api.gate = None
+        written = await task
+    check(written["status"] == "written", "W2S7 지시문 작성 완료")
+    for _ in range(11):
+        await api.describe(changes={"force": True})
+    count = len(api.fake.calls)
+    res = await api.describe(changes={"force": True}, status=429)
+    check(res["reason"] == "rate_limited" and api.headers.get("Retry-After") == "60" and len(api.fake.calls) == count,
+          "W2S7 지시문 1회와 화풍 11회를 같은 분당 한도에 계산")
+    check((await api.describe())["cached"] and len(api.fake.calls) == count, "W2S7 분당 한도 소진 뒤에도 적중")
+
+
+def wave1b_style_unit():
+    """Wave 1 묶음 1-B 갈래 S(명세 D728–D731·D734·D735 · §4.2 ①–③) — _v2_style 저장 꼴 · GET /style · POST /style(직접 편집·끄기) ·
+    POST /style/describe(캐시·추출·출력 검증·한도 공유) · 잠금 안의 seen 재확인 · GET /state 의 style_v. --quick 포함."""
+    section("Wave 1 묶음 1-B — 프로젝트 화풍 저장·라우트 (wave1b_style_unit)")
+    from tempfile import mkdtemp
+    from unittest import TestCase
+    from unittest.mock import patch
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    api = _w1bs_api(_dp_package(), Path(mkdtemp(prefix="wave1b_style_", dir=OUT_ROOT.resolve())))
+    _w1bs_output(api.style)
+
+    async def run():
+        async with api.serving():
+            api.project()
+            await _w1bs_manual(api)
+            await _w1bs_extraction(api)
+            await _w1bs_races(api)
+            await _w1bs_writer_notes(api)
+            await _w1bs_summaries(api)
+            await _w1bs_storage_error(api)
+            await _w1bs_before_commit(api)
+            await _w1bs_encoding(api)
+            await _w1bs_lru(api)
+            await _w1bs_limit(api)
+            await _w1bs_failures(api)
+        async with api.serving(forge=False):
+            check((await api.describe(status=409))["reason"] == "no_backend", "W2S8 Forge 없는 앱의 추출")
+            check((await api.edit({"style_note_en": "pencil"}))["source"] == "manual" and
+                  (await api.call("GET", "style"))["style_note_en"] == "pencil", "W2S8 Forge 없는 앱의 직접 편집·읽기")
+        async with api.serving(forge=False, enabled=False):
+            full = await api.call("GET", "state")
+            polled = await api.call("GET", "state", {"since_rev": full["rev"]})
+            check("style_v" not in full and "style_v" not in polled and polled["unchanged"], "W2S8 플래그 꺼짐 전체·unchanged 응답")
+
+    with (patch.object(api.srv, "_server_secret", return_value=bytes(32)), patch.dict(os.environ, {"BMK_DP_MOCK_API": "0"}),
+          TestCase().assertLogs(api.style.__name__, level="INFO") as logs):
+        asyncio.run(run())
+    check(all(re.fullmatch(r"POST /style/describe [a-z_]+ \d+\.\d{3}s", row.getMessage()) for row in logs.records),
+          "W2S8 로그에는 결과와 소요 시간만 기록")
+    previous = {"cache": {"sha": "잘못된 항목", "other": {"summary_ko": "보존"}}}
+    recovered = api.style._extracted(previous, "ref.png", "sha", "ink wash", "먹선", cached=True)
+    entry = {"style_note_en": "ink wash", "summary_ko": "먹선", "extractor": api.style.dprompt.STYLE_EXTRACTOR,
+             "written_at": recovered["written_at"]}
+    check(recovered["cache"] == {"other": {"summary_ko": "보존"}, "sha": entry},
+          "W2S3 적중 뒤 객체가 아닌 항목은 현재 추출 값으로 복구")
+
+
+# ── 갈래 P ────────────────────────────────────────────────────────────
+# (이 줄 아래 ~ 묶음 끝 표지 위 = 갈래 P 의 자리: 도우미 _w1bp_* · wave1b_prompt_unit)
+# ──────────────────────────────────────────────────────────────────────
+def _w1bp_rules():
+    note = "Thin ink lines."
+    project = {"_v2_style": {"active": True, "style_note_en": "  " + note + "  "}}
+    v2 = P.v2_of({"_v2": {"purpose": "detail"}})
+    for label, doc, crop_note, entry, expected in (
+        ("템플릿", project, "", None, None), ("잘못된 v2", project, "", {"invalid": "오류"}, None),
+        ("크롭 화풍", project, "ink", v2, None), ("공백인 크롭 화풍", project, " \t", v2, note),
+        ("크롭에서 끔", project, "", dict(v2, use_project_style=False), None),
+        ("프로젝트에서 끔", {"_v2_style": {"active": False, "style_note_en": note}}, "", v2, None),
+        ("없음", None, "", v2, None), ("형식 오류", {"_v2_style": []}, "", v2, None),
+        ("M3 화풍만", {"style_note": note, "_draft": {}}, "", v2, None), ("정상", project, "", v2, note),
+    ):
+        check(P.v2_effective_style(doc, {"style_note": crop_note}, entry) == expected, f"W2P1 유효 화풍 — {label}")
+
+    old = {"notes": "memo", "_draft": {"source": "fixture"}}
+    off = P.v2_update(old, use_project_style=False)
+    check(P.v2_of(off)["use_project_style"] is False and list(off) == ["notes", "_v2", "_draft"]
+          and P.v2_update(off, use_project_style=None) == off, "W2P2 화풍만 끈 기본 크롭의 _v2 유지·_draft 위치")
+    for value in (None, True):
+        check(json.dumps(P.v2_update(old, use_project_style=value)) == json.dumps(old), f"W2P2 기본 스펙 바이트 보존 {value}")
+    check(json.dumps(P.v2_update(off, use_project_style=True)) == json.dumps(old), "W2P2 다시 따를 때 원래 스펙 복원")
+    check(P.v2_of({"_v2": {"purpose": "detail", "use_project_style": True}}) == v2 and "use_project_style" not in v2,
+          "W2P2 명시적 true와 생략의 응답 키 일치")
+    for bad in (0, 1, "false", [], None):
+        check("invalid" in P.v2_of({"_v2": {"use_project_style": bad}}), f"W2P2 스펙 불리언 형식 검사 {bad!r}")
+        if bad is not None:
+            expect_raises(lambda: P.v2_update(old, use_project_style=bad), f"W2P2 갱신 불리언 형식 검사 {bad!r}")
+    record = {"source": "assist", "input_hash": "old", "body_en": "Repair @image1."}
+    all_fields = P.v2_update(off, purpose="add", user_instruction_ko="점 추가", ai_auto=False, prompt=record)
+    keys = ["purpose", "user_instruction_ko", "ai_auto", "use_project_style", "prompt"]
+    check(list(all_fields["_v2"]) == keys and list(all_fields) == ["notes", "_v2", "_draft"], "W2P2 전체 필드 저장 순서")
+    broken = {**all_fields, "_v2": dict(all_fields["_v2"], ai_auto="off")}
+    repaired = P.v2_update(broken, ai_auto=False)
+    check(repaired == all_fields, "W2P2 다른 필드가 손상되어도 크롭의 화풍 해제 값과 본문 보존")
+
+    roles = [["guide", "g"], ["ref", "a"], ["ref", "b"]]
+    old_hash = P.v2_input_hash(v2, "m", roles)
+    hashes = [P.v2_input_hash(v2, "m", roles, style_note=s) for s in (None, note, "Dry brush.")]
+    check(old_hash == hashes[0] == P.v2_input_hash(v2, "m", roles, style_note="") == "700777d1adb21359e79bb07e"
+          and len(set(hashes)) == 3, "W2P3 화풍 없는 기존 지문 바이트와 화풍별 작성 지문")
+    for source in ("manual", "assist"):
+        for saved_style in (None, note):
+            fingerprint = P.v2_input_hash(v2, "m", roles, manual=source == "manual", style_note=saved_style)
+            saved = dict(v2, prompt=dict(record, source=source, input_hash=fingerprint))
+            for current_style, current_hash in zip((None, note, "Dry brush."), hashes):
+                state = P.v2_state(saved, "m", roles, 4, style_note=current_style)
+                stale = source == "assist" and current_style != saved_style
+                check(state["input_hash"] == current_hash and
+                      (state["state"] == "blocked" and "작성본이 낡았습니다" in state["why"] if stale else
+                       state["state"] == "body" and state["body"] == record["body_en"]),
+                      f"W2P3 {source} 저장 화풍 {saved_style!r} → 현재 화풍 {current_style!r}")
+            if source == "manual":
+                check(fingerprint == "b9d8c602cf82269ec93c6dcb", f"W2P3 직접 입력 지문 바이트 보존 {saved_style!r}")
+
+
+def _w1bp_writer(assist, root, view):
+    prefix = "Style / Finish guidance (apply rendering finish only; do not alter pose, composition, or subject): "
+    tail = "Images:\n- @image1: the original crop to edit (attached)\nTargets in this crop: panel\n</user_prompt>"
+    for purpose, instruction, head in (
+        ("detail", "테두리", "Purpose: Repair details of the specified target.\nInstruction (Korean, from the user): 테두리"),
+        ("remove", "", "Purpose: Remove the specified target and restore the surrounding area."),
+    ):
+        start = "<user_prompt>\n" + head + "\n"
+        plain, image = assist._writer_input(root, view, purpose, instruction)
+        styled, attached = assist._writer_input(root, dict(view, project_style="Soft <ink>\n finish."), purpose, instruction)
+        check(plain == start + tail and styled == start + prefix + "Soft (ink) finish.\n" + tail and attached == image,
+              f"W2P4 {purpose} 작성기 글 바이트·화풍 줄 위치·꺾쇠와 줄바꿈 처리")
+
+
+async def _w1bp_project(dp, out):
+    from aiohttp.test_utils import make_mocked_request
+    from unittest.mock import AsyncMock, patch
+
+    assist = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_assist")
+    cropgen = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_cropgen")
+    dev = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_forge_dev")
+    model = "gpt-image-2.5-flare"
+    handle, root, ids = _v2b_project(dp, out, "style", model)
+    ai, manual, template, own = (ids[name] for name in ("004_panel", "002_tall", "001_square", "003_wide"))
+    args = _v2b_args(dp.board.pl, model, variants="V1")
+    dp.board.pl.update(root, 0, "prepare", args)
+    project_path = Path(root, "specs", "_project.json")
+    ai_path = Path(root, "specs", ai + ".json")
+    store.write_json_atomic(str(project_path.with_name(own + ".json")), dict(store.load_spec_override(root, ai), style_note="Pastel."))
+    fake = dev.FakeForge()
+    client = assist.forge.ForgeClient(assist.forge.ForgeConfig("https://forge.test"), transport=fake.handle)
+    accounts = types.SimpleNamespace(ensure_access=AsyncMock(), context=lambda s: {
+        "client": client, "token_of": lambda: dev.issue_token(s["account"])})
+    routes = {(method, path): handler for method, path, handler in (*assist.specs.routes(), *assist.routes(accounts))}
+
+    async def call(method, endpoint, cid, *, view=None, status=200, **fields):
+        path = dp.board.API + "/" + endpoint
+        data = {"root": store.root_key(root), "crop_id": cid, **fields}
+        if view:
+            data.update(seen=view["seen"], crop_sig=view["crop_sig"])
+        url = path + "?" + urllib.parse.urlencode(data) if method == "GET" else path
+        req = make_mocked_request(method, url, headers={"Content-Type": "application/json"})
+        req.read = AsyncMock(return_value=json.dumps(data).encode())
+        response = await routes[method, path](req)
+        body = json.loads(response.body)
+        check(response.status == status, f"W2P5 {method} /{endpoint} {cid} HTTP {response.status} (기대 {status})")
+        return body
+
+    def prepare():
+        with patch.object(dp.dvlm, "_load_spec", wraps=dp.dvlm._load_spec) as load:
+            _, _, report = dp.BMKDesignPatchPrepare().run(handle, **args)
+        check(sum(c.args == (root, dp.dvlm.PROJECT_SPEC_ID) for c in load.call_args_list) == 1, "W2P7 반영의 화풍 판독 한 번")
+        return {j["crop_id"]: j for j in store.load_manifest(root)["jobs"]}, report
+
+    def stale_crops():
+        rows = {model: dp.models.describe(model)}
+        with patch.object(dp.dvlm, "_load_spec", wraps=dp.dvlm._load_spec) as load:
+            result = cropgen._request(store.root_key(root), lambda scope: (rows, False))
+        check(sum(c.args == (root, dp.dvlm.PROJECT_SPEC_ID) for c in load.call_args_list) == 1, "W2P7 패치별 모델 조회의 화풍 판독 한 번")
+        return {r["crop_id"] for r in result["crops"] if r["prompt_stale"]}
+
+    def set_style(note):
+        store.write_json_atomic(str(project_path), {"_v2_style": {"active": True, "style_note_en": note}})
+
+    initial = await call("GET", "spec", ai)
+    direct = await call("GET", "spec", manual)
+    base_template = await call("GET", "spec", template)
+    base_own = await call("GET", "spec", own)
+    _w1bp_writer(assist, root, initial)
+    crop_bytes = ai_path.read_bytes()
+    baseline, _ = prepare()
+    cached = await call("POST", "prompt/assist", ai, view=initial)
+    check(cached["cached"] and not fake.prompt_calls and initial["state"] == "body" and not stale_crops(),
+          "W2P6 프로젝트 화풍이 없는 기존 AI 작성본 재사용")
+    for doc in ({"style_note": "M3.", "_draft": {}}, {"_v2_style": {"active": False, "style_note_en": "Off."}}, {"_v2_style": []}):
+        store.write_json_atomic(str(project_path), doc)
+        check(await call("GET", "spec", ai) == initial, "W2P5 적용할 프로젝트 화풍이 없으면 GET 응답 불변")
+    project_path.write_bytes(b"{")
+    check(await call("GET", "spec", ai) == initial and prepare()[0] == baseline and not stale_crops()
+          and ai_path.read_bytes() == crop_bytes, "W2P5 깨진 프로젝트 JSON은 화풍 없음·크롭 스펙 바이트 보존")
+    manifest = store.load_manifest(root)
+    before_fp = store.prepare_inputs_fp(root, manifest)
+    note = "Dry ink on paper."
+    set_style(note)
+    check(store.prepare_inputs_fp(root, manifest) != before_fp, "W2P7 반영 입력 감시가 프로젝트 화풍 파일 변경 감지")
+    styled = await call("GET", "spec", ai)
+    expected_hash = P.v2_input_hash(initial["v2"], model, [], style_note=note)
+    check(styled["project_style"] == note and styled["state"] == "blocked" and "작성본이 낡았습니다" in styled["why"]
+          and styled["input_hash"] == expected_hash != initial["input_hash"] and styled["seen"] == initial["seen"],
+          "W2P5 화풍 적용 크롭에 글과 새 지문 노출·기존 편집 표지 유지")
+    check(await call("GET", "spec", template) == base_template and "project_style" not in base_template
+          and await call("GET", "spec", own) == base_own and "project_style" not in base_own,
+          "W2P5 템플릿·자체 화풍 크롭의 GET 응답과 작성 지문 불변")
+    for bad in (0, 1, "false", None):
+        await call("POST", "spec", ai, view=styled, status=400, use_project_style=bad)
+    check(ai_path.read_bytes() == crop_bytes, "W2P5 잘못된 화풍 설정은 크롭 스펙 보존")
+    off = await call("POST", "spec", ai, view=styled, use_project_style=False)
+    check(off["v2"]["use_project_style"] is False and "project_style" not in off and off["state"] == "body"
+          and off["input_hash"] == initial["input_hash"] and not stale_crops() and prepare()[0] == baseline,
+          "W2P5 크롭에서 화풍을 끄면 화풍 없는 작성본·반영 작업 복원")
+    styled = await call("POST", "spec", ai, view=off, use_project_style=True)
+    check("use_project_style" not in styled["v2"] and styled["project_style"] == note and ai_path.read_bytes() == crop_bytes,
+          "W2P5 다시 프로젝트 화풍을 따를 때 스펙 바이트 복원")
+    jobs, report = prepare()
+    check(stale_crops() == {ai} and ai not in jobs and any(ai in line and "작업 없음" in line for line in report.splitlines())
+          and all(jobs[cid] == baseline[cid] for cid in (manual, template, own)), "W2P7 낡은 AI 크롭만 작업 없음·나머지 작업과 셀 키 보존")
+    direct_saved = await call("POST", "spec", manual, view=direct, raw_prompt_override="Repair the rim in @image1.")
+    check(direct_saved["state"] == "body" and direct_saved["v2"]["prompt"]["input_hash"] == direct["v2"]["prompt"]["input_hash"],
+          "W2P5 화풍을 켜기 전 seen으로 직접 입력을 저장하고 수동 지문 보존")
+
+    written = await call("POST", "prompt/assist", ai, view=styled)
+    saved = await call("GET", "spec", ai)
+    used = len(fake.prompt_calls)
+    check(written["status"] == "written" and not written["cached"] and written["forge_calls"] == used > 0
+          and saved["v2"]["prompt"]["input_hash"] == written["input_hash"] == expected_hash
+          and ("Style / Finish guidance (apply rendering finish only; do not alter pose, composition, or subject): " + note)
+          in fake.prompt_calls[-1]["body"]["prompt"].splitlines(), "W2P6 화풍으로 다시 작성·Forge 요청 글·저장한 입력 지문")
+    cached = await call("POST", "prompt/assist", ai, view=saved)
+    check(cached["cached"] and cached["forge_calls"] == 0 and len(fake.prompt_calls) == used, "W2P6 같은 화풍이면 Forge 호출 0")
+    jobs, _ = prepare()
+    check(not stale_crops() and saved["state"] == "body" and jobs[ai]["template_version"] == jobs[manual]["template_version"] == P.BODY_TEMPLATE
+          and jobs[ai]["prompt"] == saved["prompt_en"] and jobs[manual]["prompt"] == direct_saved["prompt_en"]
+          and jobs[template] == baseline[template], "W2P7 재작성 후 AI·직접 입력 본문 일치·템플릿 프롬프트와 셀 키 불변")
+
+    previous = ai_path.read_bytes()
+    writer = client.prompt_assist
+
+    async def change_while_writing(*args, **kwargs):
+        reply = await writer(*args, **kwargs)
+        set_style("Watercolor wash.")
+        return reply
+
+    with patch.object(client, "prompt_assist", side_effect=change_while_writing) as changed:
+        conflict = await call("POST", "prompt/assist", ai, view=saved, force=True, status=409)
+    check(changed.await_count == 1 and conflict.get("reason") == "stale" and ai_path.read_bytes() == previous
+          and stale_crops() == {ai}, "W2P6 작성 중 바뀐 화풍은 409 stale·기존 작성본 바이트 보존")
+
+
+def wave1b_prompt_unit():
+    """Wave 1 묶음 1-B 갈래 P(명세 D732·D733 · §4.2 ④) — 유효 화풍의 우선순위 · 작성 해시의 조건부 재료 · 작성기 글의 화풍 줄 ·
+    use_project_style · GET /spec 의 조건부 키 · 반영(Prepare)·패치별 모델 판정과의 일치. --quick 포함."""
+    section("Wave 1 묶음 1-B — 화풍의 프롬프트 적용 (wave1b_prompt_unit)")
+    from tempfile import mkdtemp
+    from unittest.mock import patch
+
+    _w1bp_rules()
+    dp = _dp_package()
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="w2p_", dir=OUT_ROOT.resolve()))
+    token = dp.board.set_scope(_fj_scope(out))
+    try:
+        with _v2b_env(dp, out), patch.object(dp.runner, "mock_enabled", return_value=False):
+            asyncio.run(_w1bp_project(dp, out))
+    finally:
+        dp.board.reset_scope(token)
+
+
+# ── Wave 1 묶음 1-B 끝 ────────────────────────────────────────────────
+
+
 def forge_models_unit():
     """Forge 2단계 공용 — 모델 표(bmk_design_patch_models)·생성 조건 키의 선택 재료 opts·응답 정본의 모델 절. 명세
     _proto/STUDIO_FORGE_MODELS_SPEC.md §3.1–§3.3. --quick 포함."""
@@ -83203,6 +84670,14 @@ if __name__ == "__main__":
         wave1a_refs_unit()
     if want("wave1a_prompt_unit"):
         wave1a_prompt_unit()
+    if want("wave1b_core_unit"):
+        wave1b_core_unit()
+    if want("wave1b_invariant_unit"):
+        wave1b_invariant_unit()
+    if want("wave1b_style_unit"):
+        wave1b_style_unit()
+    if want("wave1b_prompt_unit"):
+        wave1b_prompt_unit()
     if want("ux_v2c_post_pixels_unit"):
         ux_v2c_post_pixels_unit()
     if want("ux_v2c_post_unit"):

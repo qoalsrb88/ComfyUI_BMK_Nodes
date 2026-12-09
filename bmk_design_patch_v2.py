@@ -17,7 +17,7 @@ except ImportError:
 
 
 _REQUIRED = ("root", "crop_id", "seen", "crop_sig")
-_FIELDS = ("purpose", "user_instruction_ko", "ai_auto")
+_FIELDS = ("purpose", "user_instruction_ko", "ai_auto", "use_project_style")
 
 
 def _crop(root, m, crop_id):
@@ -99,9 +99,11 @@ def spec_view(root: str, crop_id: str) -> dict:
         if error:
             raise board._Reject(422, error)
         model, spec, roles, rendered = _inputs(root, m, crop, ov)
+        project = dprompt.load_style_project(root, vlm)
         seen = _token(vlm, root, crop_id, roles, crop=crop)
     v2 = dprompt.v2_of(ov)
-    state = dprompt.v2_state(v2, model, roles, len(rendered["images"]))
+    style = dprompt.v2_effective_style(project, spec, v2)
+    state = dprompt.v2_state(v2, model, roles, len(rendered["images"]), style_note=style)
     send_all = crop.get("refs_send_all") is True
     if send_all:
         problem = dprompt.send_all_problem(p for t in spec["targets"] for p in t["refs"])
@@ -124,7 +126,8 @@ def spec_view(root: str, crop_id: str) -> dict:
     return {"ok": True, "crop_id": crop_id, "seen": seen, "crop_sig": vlm.crop_signature(crop),
             "v2": None if v2 and "invalid" in v2 else v2, "images": images,
             "state": state["state"], "why": state["why"], "prompt_en": "" if state["state"] == "blocked" else prompt,
-            "input_hash": state["input_hash"], "model": model, **({"send_all": True} if send_all else {})}
+            "input_hash": state["input_hash"], "model": model, **({"send_all": True} if send_all else {}),
+            **({"project_style": style} if style else {})}
 
 
 def _validate(data):
@@ -140,8 +143,9 @@ def _validate(data):
         problem = dprompt.text_problem(data["user_instruction_ko"], dprompt.INSTRUCTION_MAX, "지시문")
         if problem:
             raise board._Reject(400, problem)
-    if "ai_auto" in data and type(data["ai_auto"]) is not bool:
-        raise board._Reject(400, "ai_auto는 true/false여야 합니다")
+    for key in ("ai_auto", "use_project_style"):
+        if key in data and type(data[key]) is not bool:
+            raise board._Reject(400, f"{key}는 true/false여야 합니다")
     if data.get("raw_prompt_override") is not None and not isinstance(data["raw_prompt_override"], str):
         raise board._Reject(400, "raw_prompt_override는 문자열 또는 null이어야 합니다")
 

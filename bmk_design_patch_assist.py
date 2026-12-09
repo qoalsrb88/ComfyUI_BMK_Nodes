@@ -121,6 +121,9 @@ def _writer_input(root, view, purpose, instruction):
         refs = {str(i): row["token"] for i, row in enumerate((r for r in view["images"] if r["role"] == "ref"), 1)}
         translated = re.sub(r"@참조([0-9]+)", lambda m: refs.get(m[1], m[0]), instruction.replace("@원본", "@image1"))
         lines.append("Instruction (Korean, from the user): " + _one_line(translated))
+    if view.get("project_style"):
+        lines.append("Style / Finish guidance (apply rendering finish only; do not alter pose, composition, or subject): "
+                     + _one_line(view["project_style"]))
     lines.append("Images:")
     ref_kinds = set()
     for row in view["images"]:
@@ -145,7 +148,7 @@ def _target_lines(crop) -> list[str]:
 
 
 def _hangul(text) -> bool:
-    return any("HANGUL" in unicodedata.name(c, "") for c in text)
+    return dprompt.has_hangul(text)
 
 
 def _output(text, image_count, token, instruction=""):
@@ -219,16 +222,12 @@ def _written(view, cached, calls):
             "skill_ids": prompt.get("skill_ids", []), "guidance_revision": prompt.get("guidance_revision", "")}
 
 
-def routes(accounts, *, model: str | None = None, timeout: float = 90.0, per_minute: int = 12, global_slots: int = 2,
-           cache_ttl: float = 600.0, clock=time.monotonic) -> tuple:
-    """이 앱의 Forge 계정과 부하 한도·지침 캐시를 공유하는 작성 라우트."""
-    active, history, cache = set(), {}, {}
-
-    def applied_view(root, crop_id):
-        with store.manifest_lock(root):
-            view = specs.spec_view(root, crop_id)
-            _check_applied_rect(root, crop_id)
-            return view
+def limiter(*, per_minute: int = 12, global_slots: int = 2, clock=time.monotonic) -> tuple:
+    """Forge 의 프롬프트 작성 창구(POST /api/image/prompt/assist)를 부르는 라우트들이 함께 쓰는 부하 한도 → (reserve, release).
+    reserve(key): 계정(key) 동시 1 · 계정 분당 per_minute · 전역 동시 global_slots. 자리를 잡았으면 None, 분당 한도에 걸렸으면 다시 시도할 때까지의
+    초(자리를 잡지 않음), 동시 한도에 걸렸으면 _Reject(409, reason "busy"). release(key): 잡은 자리를 놓는다(분당 기록은 남는다).
+    같은 (reserve, release) 를 넘겨받은 라우트끼리는 한도를 나눠 쓴다(D734 — 지시문 작성과 화풍 추출)."""
+    active, history = set(), {}
 
     def reserve(key):
         now = clock()
@@ -245,6 +244,22 @@ def routes(accounts, *, model: str | None = None, timeout: float = 90.0, per_min
         active.add(key)
         history.setdefault(key, deque()).append(now)
         return None
+
+    return reserve, active.remove
+
+
+def routes(accounts, *, model: str | None = None, timeout: float = 90.0, per_minute: int = 12, global_slots: int = 2,
+           cache_ttl: float = 600.0, clock=time.monotonic) -> tuple:
+    """이 앱의 Forge 계정과 부하 한도·지침 캐시를 공유하는 작성 라우트. 처리기의 limit 속성 = 이 라우트의 부하 한도(limiter() 의 결과) —
+    같은 창구를 부르는 다른 라우트(화풍 추출)가 가져가 나눠 쓴다(D734)."""
+    cache = {}
+    reserve, release = limit = limiter(per_minute=per_minute, global_slots=global_slots, clock=clock)
+
+    def applied_view(root, crop_id):
+        with store.manifest_lock(root):
+            view = specs.spec_view(root, crop_id)
+            _check_applied_rect(root, crop_id)
+            return view
 
     async def write(root, scope, view, disconnected):
         deadline = clock() + timeout  # 접근 확인(마지막 확인이 오래됐을 때만 Forge 를 한 번 부른다)까지 같은 마감 안에서
@@ -406,7 +421,8 @@ def routes(accounts, *, model: str | None = None, timeout: float = 90.0, per_min
             raise board._Reject(500, "작성에 필요한 파일을 읽거나 쓰지 못했습니다.") from None
         finally:
             cancelled.set()
-            active.remove(key)
+            release(key)
             _LOGGER.info("POST /prompt/assist %s %.3fs", result, clock() - started)
 
+    handler.limit = limit
     return (("POST", board.API + "/prompt/assist", handler),)

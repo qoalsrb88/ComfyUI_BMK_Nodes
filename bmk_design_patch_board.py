@@ -2945,7 +2945,7 @@ def _reg_out(entry: dict | None):
     return {k: r.get(k) for k in ("applied", "kind", "disp", "dx", "dy", "sx", "sy", "rot_deg")}
 
 
-def build_state(root: str, since_rev: int | None = None) -> dict:
+def build_state(root: str, since_rev: int | None = None, *, smart_refs: bool = False) -> dict:
     """state 라우트의 응답(JSON 기본형). URL 은 /bmk/design_patch/ 기준 상대 경로(thumb?…, file?…).
     문자열(이름·라벨)은 그대로 싣는다 — 보드는 textContent 로만 쓴다.
     layout_rev(unchanged 응답에도) = layout.json rev(없거나 깨졌으면 null) — 레이아웃 쓰기는 매니페스트 rev 를 올리지 않으므로
@@ -2983,6 +2983,11 @@ def build_state(root: str, since_rev: int | None = None) -> dict:
              "layout_rev": lay["rev"] if lay else None, "refs_rev": doc["rev"] if doc else None, "refs_files_v": _refs_files_v(_refs_dir(m)),
              "pipeline_rev": pl.pipeline_rev(root), "plan_v": None, "pref_v": store.board_pref_v(root),
              "export_state": export_state, "export_last": {k: ex.get(k) for k in ("rev", "time")} if ex is not None else None}
+    if smart_refs:
+        try:
+            flags["style_v"] = dprompt.style_v(store.load_spec_override(root, "_project"))
+        except (ValueError, RecursionError):
+            flags["style_v"] = None
     if server_mode():
         flags["title"] = _project_state_title(root)
         try:
@@ -7350,7 +7355,7 @@ async def state_handler(request: web.Request) -> web.StreamResponse:
         if not re.fullmatch(r"\d{1,12}", raw):
             raise _Reject(400, "since_rev 는 0 이상의 정수여야 합니다")
         since = int(raw)
-    return _json(await asyncio.to_thread(build_state, root, since))
+    return _json(await asyncio.to_thread(build_state, root, since, smart_refs=_smart_refs_enabled(request)))
 
 
 @_guard
