@@ -71246,8 +71246,10 @@ def _w1ar_followup(dp, out):
 
     # ── ④ 문서 없음: 끄는 요청은 아무것도 만들지 않는다
     root, folder, apply = _w1ar_project(dp, out)
-    Path(folder, side).write_bytes(Path(folder, cut).read_bytes())
+    Image.new("L", (1, 1), 200).save(Path(folder, side))  # 컷아웃과 픽셀이 다른 그림(같은 그림의 복사본이면 선택이 갈려도 입력이 같다)
     os.utime(Path(folder, side), (1700000000, 1700000000))
+    check(store.pixel_sha(np.asarray(Image.open(Path(folder, side)).convert("RGBA")))
+          != store.pixel_sha(np.asarray(Image.open(Path(folder, cut)).convert("RGBA"))), "W1F3 준비: 두 후보의 픽셀이 다름")
     one, two = apply()
     cid, files = one["id"], list(one["refs_auto"])
     manifest = Path(root, store.MANIFEST_NAME)
@@ -71282,6 +71284,11 @@ def _w1ar_followup(dp, out):
           and [f["role"] for f in a["files"]] == ["main" if f == side else "aux" for f in files]
           and row(1)["pick"] == two["refs_auto"][0] and bd.build_state(root)["crops"][0]["refs"]["main"] == side,
           "W1F4 고정 안 된 영역의 대표 표시가 디자인 그림으로 · 다른 영역은 그대로")
+    check(bd.refs_state(root)["crops"][0]["pick"] == side, "W1F4 플래그가 꺼진 응답의 대표 표시도 같다(저장된 역할은 플래그와 무관하게 쓰인다 — D712)")
+    seeds = bd._match_seeds(str(folder), rf.load_refs(root), [one], "001_new.png", "other")
+    check(len(seeds) == 1 and seeds[0][1] == {"files": files, "main": side}
+          and bd._match_seeds(str(folder), None, [one], "001_new.png", "other")[0][1] == {"files": files, "main": cut},
+          "W1F6 같은 번호 형제를 함께 고정할 때의 대표도 같은 규칙 · 문서가 없으면 예전 선택")
     refs_bytes = Path(root, rf.REFS_NAME).read_bytes()
     expect_raises(lambda: bd.ref_link(root, None, "set_send_all", {"crop_id": cid, "send_all": False}, smart_refs=True),
                   "W1F5 문서가 있으면 끄는 요청의 낡은 rev(null)는 충돌", rf.RefsConflict)
@@ -71330,6 +71337,12 @@ def _w1ar_followup(dp, out):
     pool("set_role", name=cut, ref_role="style")
     pool("set_role", name=guide, ref_role="design")
     now_files = [f for f in rf.load_refs(root)["links"][cid]["files"] if f != side]
+    held = link("hold", name=side)
+    check(P.auto_pick_ref("001_panel", now_files) == cut and rf.load_refs(root)["links"][cid]["main"] == guide and held["crop"]["pick"] == guide,
+          "W1F9 대표를 보류해도 화풍 그림이 아니라 남은 디자인 그림을 대표로")
+    back = link("restore", name=held["held"])
+    check(back["file"] == side and rf.load_refs(root)["links"][cid]["main"] == guide, "W1F9 되살린 그림은 보조로 — 대표 그대로")
+    link("main", name=side)
     removed = link("remove", name=side)
     check(P.auto_pick_ref("001_panel", now_files) == cut and rf.load_refs(root)["links"][cid]["main"] == guide
           and removed["crop"]["pick"] == guide, "W1F9 대표가 빠지면 화풍 그림이 아니라 남은 디자인 그림을 대표로")
