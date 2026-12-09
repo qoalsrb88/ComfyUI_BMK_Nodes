@@ -3937,9 +3937,25 @@ def m2_store_unit():
         section("T6. 가격표")
         tb = badge_tables()
         check(tb["formula"], "badge 식 모양(프리셋 우선·입력 이미지·n 곱) 그대로")
-        check(plain(store._PRICE_RANGES) == tb["ranges"], "ranges 표 = badge")
+        # 본체가 퇴역 모델을 badge 에서 빼도(v0.47 계열 — gpt-image-1.5) store 의 행은 옛 기록의 견적용으로 남긴다:
+        # badge 에 있는 모델은 값이 모두 같아야 하고, store 에만 있는 모델은 아래 퇴역 목록 안이어야 한다.
+        # badge 가 그 모델을 아직 들고 있는 본체(v0.45 계열)에서는 예전처럼 전체가 같아야 한다.
+        # 퇴역 모델의 행은 badge 가 마지막으로 보여 준 값으로 여기에 고정한다(대조할 badge 가 없어진 뒤에도 값이 바뀌면 잡는다).
+        retired = {"gpt-image-1.5": {"ranges": {"low": [0.009, 0.02], "medium": [0.034, 0.062], "high": [0.133, 0.22]},
+                                     "perImage": [0.0016, 0.0016]}}
+        mine = {"ranges": plain(store._PRICE_RANGES), "perImage": plain(store._PRICE_PER_INPUT_IMAGE)}
+        only_mine = {key: set(mine[key]) - set(tb[key]) for key in mine}
+
+        def vs_badge(key):
+            return {k: v for k, v in mine[key].items() if k not in only_mine[key]} == tb[key] and only_mine[key] <= set(retired)
+
+        check(vs_badge("ranges"), "ranges 표 = badge(store 에만 있는 것은 퇴역 모델뿐)")
         check(plain(store._PRICE_PRESETS) == tb["presets"], "presets 표 = badge")
-        check(plain(store._PRICE_PER_INPUT_IMAGE) == tb["perImage"], "입력 이미지당 표 = badge")
+        check(vs_badge("perImage"), "입력 이미지당 표 = badge(store 에만 있는 것은 퇴역 모델뿐)")
+        check(only_mine["ranges"] == only_mine["perImage"] and set(tb["ranges"]) == set(tb["perImage"]),
+              f"퇴역 모델은 두 표에서 함께 빠짐 {only_mine}")
+        check(all(mine[key].get(m) == row[key] for m, row in retired.items() for key in mine),
+              "퇴역 모델의 행 = 고정한 마지막 badge 값")
         check(store._PRICE_FAMILY == tb["family"] and len(tb["family"]) == 4, f"모델 가족(2.5·2.6 flare/sunburst) = badge {tb['family']}")
         n_ok = n_all = 0
         legacy_sizes = ["1024x1024", "1024x1536", "1536x1024"]
@@ -11607,6 +11623,16 @@ def vlm_comfy():
 #   N11 force 1회·사람 mode/refs  N12 fill 키 가드  N13 실제 PromptExecutor 캐시(RAM_PRESSURE·CLASSIC)
 #   N16 only 보류·mock 초안 스펙 → Run 경고(리뷰 B F3·F2)  N17 apply=targets  N18·N19 채택(adopt) → Import → Prepare·Run
 # ═════════════════════════════════════════════════════════════════
+
+
+def _ex_run(ex, *args):
+    """PromptExecutor.execute 한 번 → 그 실행의 결과를 든 객체(`.success` · `.status_messages` · `.history_result`).
+    ComfyUI v0.47 계열(동시 워크플로)부터 execute 는 그 실행의 PromptRun 을 돌려주고 실행기에는 이 속성이 없다.
+    그 앞 판은 execute 가 None 을 돌려주고 값이 실행기에 있다 — 두 판에서 같은 시험이 돌도록 여기서만 가른다."""
+    run = ex.execute(*args)
+    return ex if run is None else run
+
+
 def vlm_node_unit():
     dp = _dp_package()
     import folder_paths  # noqa: E402  (ComfyUI 루트)
@@ -12474,10 +12500,10 @@ def vlm_node_unit():
                     srv.log = []
                     nq[0] += 1
                     mm.interrupt_current_processing(False)
-                    ex.execute(copy.deepcopy(p), f"m3n13-{ct_name}-{nq[0]}", extra, ["2"])
+                    rr = _ex_run(ex, copy.deepcopy(p), f"m3n13-{ct_name}-{nq[0]}", extra, ["2"])
                     executed = [d["node"] for ev_, d in srv.log if ev_ == "executing" and d.get("node") is not None]
-                    out = (ex.history_result.get("outputs") or {}).get("2") or {} if ex.success else {}
-                    status = "ok" if ex.success else next((m_[0] for m_ in ex.status_messages if m_[0].startswith("execution_")
+                    out = (rr.history_result.get("outputs") or {}).get("2") or {} if rr.success else {}
+                    status = "ok" if rr.success else next((m_[0] for m_ in rr.status_messages if m_[0].startswith("execution_")
                                                            and m_[0] not in ("execution_start", "execution_cached")), "?")
                     return executed, (out.get(dv.UI_KEY) or [{}])[0], (out.get("text") or [""])[0], status
 
@@ -12489,8 +12515,11 @@ def vlm_node_unit():
                 x, e, _t, s = q()
                 check(s == "ok" and "2" in x and e.get("pending") == 3 and e.get("backend") == "vlm_mock",
                       f"{T} 드라이런 실행, 대기 3(크롭 2 + 화풍) {x} {e.get('pending')}")
+                h_dry = e.get("pending_hash")
                 x, e, _t, s = q()
                 check(x == [], f"{T} 같은 큐 = 캐시(실행 없음) {x}")
+                check(s == "ok" and e.get("pending") == 3 and h_dry and e.get("pending_hash") == h_dry,
+                      f"{T} 캐시된 큐의 결과에도 Draft 출력이 그대로(대기 3·같은 해시) {s} {e.get('pending')}")
                 # (b1) 승인 실행이 폴링 중 인터럽트 → 스펙을 쓰기 전에 끊김 → approve 비운 큐 = 바로 앞 드라이런과 같은 서명
                 #      (fail_plan 은 create 에서만 소비 — 파일을 그대로 둬 mock 스위치 지문이 바뀌지 않게)
                 mock_on(fail_plan={c0: ["interrupt_poll"]})
@@ -12773,14 +12802,14 @@ def m2_chain():
     def q(p, tag):
         srv.log = []
         tq = time.time()
-        ex.execute(copy.deepcopy(p), tag, {"client_id": "m2chain"}, ["4", "6", "8", "9"])  # client_id 가 있어야 executing 이벤트
-        if not ex.success:
-            err = [m_[1] for m_ in ex.status_messages if m_[0] == "execution_error"]
+        rr = _ex_run(ex, copy.deepcopy(p), tag, {"client_id": "m2chain"}, ["4", "6", "8", "9"])  # client_id 가 있어야 executing 이벤트
+        if not rr.success:
+            err = [m_[1] for m_ in rr.status_messages if m_[0] == "execution_error"]
             check(False, f"{tag} 실행 실패 {err[-1].get('node_type') if err else ''}: "
-                         f"{err[-1].get('exception_message') if err else ex.status_messages[-1:]}")
+                         f"{err[-1].get('exception_message') if err else rr.status_messages[-1:]}")
         executed = [d["node"] for _t, ev, d in srv.log if ev == "executing" and d.get("node") is not None]
         note(f"M2-C {tag}: {time.time() - tq:.1f}s 실행 {','.join(executed) or '-'}")
-        return executed, ex.history_result.get("outputs") or {}
+        return executed, rr.history_result.get("outputs") or {}
 
     def layers(rec):
         return json.loads(Path(os.path.splitext(rec["psd"])[0] + ".json").read_text(encoding="utf-8"))["export_layers"]
@@ -16729,10 +16758,10 @@ def _layout_node_n16(dp, NS, project, migrate, edit, mm):
         srv.log = []
         nq[0] += 1
         mm.interrupt_current_processing(False)
-        ex.execute(copy.deepcopy(p), f"s1n16-{nq[0]}", {"client_id": "s1n16"}, ["4"])
-        if not ex.success:
-            err = [m_[1] for m_ in ex.status_messages if m_[0] == "execution_error"]
-            check(False, f"N16 큐 {nq[0]} 실패: {err[-1].get('exception_message') if err else ex.status_messages[-1:]}")
+        rr = _ex_run(ex, copy.deepcopy(p), f"s1n16-{nq[0]}", {"client_id": "s1n16"}, ["4"])
+        if not rr.success:
+            err = [m_[1] for m_ in rr.status_messages if m_[0] == "execution_error"]
+            check(False, f"N16 큐 {nq[0]} 실패: {err[-1].get('exception_message') if err else rr.status_messages[-1:]}")
         return [d["node"] for ev, d in srv.log if ev == "executing" and d.get("node") is not None]
 
     def settle():  # 노드가 매니페스트를 쓴 큐 다음 한 번은 Project 지문이 바뀌어 다시 확인(각 노드는 캐시로 끝남) → 실행 없음
@@ -24302,8 +24331,8 @@ def _r2_executor_n22(dp, mm, key, reqs, n_calls):
             p = {"dp_refcut": {"class_type": "BMKDesignPatchRefCut", "inputs": {"root": key, "req": req}}}
             valid = asyncio.run(execution.validate_prompt(f"s2n22-{i}", copy.deepcopy(p), None))
             n0 = n_calls()
-            ex.execute(p, f"s2n22-{i}", {}, ["dp_refcut"])
-            out.append((valid[0], ex.success, n_calls() - n0))
+            rr = _ex_run(ex, p, f"s2n22-{i}", {}, ["dp_refcut"])
+            out.append((valid[0], rr.success, n_calls() - n0))
     finally:
         for k, v in saved.items():
             if v is None:
@@ -34617,8 +34646,8 @@ def _pipeline_node_u3():
             if not valid[0]:
                 return valid, False, {}, []
             ex = execution.PromptExecutor(Srv(), cache_type=execution.CacheType.CLASSIC, cache_args={"lru": 0, "ram": 0, "ram_inactive": 0})
-            ex.execute(copy.deepcopy(prompt), pid, {}, valid[2])
-            return valid, ex.success, ex.history_result.get("outputs", {}), ex.status_messages
+            rr = _ex_run(ex, copy.deepcopy(prompt), pid, {}, valid[2])
+            return valid, rr.success, rr.history_result.get("outputs", {}), rr.status_messages
         finally:
             for k, v in saved.items():
                 if v is None:
@@ -39466,8 +39495,8 @@ def paid_node_unit():
             if not (valid[0] and run):
                 return valid, False, {}
             ex = execution.PromptExecutor(Srv(), cache_type=execution.CacheType.CLASSIC, cache_args={"lru": 0, "ram": 0, "ram_inactive": 0})
-            ex.execute(copy.deepcopy(prompt), pid, {}, valid[2])
-            return valid, ex.success, ex.history_result.get("outputs", {})
+            rr = _ex_run(ex, copy.deepcopy(prompt), pid, {}, valid[2])
+            return valid, rr.success, rr.history_result.get("outputs", {})
         finally:
             for k, v in saved.items():
                 if v is None:
