@@ -71813,7 +71813,10 @@ def wave1b_core_unit():
            {"_v2_style": dict(on, active="true")}, {"_v2_style": dict(on, style_note_en="")}, {"_v2_style": dict(on, style_note_en="   ")},
            {"_v2_style": dict(on, style_note_en=None)}, {"_v2_style": dict(on, style_note_en=["x"])},
            {"_v2_style": dict(on, style_note_en="a\nb")}, {"_v2_style": dict(on, style_note_en="a\rb")},
-           {"_v2_style": dict(on, style_note_en="x" * 241)}, {"_v2_style": {"style_note_en": "x"}}, None, {}]
+           {"_v2_style": dict(on, style_note_en="x" * 241)}, {"_v2_style": {"style_note_en": "x"}}, None, {},
+           {"_v2_style": dict(on, style_note_en="ink\x00wash")}, {"_v2_style": dict(on, style_note_en="ink\x07wash")},
+           {"_v2_style": dict(on, style_note_en="ink\x7fwash")}, {"_v2_style": dict(on, style_note_en="ink\x85wash")},
+           {"_v2_style": dict(on, style_note_en="ink\twash")}]
     check([P.project_style_note(x) for x in off] == [None] * len(off), "W2C1 꺼짐·없음·꼴이 틀린 화풍은 None(최상위 style_note 는 보지 않음)")
     check(P.project_style_note({"_v2_style": dict(on, style_note_en="x" * 240)}) == "x" * 240, "W2C1 240자까지")
 
@@ -71866,8 +71869,95 @@ def wave1b_core_unit():
     old_mode = os.environ.get(bd.SERVER_ENV)
     try:
         check(style_paths(False) == [], "W2C4 플래그가 꺼진 앱에는 화풍 라우트가 없다(404)")
+        check(style_paths(True) == [bd.API + "/style", bd.API + "/style", bd.API + "/style/describe"], "W2C4 켜진 앱의 화풍 라우트 셋")
+        _w1bc_end_to_end(dp, out / "e2e")
     finally:
         bd.set_server_mode(old_mode == "1")
+
+
+def _w1bc_end_to_end(dp, out):
+    """W2C5 — 세 갈래를 한 앱에서 잇는다: 화풍 추출 → GET /state 의 style_v → GET /spec 의 project_style·작성 지문 → 작성기 글 → 끄기·크롭별 끄기."""
+    from unittest.mock import patch
+
+    api = _w1bs_api(dp, out)
+    line = "Style / Finish guidance (apply rendering finish only; do not alter pose, composition, or subject): "
+
+    async def run():
+        async with api.serving():
+            api.project()
+            crop = {"root": api.key, "crop_id": api.cid}
+
+            async def spec(**fields):
+                if not fields:
+                    return await api.call("GET", "spec", crop)
+                cur = await api.call("GET", "spec", crop)
+                return await api.call("POST", "spec", {**crop, "crop_sig": cur["crop_sig"], "seen": cur["seen"], **fields})
+
+            async def write(view, **fields):
+                return await api.call("POST", "prompt/assist", {**crop, "seen": view["seen"], "crop_sig": view["crop_sig"], **fields})
+
+            view = await spec(purpose="detail", user_instruction_ko="테두리 보정")
+            first = await write(view)
+            plain_text = api.writer_input["prompt"]
+            plain = await spec()
+            state0 = await api.call("GET", "state")
+            check(first["status"] == "written" and plain["state"] == "body" and "project_style" not in plain
+                  and line not in plain_text and state0["style_v"] is None and not api.path.exists(),
+                  "W2C5 화풍 전 — AI 작성본 · project_style 없음 · style_v null · 프로젝트 스펙 파일 없음")
+
+            got = await api.describe()
+            note = api.reply["style_note_en"]
+            polled = await api.call("GET", "state", {"since_rev": state0["rev"]})
+            styled = await spec()
+            check(got["status"] == "written" and got["active"] and got["style_note_en"] == note and got["forge_calls"] == 1,
+                  "W2C5 화풍 추출 — 저장·켜짐")
+            check(polled.get("unchanged") is True and polled["style_v"] == P.style_v(api.read()) is not None,
+                  "W2C5 추출 뒤 unchanged 응답의 style_v(판 번호는 그대로)")
+            check(styled["project_style"] == note and styled["state"] == "blocked" and styled["input_hash"] != plain["input_hash"]
+                  and styled["seen"] == plain["seen"] and styled["v2"] == plain["v2"],
+                  "W2C5 화풍이 켜지면 GET /spec 에 project_style · 새 작성 지문 · 전의 AI 작성본은 낡음(편집 표지·저장값은 그대로)")
+
+            again = await write(styled)
+            styled_text = api.writer_input["prompt"]
+            rewritten = await spec()
+            check(again["status"] == "written" and line + note in styled_text.splitlines()
+                  and styled_text.replace(line + note + "\n", "") == plain_text,
+                  "W2C5 다시 작성 — 작성기 글에 화풍 줄 하나만 더해짐")
+            check(rewritten["state"] == "body" and rewritten["input_hash"] == styled["input_hash"] == rewritten["v2"]["prompt"]["input_hash"],
+                  "W2C5 화풍으로 쓴 작성본은 그 지문으로 유효")
+
+            off = await api.edit({"active": False})
+            dropped = await spec()
+            check(off["active"] is False and off["style_note_en"] == note and "project_style" not in dropped
+                  and dropped["input_hash"] == plain["input_hash"] and dropped["state"] == "blocked",
+                  "W2C5 프로젝트 화풍을 끄면 화풍 없는 지문 — 화풍으로 쓴 작성본은 낡음")
+            on = await api.edit({"active": True})
+            check(on["active"] is True and (await spec())["state"] == "body", "W2C5 다시 켜면 그 작성본이 다시 유효(재작성 없이)")
+
+            edited = await api.edit({"style_note_en": "flat gouache, visible paper grain"})
+            moved = await spec()
+            check(edited["source"] == "manual" and moved["project_style"] == edited["style_note_en"] and moved["state"] == "blocked"
+                  and moved["input_hash"] not in (plain["input_hash"], styled["input_hash"]),
+                  "W2C5 화풍 글을 직접 고치면 작성 지문이 달라짐")
+
+            opted = await spec(use_project_style=False)
+            check(opted["v2"]["use_project_style"] is False and "project_style" not in opted and opted["input_hash"] == plain["input_hash"],
+                  "W2C5 크롭에서 끄면 그 크롭만 화풍 없는 지문")
+            back = await spec(use_project_style=True)
+            check("use_project_style" not in back["v2"] and back["project_style"] == edited["style_note_en"], "W2C5 크롭에서 다시 따름")
+
+            # 직접 입력 본문: 글·지문은 화풍과 무관하다. project_style 키는 「이 크롭에서 AI 작성을 하면 실릴 화풍」이라 그대로 나온다
+            manual = await spec(raw_prompt_override="Repair the rim in @image1.")
+            await api.edit({"active": False})
+            manual_off = await spec()
+            check(manual["state"] == "body" and manual["v2"]["prompt"]["source"] == "manual"
+                  and manual["project_style"] == edited["style_note_en"] and "project_style" not in manual_off
+                  and manual_off["state"] == "body" and manual_off["prompt_en"] == manual["prompt_en"]
+                  and manual_off["v2"]["prompt"]["input_hash"] == manual["v2"]["prompt"]["input_hash"],
+                  "W2C5 직접 입력 본문은 화풍을 켜고 꺼도 유효(본문·수동 지문 불변)")
+
+    with patch.object(api.srv, "_server_secret", return_value=bytes(32)), patch.dict(os.environ, {"BMK_DP_MOCK_API": "0"}):
+        asyncio.run(run())
 
 
 # ── 갈래 I ────────────────────────────────────────────────────────────

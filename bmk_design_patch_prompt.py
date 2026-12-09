@@ -880,8 +880,9 @@ def v2_style_of(project) -> dict | None:
 
 
 def project_style_note(project) -> str | None:
-    """켜진 프로젝트 화풍의 영문 글(D732 의 둘째 순위 재료). active 가 true 이고 style_note_en 이 한 줄 · STYLE_NOTE_MAX 자 이내의 비지 않은
-    문자열일 때만 그 글(앞뒤 공백을 뗀 것), 그 밖(없음·꺼짐·꼴이 틀림)은 None — 손으로 고친 파일의 틀린 값은 「화풍 없음」으로 본다(작업을 막지 않는다)."""
+    """켜진 프로젝트 화풍의 영문 글(D732 의 둘째 순위 재료). active 가 true 이고 style_note_en 이 한 줄 · STYLE_NOTE_MAX 자 이내 · 제어 문자가 없는
+    비지 않은 문자열일 때만 그 글(앞뒤 공백을 뗀 것), 그 밖(없음·꺼짐·꼴이 틀림)은 None — 손으로 고친 파일의 틀린 값은 「화풍 없음」으로 본다
+    (작업을 막지 않는다). POST /style 과 추출의 저장 검사가 받지 않는 글은 여기서도 쓰지 않는다."""
     style = v2_style_of(project)
     if style is None or style.get("active") is not True:
         return None
@@ -889,7 +890,7 @@ def project_style_note(project) -> str | None:
     if not isinstance(text, str):
         return None
     text = text.strip()
-    if not text or len(text) > STYLE_NOTE_MAX or "\n" in text or "\r" in text:
+    if not text or len(text) > STYLE_NOTE_MAX or any(c in text for c in "\n\r\t") or _CONTROL.search(text):
         return None
     return text
 
