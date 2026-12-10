@@ -74249,6 +74249,16 @@ def wave2a_core_unit():
     check((dm.MAX_PIXELS, dm.SAVE_MAX_PIXELS) == (32_000_000, 4096 * 4096) and dm.save_limit() == dm.save_limit(False) == 4096 * 4096
           and dm.save_limit(True) == 32_000_000 and dm.limit_text() == "4096² 픽셀" and dm.limit_text(True) == "32,000,000 픽셀",
           "W2C2 읽기·합성 한도 32MP · 저장 한도는 전체 화면 크롭만 32MP(그 밖은 4096²)")
+    msgs = []
+    for lim in (dm.save_limit(), dm.save_limit(True)):
+        try:
+            dm._check_rect([0, 0, 8000, 4001], limit=lim)
+            msgs.append(None)
+        except ValueError as e:
+            msgs.append(str(e))
+    check(msgs == ["rect 가 잘못되었습니다(음수·빈 창·4096² 초과): [0, 0, 8000, 4001]",
+                   "rect 가 잘못되었습니다(음수·빈 창·32,000,000 화소 초과): [0, 0, 8000, 4001]"],
+          f"W2C2 창 검사의 거절 문구 — 일반 한도는 지금까지의 문구 그대로 {msgs}")
     buf = io.BytesIO()
     Image.new("L", (4097, 4096)).save(buf, "PNG")
     over = buf.getvalue()

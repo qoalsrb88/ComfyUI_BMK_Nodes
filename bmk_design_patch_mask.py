@@ -239,7 +239,8 @@ def _check_rect(v, what: str = "rect", limit: int | None = None) -> None:
         raise ValueError(f"{what} 는 정수 4개 [x0, y0, x1, y1] 여야 합니다: {v!r}")
     x0, y0, x1, y1 = v
     if x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0 or (x1 - x0) * (y1 - y0) > limit:
-        raise ValueError(f"{what} 가 잘못되었습니다(음수·빈 창·{limit:,} 화소 초과): {v!r}")
+        over = "4096²" if limit == store.MASK_SAVE_PIXELS else f"{limit:,} 화소"  # 일반 한도의 문구는 지금까지의 것 그대로
+        raise ValueError(f"{what} 가 잘못되었습니다(음수·빈 창·{over} 초과): {v!r}")
 
 
 def _check_base(b, what: str = "base") -> None:

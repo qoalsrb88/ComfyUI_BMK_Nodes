@@ -446,7 +446,9 @@ window.DPLayoutGeom = (() => {
       const h = y1 - y0;
       const long = Math.max(w, h);
       const short = Math.min(w, h);
-      if (long > RATIO * short) rows.push({ code: "L-ratio", level: "error", msg: `비 ${(long / short).toFixed(2)}:1 — 3:1 이하로 줄이세요` });
+      // 전체 화면 크롭(is_full 이고 rect 가 캔버스 전체)은 3:1 제한이 없다 — store.layout_geom_checks 와 같은 판정
+      const full = c.is_full === true && x0 === 0 && y0 === 0 && x1 === W && y1 === H;
+      if (long > RATIO * short && !full) rows.push({ code: "L-ratio", level: "error", msg: `비 ${(long / short).toFixed(2)}:1 — 3:1 이하로 줄이세요` });
       if (x0 < 0 || y0 < 0 || x1 > W || y1 > H) rows.push({ code: "L-outside", level: "warn", msg: `캔버스 ${W}×${H} 밖으로 나감` });
       if (w % SIZE || h % SIZE) rows.push({ code: "L-128", level: "info", msg: `크기 ${w}×${h} 가 128 배수가 아님` });
       if (short < SMALL) rows.push({ code: "L-small", level: "info", msg: `짧은 변 ${short} < ${SMALL}` });

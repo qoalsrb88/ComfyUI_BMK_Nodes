@@ -5533,6 +5533,133 @@
    ]
   },
   {
+   "fn": "geom_checks",
+   "note": "전체 화면 크롭(is_full · rect = 캔버스 전체)은 4:1 이어도 L-ratio 없음",
+   "in": {
+    "layout": {
+     "canvas": [
+      4096,
+      1024
+     ],
+     "crops": [
+      {
+       "id": "000_full01",
+       "name": "000_전체화면",
+       "rect": [
+        0,
+        0,
+        4096,
+        1024
+       ],
+       "targets": [
+        {
+         "tid": "A",
+         "text": "",
+         "box": null
+        }
+       ],
+       "psd_name": "000_전체화면",
+       "note": "",
+       "is_full": true
+      }
+     ]
+    }
+   },
+   "out": [
+    [
+     "000_full01",
+     "L-gptk"
+    ]
+   ]
+  },
+  {
+   "fn": "geom_checks",
+   "note": "is_full 인데 rect 가 캔버스 전체가 아니면 일반 크롭 — L-ratio",
+   "in": {
+    "layout": {
+     "canvas": [
+      4096,
+      1280
+     ],
+     "crops": [
+      {
+       "id": "000_full01",
+       "name": "000_전체화면",
+       "rect": [
+        0,
+        0,
+        4096,
+        1024
+       ],
+       "targets": [
+        {
+         "tid": "A",
+         "text": "",
+         "box": null
+        }
+       ],
+       "psd_name": "000_전체화면",
+       "note": "",
+       "is_full": true
+      }
+     ]
+    }
+   },
+   "out": [
+    [
+     "000_full01",
+     "L-gptk"
+    ],
+    [
+     "000_full01",
+     "L-ratio"
+    ]
+   ]
+  },
+  {
+   "fn": "geom_checks",
+   "note": "is_full 이 없는 캔버스 전체 크롭 — L-ratio",
+   "in": {
+    "layout": {
+     "canvas": [
+      4096,
+      1024
+     ],
+     "crops": [
+      {
+       "id": "001_53cf89",
+       "name": "001_가",
+       "rect": [
+        0,
+        0,
+        4096,
+        1024
+       ],
+       "targets": [
+        {
+         "tid": "A",
+         "text": "",
+         "box": null
+        }
+       ],
+       "psd_name": "001_가",
+       "note": ""
+      }
+     ]
+    }
+   },
+   "out": [
+    [
+     "001_53cf89",
+     "L-gptk"
+    ],
+    [
+     "001_53cf89",
+     "L-ratio"
+    ]
+   ]
+  },
+  {
    "fn": "name_dup",
    "note": "ı(점 없는 i)는 casefold 해도 ı → 중복 아님",
    "in": {
