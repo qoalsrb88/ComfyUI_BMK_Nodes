@@ -176,6 +176,10 @@ MAX_SHEETS = 8
 # Wave 1 묶음 1-A(D718): 레퍼런스 파일의 역할. refs.json files[<이름>].ref_role 에 적고, 기본값 "design" 은 적지 않는다.
 REF_ROLES = ("design", "style", "pose_guide")
 REF_ROLE_DEFAULT = "design"
+GROUPS_MAX = 32          # 프로젝트당 레퍼런스 그룹(Wave 1 묶음 1-C — D737)
+GROUP_FILES_MAX = 16     # 그룹당 파일
+GROUP_NAME_MAX = 48
+GROUP_SUBJECT_MAX = 200
 FIX_WHY = ("edit", "rename", "fix", "none")
 DESC_MAX = 24
 TRIM_PAD = 8
@@ -205,6 +209,9 @@ _CUT_FILE_RE = re.compile(r"([0-9a-f]{32})(\.req\.json|\.res\.json|_mask\.png)")
 _REQ_RE = re.compile(r"[0-9a-f]{32}")
 
 _ID_RE = re.compile(r"[A-Za-z0-9_\-]{1,64}")
+_GROUP_ID_RE = re.compile(r"grp_[0-9a-f]{8}")
+_GROUP_COLOR_RE = re.compile(r"#[0-9a-fA-F]{6}")
+_GROUP_TEXT_BAD = ("Cc", "Cs", "Zl", "Zp")  # 제어 문자(줄바꿈·탭) · 짝 없는 서러게이트(저장이 인코딩되지 않는다) · 줄/문단 구분 문자
 _BAD_NAME_CHARS = frozenset('<>:"/\\|?*')
 _DESC_PROBLEMS = {
     "len": f"설명은 1–{DESC_MAX}자여야 합니다",
@@ -307,6 +314,117 @@ def pick_roles(doc: Any, names, refs_dir: Any = None) -> dict:
         if role != REF_ROLE_DEFAULT:
             roles[name] = role
     return roles
+
+
+def group_text(value: Any, what: str, lo: int, hi: int) -> str:
+    """그룹의 이름·대상 설명 글(Wave 1 묶음 1-C — D737): 문자열 → NFC → 앞뒤 공백 제거 → lo–hi자 · 한 줄(_GROUP_TEXT_BAD 없음).
+    정리한 글을 돌려주고 위반은 ValueError. 저장(board.ref_groups)과 읽기(validate_refs)가 같이 쓴다."""
+    if not isinstance(value, str):
+        raise ValueError(f"그룹 {what} 은 문자열이어야 합니다")
+    text = unicodedata.normalize("NFC", value).strip()
+    if any(unicodedata.category(c) in _GROUP_TEXT_BAD for c in text):
+        raise ValueError(f"그룹 {what} 에 줄바꿈·제어 문자 또는 잘못된 유니코드 문자가 있습니다")
+    if not lo <= len(text) <= hi:
+        raise ValueError(f"그룹 {what} 은 {lo}–{hi}자여야 합니다({len(text)}자)" if lo else f"그룹 {what} 은 {hi}자까지입니다({len(text)}자)")
+    return text
+
+
+def group_name_key(name: str) -> str:
+    """그룹 이름 비교 키(프로젝트 안 중복 금지 — 대소문자·NFC·앞뒤 공백을 접는다)."""
+    return unicodedata.normalize("NFC", str(name)).strip().casefold()
+
+
+def _validate_groups(groups: Any) -> None:
+    """refs.json groups(있을 때만 — D736·D737): 목록 ≤ GROUPS_MAX, 항목 = {id "grp_<8hex>"(중복 없음), name(group_text 1–48자 — group_name_key 중복 없음),
+    subject_ko·subject_en(0–200자 — 없으면 ""), files(check_ref_name 이름 ≤ GROUP_FILES_MAX — ref_key 중복 없음), main(files 안의 이름, files 가
+    비었을 때만 null), color("#RRGGBB" — 있을 때만)}. 파일이 디스크에 있는지는 보지 않는다(GET /refs 의 missing · apply 의 실존 걸러 내기)."""
+    if not isinstance(groups, list):
+        raise ValueError("groups 는 목록이어야 합니다.")
+    if len(groups) > GROUPS_MAX:
+        raise ValueError(f"그룹은 {GROUPS_MAX}개까지입니다({len(groups)}개).")
+    ids: set[str] = set()
+    names: set[str] = set()
+    for g in groups:
+        if not isinstance(g, dict):
+            raise ValueError("groups 항목이 객체가 아닙니다.")
+        gid = g.get("id")
+        if not isinstance(gid, str) or not _GROUP_ID_RE.fullmatch(gid) or gid in ids:
+            raise ValueError(f"그룹 id 형식이 잘못되었거나 겹칩니다: {gid!r}")
+        ids.add(gid)
+        key = group_name_key(group_text(g.get("name"), "이름", 1, GROUP_NAME_MAX))
+        if key in names:
+            raise ValueError(f"그룹 이름이 겹칩니다: {g['name']!r}")
+        names.add(key)
+        for k, what in (("subject_ko", "대상 설명"), ("subject_en", "영문 대상 설명")):
+            group_text(g.get(k, ""), what, 0, GROUP_SUBJECT_MAX)
+        fl = g.get("files")
+        if not isinstance(fl, list):
+            raise ValueError(f"그룹 {gid} 에 files 목록이 없습니다.")
+        if len(fl) > GROUP_FILES_MAX:
+            raise ValueError(f"그룹당 파일은 {GROUP_FILES_MAX}개까지입니다({len(fl)}개).")
+        seen: set[str] = set()
+        for f in fl:
+            check_ref_name(f)
+            if ref_key(f) in seen:
+                raise ValueError(f"그룹 {gid} 의 파일이 겹칩니다: {f!r}")
+            seen.add(ref_key(f))
+        main = g.get("main")
+        if (fl and main not in fl) or (not fl and main is not None):
+            raise ValueError(f"그룹 {gid} 대표(main)는 files 안의 이름이어야 하고, files 가 비었을 때만 null 입니다: {main!r}")
+        if "color" in g and (not isinstance(g["color"], str) or not _GROUP_COLOR_RE.fullmatch(g["color"])):
+            raise ValueError(f"그룹 {gid} color 는 '#RRGGBB' 여야 합니다: {g['color']!r}")
+
+
+def find_group(doc: Any, gid: Any) -> dict | None:
+    """refs.json 문서의 그룹 gid | None."""
+    groups = doc.get("groups") if isinstance(doc, dict) else None
+    return next((g for g in groups or [] if g.get("id") == gid), None)
+
+
+def groups_drop_file(doc: dict, name: str) -> list[dict]:
+    """name(refs_dir 바로 아래 이름)을 모든 그룹에서 뺀다(ref_key 비교 — D738: 보류·삭제로 그 이름의 파일이 사라질 때. update_refs 의
+    mutate 안에서 쓰는 순수 함수). 대표였으면 남은 첫 파일(없으면 None). → 그 파일이 빠진 그룹 [{"id", "name", "file"}](없으면 []).
+    그룹이 없는 문서는 건드리지 않는다."""
+    k = ref_key(name)
+    out = []
+    for g in doc.get("groups") or []:
+        kept = [f for f in g["files"] if ref_key(f) != k]
+        if len(kept) != len(g["files"]):
+            g["files"] = kept
+            if g.get("main") is None or ref_key(g["main"]) == k:
+                g["main"] = kept[0] if kept else None
+            out.append({"id": g["id"], "name": g["name"], "file": name})
+    return out
+
+
+def groups_rename_file(doc: dict, old: str, new: str) -> None:
+    """모든 그룹의 old 를 같은 자리에서 new 로(대표였으면 대표도 — D738 rename). new 가 그 그룹의 다른 자리에 이미 있으면 old 만 뺀다
+    (대표였으면 new 가 대표). 그룹이 없는 문서는 건드리지 않는다."""
+    ko, kn = ref_key(old), ref_key(new)
+    for g in doc.get("groups") or []:
+        i = next((i for i, f in enumerate(g["files"]) if ref_key(f) == ko), None)
+        if i is None:
+            continue
+        was_main = g.get("main") is not None and ref_key(g["main"]) == ko
+        j = next((j for j, f in enumerate(g["files"]) if ref_key(f) == kn), None)
+        if j is None or j == i:
+            g["files"][i] = new
+            if was_main:
+                g["main"] = new
+        else:
+            keep = g["files"][j]
+            del g["files"][i]
+            if was_main:
+                g["main"] = keep
+
+
+def group_present(refs_dir: Any, group: dict) -> tuple[list[str], list[str], str | None]:
+    """그룹 파일 중 지금 refs_dir 바로 아래에 있는 것(present — 그룹 순서)·없는 것(missing)·적용할 대표 eff_main(D739: 그룹 대표가
+    present 안이면 그것, 아니면 present[0], present 가 비면 None)."""
+    present = [f for f in group["files"] if refs_dir and os.path.isfile(os.path.join(refs_dir, f))]
+    missing = [f for f in group["files"] if f not in present]
+    main = group.get("main")
+    return present, missing, (main if main in present else (present[0] if present else None))
 
 
 def norm_refs_dir(path: Any) -> str:
@@ -535,6 +653,7 @@ def validate_refs(doc: Any) -> list[str]:
     auto 있으면 bool — 보드가 부수 효과로 정한 연결의 표지)·
     files(키 = 이름 또는 "_보류/<이름>", 값 = 객체 — for·size·rect·transform 이 있으면 형식)·sheets(≤ 8, {path, layer, view})·
     held(있으면 — S2 가 보류한 파일 {보류 이름: {from: 원래 이름, crop: 보류한 크롭 ID | null}}, 되살리기 이름·보류 목록의 크롭).
+    groups(있으면 — Wave 1 묶음 1-C 의 레퍼런스 그룹, _validate_groups).
     반환 = 경고(같은 파일이 여러 크롭에 연결됨 — 허용). 알 수 없는 키는 그대로 둔다(검사만 함)."""
     if not isinstance(doc, dict):
         raise ValueError(f"레퍼런스 연결 최상위가 객체가 아닙니다: {type(doc).__name__}")
@@ -608,6 +727,8 @@ def validate_refs(doc: Any) -> list[str]:
                 or (rec.get("crop") is not None and (not isinstance(rec["crop"], str) or not _ID_RE.fullmatch(rec["crop"])))):
             raise ValueError(f"held[{key!r}] 는 {{from: 원래 이름, crop: 크롭 ID | null}} 이어야 합니다: {rec!r}")
         check_ref_name(rec["from"])
+    if "groups" in doc:
+        _validate_groups(doc["groups"])
     if len(sheets) > MAX_SHEETS:
         raise ValueError(f"sheets 는 {MAX_SHEETS}개 이하여야 합니다({len(sheets)}개).")
     for s in sheets:
