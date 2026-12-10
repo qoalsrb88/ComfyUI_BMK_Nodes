@@ -6050,6 +6050,20 @@ _GROUP_FIELDS = ("name", "subject_ko", "subject_en", "files", "main", "color")
 _GROUP_SUBJECTS = (("subject_ko", "대상 설명"), ("subject_en", "영문 대상 설명"))
 _GROUP_APPLY_MAX = 200                   # apply·undo 한 번의 영역 수(D739)
 _GROUP_APPLY_MODES = ("append", "replace")
+# 그룹 라우트의 JSON 한도 — undo 는 서버가 준 스냅숏(영역 ≤ 200 × 파일 ≤ 64 × 이름)을 그대로 돌려받으므로 일반 한도(_MAX_BODY)로는
+# 모자란다. 이보다 큰 스냅숏은 화면이 links 를 영역별로 나눠 보낸다(각각 한 번의 쓰기).
+_MAX_GROUP_BODY = 1024 * 1024
+
+
+def _group_file_name(name) -> str:
+    """그룹·되돌리기에 실리는 파일 이름: check_ref_name + 저장할 수 있는 문자(짝 없는 서러게이트는 refs.json 으로 인코딩되지 않아
+    이력을 쓴 뒤에야 실패한다 — 쓰기 전에 거절)."""
+    name = drefs.check_ref_name(name)
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"레퍼런스 파일 이름에 저장할 수 없는 문자가 있습니다: {name!r}") from None
+    return name
 
 
 def _group_subject(data: dict, key: str, what: str) -> str:
@@ -6059,7 +6073,8 @@ def _group_subject(data: dict, key: str, what: str) -> str:
 
 def _group_files(value, refs_dir: str, known=()) -> list[str]:
     """요청의 files → 그룹에 넣을 이름 목록(순서 그대로): check_ref_name · ref_key 중복 없음 · GROUP_FILES_MAX 까지. 새로 넣는 이름은
-    지금 refs_dir 바로 아래에 있어야 한다(없으면 404). known(그 그룹에 이미 있던 이름)은 파일이 사라졌어도 둘 수 있고 적힌 꼴을 지킨다."""
+    지금 refs_dir 바로 아래에 있어야 한다(없으면 404). known(그 그룹에 이미 있던 이름)은 저장된 꼴을 지키고 파일이 사라졌어도 둘 수 있다 —
+    단 저장된 꼴의 파일은 없고 요청이 적은 꼴의 파일이 있으면(이름의 정규형이 바뀌어 다시 저장된 파일) 요청의 꼴로 바꾼다."""
     if not isinstance(value, list) or not all(isinstance(n, str) for n in value):
         raise _Reject(400, "files 는 파일 이름 목록이어야 합니다")
     if len(value) > drefs.GROUP_FILES_MAX:
@@ -6067,14 +6082,16 @@ def _group_files(value, refs_dir: str, known=()) -> list[str]:
     keep = {drefs.ref_key(n): n for n in known}
     out, seen = [], set()
     for n in value:
-        k = drefs.ref_key(drefs.check_ref_name(n))
+        k = drefs.ref_key(_group_file_name(n))
         if k in seen:
             raise _Reject(400, f"그룹에 같은 파일을 두 번 넣을 수 없습니다: {n}")
         seen.add(k)
-        if k in keep:
+        if k in keep and os.path.isfile(os.path.join(refs_dir, keep[k])):
             out.append(keep[k])
         elif os.path.isfile(os.path.join(refs_dir, n)):
             out.append(n)
+        elif k in keep:
+            out.append(keep[k])
         else:
             raise FileNotFoundError(f"레퍼런스 파일이 없습니다: {n}")
     return out
@@ -6209,7 +6226,8 @@ def _group_apply(root: str, rev: int | None, data: dict, m: dict, refs_dir: str)
 def _group_undo(root: str, rev: int | None, data: dict, m: dict, refs_dir: str) -> dict:
     """op undo(D740 ③): apply 응답의 undo({영역: 직전 연결 | null})를 그대로 받아 한 번의 쓰기로 되돌린다. null = 고정 풀기(연결 제거),
     아니면 files·main·send_all·auto 를 그 값으로(고정 기록 fixed 의 나머지는 지금 것 — 연결이 그새 없어졌으면 why "edit" 로 다시 고정).
-    그새 사라진 영역은 건너뛴다(skipped). rev 가 apply 뒤로 바뀌었으면 여느 쓰기처럼 409 — 화면은 그 되돌리기 항목을 버린다.
+    그새 사라진 영역은 건너뛴다(skipped). rev 가 apply 뒤로 바뀌었으면 여느 쓰기처럼 409 — 새 rev 로 다시 보내면 그 사이의 편집을
+    덮으므로 화면은 그 되돌리기 항목을 버리거나 사용자에게 묻는다.
     → {ok, rev, restored, skipped, crops, checks}."""
     links = data.get("links")
     if not isinstance(links, dict):
@@ -6223,9 +6241,9 @@ def _group_undo(root: str, rev: int | None, data: dict, m: dict, refs_dir: str) 
         if (not isinstance(snap, dict) or not isinstance(snap.get("files"), list)
                 or not all(isinstance(snap.get(k, False), bool) for k in ("send_all", "auto"))):
             raise _Reject(400, f"links[{cid}] 형식이 잘못되었습니다(files 목록 · main · send_all·auto 는 true/false)")
-        files = [drefs.check_ref_name(f) for f in snap["files"]]
+        files = [_group_file_name(f) for f in snap["files"]]
         main = snap.get("main")
-        clean[cid] = {"files": files, "main": None if main is None else drefs.check_ref_name(main),
+        clean[cid] = {"files": files, "main": None if main is None else _group_file_name(main),
                       "send_all": snap.get("send_all") is True, "auto": snap.get("auto") is True}
     names = {c["id"]: c["name"] for c in _ref_crops(root, m)}
     restored = [cid for cid in crop_ids if cid in names]
@@ -6316,9 +6334,9 @@ def ref_groups(root: str, rev: int | None, op, data: dict) -> dict:
             if "main" in data:
                 fields["main"] = _group_main(data["main"], fields["files"])
             elif "files" in data:
-                kept = {drefs.ref_key(f) for f in fields["files"]}
-                if cur.get("main") is None or drefs.ref_key(cur["main"]) not in kept:
-                    fields["main"] = fields["files"][0] if fields["files"] else None
+                kept = {drefs.ref_key(f): f for f in fields["files"]}  # 대표는 남아 있으면 그대로 — 적힌 꼴은 files 의 것을 따른다
+                key = None if cur.get("main") is None else drefs.ref_key(cur["main"])
+                fields["main"] = kept[key] if key in kept else (fields["files"][0] if fields["files"] else None)
             if "color" in data:
                 fields["color"] = None if data["color"] is None else _group_color(data["color"])
 
@@ -7266,13 +7284,13 @@ def _root_param(value) -> str:
     return root
 
 
-async def _body(request: web.Request) -> dict:
+async def _body(request: web.Request, limit: int = _MAX_BODY) -> dict:
     if request.content_type != "application/json":
         raise _Reject(415, "Content-Type 은 application/json 이어야 합니다")
-    if request.content_length is not None and request.content_length > _MAX_BODY:
+    if request.content_length is not None and request.content_length > limit:
         raise _Reject(413, "요청 본문이 너무 큽니다")
     raw = await request.read()
-    if len(raw) > _MAX_BODY:
+    if len(raw) > limit:
         raise _Reject(413, "요청 본문이 너무 큽니다")
     try:
         data = json.loads(raw.decode("utf-8"))
@@ -9040,7 +9058,7 @@ MASK_STACK_ROUTES = (
 async def refs_groups_handler(request: web.Request) -> web.StreamResponse:
     if not _smart_refs_enabled(request):  # 라우트는 켜진 서버에만 등록된다(GROUP_ROUTES) — 다른 길로 붙어도 꺼진 앱에서는 없는 주소다
         raise _Reject(404, "레퍼런스 그룹을 쓸 수 없습니다")
-    data = await _body(request)
+    data = await _body(request, _MAX_GROUP_BODY)
     root = _root_param(data.get("root"))
     return _json(await asyncio.to_thread(ref_groups, root, _refs_rev(data), data.get("op"), data))
 

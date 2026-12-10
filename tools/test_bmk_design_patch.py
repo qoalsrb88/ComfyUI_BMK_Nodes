@@ -73501,6 +73501,7 @@ def _w1c_crud(dp, root, folder, apply):
         _w1c_rejected(bd, lambda: grp(op, **data), 404, f"W1C6 refs.json 이 없는 프로젝트의 {op}")
     check(rev() is None and not refs_json.exists(), "W1C6 거절된 요청은 refs.json 을 만들지 않는다")
 
+    m_first = store.load_manifest(root)
     made = grp("create", name="  1_시운 ", subject_ko=" 중앙 앞쪽 시운 ", files=["hero_a.png", "hero_b.png", "hero_c.png"], main="HERO_B.png",
                color="#aa3355")
     g1 = made["group"]
@@ -73513,10 +73514,14 @@ def _w1c_crud(dp, root, folder, apply):
           and "groups" not in bd.refs_state(root) and b'"groups"' not in bd._json(bd.refs_state(root)).body,
           "W1C7 저장 모양(키 순서 · missing 은 저장하지 않음) · 연결은 그대로 · 꺼진 응답에는 그룹이 없다")
     sig = rf.refs_sig(doc, folder)
+    check([c["status"] for c in bd.refs_state(root)["crops"]] == ["same"] * 3, "W1C7 첫 그룹이 refs.json 을 만들어도 미반영 영역이 생기지 않는다")
     after = apply()
+    m_after = store.load_manifest(root)
+    strip = lambda m: {**m, "rev": None, "source": {k: v for k, v in m["source"].items() if k != "refs_links"}}  # noqa: E731
     check(after == crops and [c["status"] for c in bd.refs_state(root)["crops"]] == ["same"] * 3
-          and store.load_manifest(root)["source"]["refs_links"] == sig,
-          "W1C7 그룹만 있는 refs.json — 반영해도 크롭의 레퍼런스 해석이 그대로다(매니페스트에는 refs_links 지문만 생긴다)")
+          and m_after["source"]["refs_links"] == sig and "refs_links" not in m_first["source"] and strip(m_after) == strip(m_first),
+          "W1C7 그룹만 있는 refs.json — 반영해도 크롭의 레퍼런스 해석이 그대로다(매니페스트의 차이는 source.refs_links 지문 하나 — "
+          "refs.json 이 처음 생길 때의 기존 동작)")
     manifest = Path(root, store.MANIFEST_NAME).read_bytes()
     expect_raises(lambda: bd.ref_groups(root, None, "create", {"name": "x"}), "W1C7 낡은 rev(null)로 create → 409", rf.RefsConflict)
     for dup in ("1_시운", " 1_시운  ", unicodedata.normalize("NFD", "1_시운")):
@@ -73560,6 +73565,23 @@ def _w1c_crud(dp, root, folder, apply):
     check(kept["files"] == ["hero_c.png", "hero_a.png", "hero_b.png"] and kept["main"] == "hero_b.png" and kept["missing"] == ["hero_c.png"],
           "W1C9 이미 멤버인 이름은 파일이 사라졌어도 둘 수 있다(순서만 바꾸기)")
     expect_raises(lambda: grp("update", id=g1["id"], files=["hero_a.png", "absent.png"]), "W1C9 새로 넣는 이름은 있어야 한다", FileNotFoundError)
+    # 한글 이름의 정규형이 바뀐 파일(NFD → NFC 로 다시 저장됨): 그룹에는 옛 꼴이 남아 missing 이다 — 지금 있는 파일을 다시 고르면 그 꼴로 바뀐다
+    nfc, nfd = "가나_ref.png", unicodedata.normalize("NFD", "가나_ref.png")
+    (folder / nfd).write_bytes((folder / "hero_a.png").read_bytes())
+    gk = grp("create", name="정규형", files=[nfd, "hero_a.png"], main=nfd)["group"]
+    os.replace(folder / nfd, folder / nfc)
+    shown = next(g for g in groups() if g["id"] == gk["id"])
+    if shown["missing"] == [nfd]:  # 이름의 정규형을 구분하는 파일 시스템(NTFS 등)에서만 생기는 상태
+        fixed = grp("update", id=gk["id"], files=[nfc, "hero_a.png"])["group"]
+        check(fixed["files"] == [nfc, "hero_a.png"] and fixed["main"] == nfc and fixed["missing"] == [],
+              f"W1C9 정규형이 바뀐 파일 — 지금 있는 파일을 고르면 그 이름으로 저장되고 대표도 따라간다 {fixed}")
+        (folder / nfc).unlink()  # 이 시험이 만든 파일
+        gone = grp("update", id=gk["id"], files=["hero_a.png", nfd])["group"]
+        check(gone["files"] == ["hero_a.png", nfc] and gone["missing"] == [nfc], "W1C9 둘 다 없으면 저장된 꼴을 지킨다(순서만 바뀜)")
+    else:
+        skip("W1C9 정규형이 바뀐 파일 — 이 파일 시스템은 NFC·NFD 이름을 같은 파일로 본다")
+        (folder / nfc).unlink()  # 이 시험이 만든 파일
+    grp("delete", id=gk["id"])
     check(apply() == crops, "W1C9 그룹의 파일이 사라져도 반영한 크롭은 그대로다(연결이 아니다)")
     manifest = Path(root, store.MANIFEST_NAME).read_bytes()  # 폴더 지문(source.refs_fingerprint)은 파일이 사라져 바뀌었다 — 여기부터 다시 잰다
 
@@ -73715,6 +73737,13 @@ def _w1c_apply(dp, root, folder, apply, ids, g1, g2, crops):
         expect_raises(lambda: grp("undo", links={ids[0]: snap}), f"W1C19 undo 거절(검증) — {label}")
     expect_raises(lambda: bd.ref_groups(root, rev() - 1, "undo", {"links": {ids[0]: None}}), "W1C19 낡은 rev 의 undo → 409", rf.RefsConflict)
     check(rf.load_refs(root) == doc, "W1C19 거절된 undo 는 아무것도 쓰지 않는다")
+    history = Path(root, "refs_history")
+    before = (Path(root, "refs.json").read_bytes(), sorted((p.name, p.read_bytes()) for p in history.iterdir()))
+    lone = "a\ud800.png"
+    expect_raises(lambda: grp("undo", links={ids[0]: {"files": [lone], "main": lone}}), "W1C19 저장할 수 없는 문자가 든 이름의 undo → 400")
+    expect_raises(lambda: grp("create", name="서러게이트", files=[lone]), "W1C19 저장할 수 없는 문자가 든 이름의 create → 400")
+    check((Path(root, "refs.json").read_bytes(), sorted((p.name, p.read_bytes()) for p in history.iterdir())) == before,
+          "W1C19 그 거절은 refs.json 도 이력 폴더도 건드리지 않는다(이력을 먼저 쓰고 인코딩에서 실패하지 않는다)")
     u = grp("undo", links={"ghost": None, ids[1]: {"files": [], "main": None, "auto": True}})
     check(u["restored"] == [ids[1]] and u["skipped"] == ["ghost"] and link(ids[1])["files"] == [] and link(ids[1])["fixed"].get("auto") is True
           and "send_all" not in link(ids[1]) and "ghost" not in rf.load_refs(root)["links"],
@@ -73847,6 +73876,18 @@ async def _w1c_route_checks(dp, root, request, enabled):
     status, undone = await request("POST", "/refs/groups", {"root": key, "rev": ans["rev"], "op": "undo", "links": ans["undo"]})
     check(status == 200 and undone["restored"] == [crop] and shape("refs_groups_undo", undone, lambda r: r["crops"][0]),
           "W1C27 undo 200 · 응답 예시(refs_groups_undo)의 키 구성")
+    # 되돌리기 본문은 영역 수 × 파일 수만큼 커진다 — 일반 JSON 한도(16KiB)를 넘어도 받는다(서버가 준 undo 를 그대로 보내는 길)
+    big = [f"{i:02d}_" + "가" * 120 + ".png" for i in range(60)]
+    body = {"root": key, "rev": undone["rev"], "op": "undo", "links": {crop: {"files": big, "main": big[0]}}}
+    size = len(json.dumps(body).encode())
+    status, wide = await request("POST", "/refs/groups", body)
+    check(size > dp.board._MAX_BODY and status == 200 and wide["restored"] == [crop] and rf.load_refs(root)["links"][crop]["files"] == big,
+          f"W1C27 16KiB 를 넘는 undo 본문({size}바이트) 200")
+    status, undone = await request("POST", "/refs/groups", {"root": key, "rev": wide["rev"], "op": "undo", "links": {crop: None}})
+    check(status == 200 and undone["restored"] == [crop], "W1C27 큰 undo 를 다시 되돌림")
+    huge = {"root": key, "rev": undone["rev"], "op": "undo", "links": {crop: None}, "pad": "x" * dp.board._MAX_GROUP_BODY}
+    status, ans = await request("POST", "/refs/groups", huge)
+    check(status == 413 and "error" in ans and rf.load_refs(root)["rev"] == undone["rev"], "W1C27 그룹 라우트의 본문 한도(1MiB) 초과 → 413")
     status, ans = await request("POST", "/refs/groups", {"root": key, "rev": undone["rev"], "op": "delete", "id": gid})
     check(status == 200 and ans["groups"] == [] and "groups" not in rf.load_refs(root), "W1C27 delete 200 — 마지막 그룹이 없어지면 키도 없다")
 
