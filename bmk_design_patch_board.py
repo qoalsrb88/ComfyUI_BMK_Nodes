@@ -107,6 +107,8 @@ Review 노드를 부분 실행한다(대체 경로). 인증 토큰은 그 경로
 - POST /bmk/design_patch/refs/pool {root, rev, op, …}  보관함 쓰기 — op layers·import·rename·hold·restore·sheet_add·delete·undelete
   배치 12: GET refs 에 pool_deleted·caps{perspective,pool_delete}, refs/save 응답에 실제 transform(corners 선택)을 더함.
                                                        (sheet_add 는 application/octet-stream + 질의 root·op·filename 도 — D135)
+- POST /bmk/design_patch/refs/groups {root, rev, op, …}   레퍼런스 그룹(Wave 1 묶음 1-C — 서버 모드·smart_refs 가 켜진 앱에만 등록, GROUP_ROUTES)
+                                                       op create·update·delete·apply(여러 크롭에 한 번에 연결)·undo(apply 직전 연결로)
 POST 는 Content-Type application/json 만 받는다(다른 사이트의 단순 폼 POST 차단 — /mask/save 는 image/png,
 /projects/new·/refs/pool 의 파일 받기는 application/octet-stream — 다른 사이트는 사전 요청 없이 못 보냄). 오류는 4xx + {"error": 한국어}
 (레퍼런스: 목록 밖 시트·없는 파일 404, 같은 이름이 있음 409).
@@ -4584,7 +4586,8 @@ def refs_state(root: str, since: int | None = None, *, smart_refs: bool = False)
         rows.append(row)
     ids = {c["id"] for c in crops}
     pool, pool_held = _pool_rows(root, m, prov, crops, smart_refs=smart_refs)
-    return {"exists": doc is not None or error is not None, "rev": doc["rev"] if doc else None, "error": error,
+    return {**({"groups": _group_rows(refs_dir if ok else "", prov)} if smart_refs else {}),
+            "exists": doc is not None or error is not None, "rev": doc["rev"] if doc else None, "error": error,
             "pool": pool, "pool_held": pool_held, "pool_deleted": _pool_deleted_rows(root, m, prov),
             "caps": {"perspective": True, "pool_delete": True}, "before_import": not bool(m.get("base")),
             "all_files": [_ref_file(root, refs_dir, prov, display[n], "pool", smart_refs=smart_refs) for n in sorted(display)
@@ -4596,6 +4599,20 @@ def refs_state(root: str, since: int | None = None, *, smart_refs: bool = False)
             "orphans": [{"id": cid, "name": (ln.get("fixed") or {}).get("name"), "main": ln["main"], "files": list(ln["files"])}
                         for cid, ln in doc["links"].items() if cid not in ids] if doc else [],
             "sheets": [dict(s, v=_sheet_v(root, s)) for s in doc["sheets"]] if doc else []}
+
+
+def _group_rows(refs_dir: str, doc: dict | None) -> list[dict]:
+    """GET /refs 의 groups(Wave 1 묶음 1-C §5.2 1번 — smart_refs 가 켜진 응답에만): refs.json 의 그룹 순서 그대로
+    [{id, name, subject_ko, subject_en, files, main, missing(files 중 지금 refs_dir 바로 아래에 없는 것), color(있을 때만)}].
+    doc = refs_dir 가 지금 것과 같은 문서(아니면 None → []), refs_dir = 폴더가 있을 때만(없으면 "" → 전부 missing)."""
+    rows = []
+    for g in (doc or {}).get("groups") or []:
+        row = {"id": g["id"], "name": g["name"], "subject_ko": g.get("subject_ko", ""), "subject_en": g.get("subject_en", ""),
+               "files": list(g["files"]), "main": g.get("main"), "missing": drefs.group_present(refs_dir, g)[1]}
+        if "color" in g:
+            row["color"] = g["color"]
+        rows.append(row)
+    return rows
 
 
 def _sheet_v(root: str, s: dict) -> str | None:
@@ -5257,10 +5274,14 @@ def _pool_manage_commit(root, rev, op, data, name, prepared):
             d["files"][new_key] = d["files"].pop(k)
             if op == "hold":
                 d.setdefault("held", {})[target] = {"from": name, "crop": None}
-            elif op == "restore":
+                return drefs.groups_drop_file(d, name)  # D738: 보류한 그림은 그룹에서도 빠진다
+            if op == "restore":
                 del d["held"][_record_key(d["held"], name)]
+            else:
+                drefs.groups_rename_file(d, name, target)  # D738: 이름을 바꾸면 그룹의 이름도 같은 자리에서
+            return []
         try:
-            _, new_rev = _write_refs(root, rev, folder, mutate)
+            dropped, new_rev = _write_refs(root, rev, folder, mutate)
         except BaseException:
             if part:
                 _undo(lambda: _drop(dest), lambda: drefs._move_excl(part, src))
@@ -5272,7 +5293,7 @@ def _pool_manage_commit(root, rev, op, data, name, prepared):
         if part:
             _drop(part)
             _POOL_ACTIVE_PARTS.discard(active_part)
-    return {"ok": True, "rev": new_rev, "file": target}
+    return {"ok": True, "rev": new_rev, "file": target, **({"groups_dropped": dropped} if dropped else {})}
 
 
 def _pool_deleted_dir(folder):
@@ -5402,16 +5423,20 @@ def _pool_delete(root, rev, data):
                 records.append((key, name if held else None, target, original))
             def mutate(d):
                 _pool_prune_deleted(d, directory)
+                dropped = []
                 for key, held, target, original in records:
                     record = d["files"].pop(_record_key(d["files"], key))
                     d.setdefault("deleted", {})[target] = {"from": original, "at": time.strftime("%Y-%m-%d %H:%M:%S"), "record": record}
                     if held:
                         del d["held"][_record_key(d["held"], held)]
-            _, new_rev = _write_refs(root, rev, folder, mutate)
+                    else:
+                        dropped += drefs.groups_drop_file(d, key)  # D738: 지운 그림은 그룹에서도 빠진다(보류 파일은 보류할 때 이미 빠졌다)
+                return dropped
+            dropped, new_rev = _write_refs(root, rev, folder, mutate)
         except BaseException:
             _undo(*(lambda src=src, dst=dst: drefs._move_excl(dst, src) for src, dst in reversed(moved)))
             raise
-    return {"ok": True, "rev": new_rev, "deleted": [r[2] for r in records]}
+    return {"ok": True, "rev": new_rev, "deleted": [r[2] for r in records], **({"groups_dropped": dropped} if dropped else {})}
 
 
 def _pool_undelete(root, rev, data):
@@ -5816,6 +5841,7 @@ def ref_save(root: str, rev: int | None, data: dict, *, smart_refs=False) -> dic
                 for oln in d["links"].values():  # 그 이름을 연결한(확인한 — where link) 다른 크롭도 새 그림(NFC 이름)으로, 같은 자리
                     if oln is not ln:
                         _rename_name(oln, old, name)
+                drefs.groups_rename_file(d, old, name)  # D738: 그룹의 그 이름도 새 그림(NFC 이름)으로, 같은 자리
             if role == "main":
                 ln["files"], ln["main"] = [name] + ln["files"], name
             else:
@@ -5927,6 +5953,7 @@ def ref_link(root: str, rev: int | None, op, data: dict, *, smart_refs=False) ->
                     if okey is not None:
                         d["files"][f"{drefs.HELD_DIR}/{held}"] = d["files"].pop(okey)
                     d.setdefault("held", {})[held] = {"from": name, "crop": crop_id}
+                    return drefs.groups_drop_file(d, name)  # D738: 보류한 그림은 그룹에서도 빠진다
 
                 def undo():
                     drefs.restore_file(refs_dir, held, name)
@@ -5948,10 +5975,12 @@ def ref_link(root: str, rev: int | None, op, data: dict, *, smart_refs=False) ->
                 def undo():  # 원래 보류 이름으로(hold_file 은 새 시각 접미를 붙여 files 기록 키가 고아가 됨)
                     drefs._move_excl(os.path.join(refs_dir, back), os.path.join(refs_dir, drefs.HELD_DIR, name))
             try:
-                _r, new_rev = _write_refs(root, rev, refs_dir, mutate)
+                dropped, new_rev = _write_refs(root, rev, refs_dir, mutate)
             except BaseException:
                 _undo(undo)
                 raise
+            if dropped:
+                extra["groups_dropped"] = dropped
         return {"ok": True, "rev": new_rev, **extra, **_ref_reply(root, crop_id, smart_refs=smart_refs)}
     name = drefs.check_ref_name(data.get("name")) if op in ("add", "main", "move", "remove") else None
     if op == "add" and not os.path.isfile(os.path.join(refs_dir, name)):
@@ -6007,6 +6036,325 @@ def ref_link(root: str, rev: int | None, op, data: dict, *, smart_refs=False) ->
 
     _r, new_rev = _write_refs(root, rev, refs_dir, mutate)
     return {"ok": True, "rev": new_rev, **_ref_reply(root, crop_id, smart_refs=smart_refs)}
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 레퍼런스 그룹 (Wave 1 묶음 1-C — STUDIO_UX_V2_SMART_REFS_SPEC §5·§14). refs.json 의 선택 키 groups(없으면 키도 없다 — D736)에
+# 「캐릭터 한 명의 그림 묶음」을 두고, 고른 영역 여럿에 한 번에 연결한다(apply). 그룹은 refs_sig 의 재료가 아니다 — 그룹만 고쳐서는
+# 반영·생성 조건이 바뀌지 않고, apply 가 links 를 바꿀 때만 바뀐다(그때의 규칙은 ref_link 의 add·main 과 같다). 라우트는 smart_refs 가
+# 켜진 서버 모드 앱에만 등록된다(GROUP_ROUTES). 파일이 보류·삭제·이름 변경될 때의 멤버 동기화는 그 쓰기들 안에 있다
+# (drefs.groups_drop_file·groups_rename_file — 플래그와 무관: 저장된 그룹은 꺼진 뒤에도 깨지지 않는다, D712).
+# ══════════════════════════════════════════════════════════════════════
+_GROUP_OPS = ("create", "update", "delete", "apply", "undo")
+_GROUP_FIELDS = ("name", "subject_ko", "subject_en", "files", "main", "color")
+_GROUP_SUBJECTS = (("subject_ko", "대상 설명"), ("subject_en", "영문 대상 설명"))
+_GROUP_APPLY_MAX = 200                   # apply·undo 한 번의 영역 수(D739)
+_GROUP_APPLY_MODES = ("append", "replace")
+# 그룹 라우트의 JSON 한도 — undo 는 서버가 준 스냅숏(영역 ≤ 200 × 파일 ≤ 64 × 이름)을 그대로 돌려받으므로 일반 한도(_MAX_BODY)로는
+# 모자란다. 이보다 큰 스냅숏은 화면이 links 를 영역별로 나눠 보낸다(각각 한 번의 쓰기).
+_MAX_GROUP_BODY = 1024 * 1024
+
+
+def _group_file_name(name) -> str:
+    """그룹·되돌리기에 실리는 파일 이름: check_ref_name + 저장할 수 있는 문자(짝 없는 서러게이트는 refs.json 으로 인코딩되지 않아
+    이력을 쓴 뒤에야 실패한다 — 쓰기 전에 거절)."""
+    name = drefs.check_ref_name(name)
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"레퍼런스 파일 이름에 저장할 수 없는 문자가 있습니다: {name!r}") from None
+    return name
+
+
+def _group_subject(data: dict, key: str, what: str) -> str:
+    v = data.get(key)
+    return "" if v is None else drefs.group_text(v, what, 0, drefs.GROUP_SUBJECT_MAX)
+
+
+def _group_files(value, refs_dir: str, known=()) -> list[str]:
+    """요청의 files → 그룹에 넣을 이름 목록(순서 그대로): check_ref_name · ref_key 중복 없음 · GROUP_FILES_MAX 까지. 새로 넣는 이름은
+    지금 refs_dir 바로 아래에 있어야 한다(없으면 404). known(그 그룹에 이미 있던 이름)은 저장된 꼴을 지키고 파일이 사라졌어도 둘 수 있다 —
+    단 저장된 꼴의 파일은 없고 요청이 적은 꼴의 파일이 있으면(이름의 정규형이 바뀌어 다시 저장된 파일) 요청의 꼴로 바꾼다."""
+    if not isinstance(value, list) or not all(isinstance(n, str) for n in value):
+        raise _Reject(400, "files 는 파일 이름 목록이어야 합니다")
+    if len(value) > drefs.GROUP_FILES_MAX:
+        raise _Reject(400, f"그룹당 파일은 {drefs.GROUP_FILES_MAX}개까지입니다({len(value)}개)")
+    keep = {drefs.ref_key(n): n for n in known}
+    out, seen = [], set()
+    for n in value:
+        k = drefs.ref_key(_group_file_name(n))
+        if k in seen:
+            raise _Reject(400, f"그룹에 같은 파일을 두 번 넣을 수 없습니다: {n}")
+        seen.add(k)
+        if k in keep and os.path.isfile(os.path.join(refs_dir, keep[k])):
+            out.append(keep[k])
+        elif os.path.isfile(os.path.join(refs_dir, n)):
+            out.append(n)
+        elif k in keep:
+            out.append(keep[k])
+        else:
+            raise FileNotFoundError(f"레퍼런스 파일이 없습니다: {n}")
+    return out
+
+
+def _group_main(value, files: list[str]) -> str | None:
+    """요청의 main → 그룹 대표: null = files 의 첫 파일(비었으면 null), 이름이면 files 안의 것(ref_key — 적힌 꼴은 files 의 것)."""
+    if value is None:
+        return files[0] if files else None
+    k = drefs.ref_key(_group_file_name(value))  # 저장할 수 없는 문자는 여기서 400 — 아래 오류 글에 실리면 응답을 만들다 500 이 된다
+    hit = next((f for f in files if drefs.ref_key(f) == k), None)
+    if hit is None:
+        raise _Reject(400, f"main 은 files 안의 이름이어야 합니다: {value}")
+    return hit
+
+
+def _group_color(value) -> str:
+    if not isinstance(value, str) or not drefs._GROUP_COLOR_RE.fullmatch(value):
+        raise _Reject(400, "color 는 '#RRGGBB' 꼴이어야 합니다")
+    return value
+
+
+def _group_doc(fields: dict) -> dict:
+    """저장하는 그룹 항목 — 키 순서를 한 가지로(id·name·subject_ko·subject_en·files·main·color)."""
+    g = {k: fields[k] for k in ("id", "name", "subject_ko", "subject_en", "files", "main")}
+    if fields.get("color") is not None:
+        g["color"] = fields["color"]
+    return g
+
+
+def _group_dup(groups: list[dict], name: str, skip: str | None = None) -> None:
+    key = drefs.group_name_key(name)
+    if any(g["id"] != skip and drefs.group_name_key(g["name"]) == key for g in groups):
+        raise _Reject(409, f"같은 이름의 그룹이 이미 있습니다: {name}", reason="dup_name")
+
+
+def _group_reply(root: str, refs_dir: str, gid: str | None = None) -> dict:
+    """그룹 쓰기 응답의 {groups(GET /refs 의 groups 와 같은 행) + group(gid 의 행 — create·update)}."""
+    rows = _group_rows(refs_dir, drefs.load_refs(root))
+    return {**({"group": next((g for g in rows if g["id"] == gid), None)} if gid else {}), "groups": rows}
+
+
+def _group_crop_reply(root: str, crop_ids) -> dict:
+    """apply·undo 응답의 {crops: 그 영역들의 GET /refs 행(목록 순서), checks}. 쓰기 뒤 응답을 만들지 못하면(쓰기는 됨) 빈 값 + warning
+    — _ref_reply 와 같은 까닭(500 이면 화면이 같은 쓰기를 낡은 rev 로 되풀이)."""
+    try:
+        view = refs_state(root, smart_refs=True)
+    except Exception as e:
+        logger.exception(f"{_TAG} Board: 그룹 쓰기 뒤 응답 구성 실패 {os.path.basename(root)}")
+        return {"crops": [], "checks": {}, "warning": f"응답 구성 실패: {e}"}
+    want = set(crop_ids)
+    return {"crops": [c for c in view["crops"] if c["id"] in want], "checks": {c["id"]: c["checks"] for c in view["crops"]}}
+
+
+def _group_crop_ids(value, what: str) -> list[str]:
+    if (not isinstance(value, list) or not 1 <= len(value) <= _GROUP_APPLY_MAX
+            or not all(isinstance(c, str) and _CROP_ID_RE.fullmatch(c) for c in value)):
+        raise _Reject(400, f"{what} 는 영역 ID 1–{_GROUP_APPLY_MAX}개의 목록이어야 합니다")
+    if len(set(value)) != len(value):
+        raise _Reject(400, f"{what} 에 같은 영역이 두 번 있습니다")
+    return value
+
+
+def _link_snapshot(ln: dict | None) -> dict | None:
+    """apply 직전의 연결(되돌리기 재료 — D740 ③): 고정 안 됨 = None, 아니면 {files, main} + send_all·auto(켜져 있을 때만)."""
+    if ln is None:
+        return None
+    snap = {"files": list(ln["files"]), "main": ln["main"]}
+    if ln.get("send_all") is True:
+        snap["send_all"] = True
+    if _auto_fixed(ln):
+        snap["auto"] = True
+    return snap
+
+
+def _group_apply(root: str, rev: int | None, data: dict, m: dict, refs_dir: str) -> dict:
+    """op apply(D739·D740): 그룹의 그림 중 지금 refs_dir 에 있는 것(present)만, 고른 영역 모두에 한 번의 refs.json 쓰기로 연결한다.
+    - append(기본): 영역의 연결은 그대로 두고 present 중 없는 것만 끝에 더한다(대표가 없던 영역만 그룹의 eff_main 이 대표).
+    - replace: 영역의 연결을 [eff_main, 나머지 present(그룹 순서)] 로 바꾼다.
+    - 고정 안 된 영역은 먼저 지금 이름 매칭으로 고정한다(why "edit" — ref_link 의 add 와 같다). 미반영 새 영역에도 그대로 저장된다.
+    - send_all: 키가 없으면 결과가 2장 이상인 영역에 켠다(D717 ③ — 한 장이면 그대로 둔다) · true/false 를 주면 그 값으로(false = 끔).
+    - present 가 비었으면: append = 아무것도 쓰지 않음(applied [] · rev 그대로) · replace = 409 reason "all_missing"(연결을 비우지 않는다).
+    - 한 영역이라도 MAX_LINK_FILES 를 넘으면 전체를 거절한다(400 — 일부만 쓰지 않는다).
+    → {ok, rev, applied, skipped_missing, undo: {영역: 직전 연결 | null}, crops, checks}."""
+    gid = _field(data, "id", drefs._GROUP_ID_RE)
+    crop_ids = _group_crop_ids(data.get("crop_ids"), "crop_ids")
+    mode = data.get("mode", "append")
+    if mode not in _GROUP_APPLY_MODES:
+        raise _Reject(400, f"mode 는 {', '.join(_GROUP_APPLY_MODES)} 중 하나여야 합니다")
+    if "send_all" in data and not isinstance(data["send_all"], bool):
+        raise _Reject(400, "send_all 은 true/false 여야 합니다")
+    crops = _ref_crops(root, m)
+    targets = [_crop_of(crops, cid) for cid in crop_ids]
+    with _refs_write_lock(root):
+        group = drefs.find_group(_refs_at(root, rev, refs_dir), gid)
+        if group is None:
+            raise _Reject(404, f"그룹이 없습니다: {gid}")
+        present, missing, eff_main = drefs.group_present(refs_dir, group)
+        if not present:
+            if mode == "replace":
+                raise _Reject(409, f"그룹 '{group['name']}' 의 그림이 레퍼런스 폴더에 하나도 없어 연결을 바꾸지 않았습니다", reason="all_missing")
+            return {"ok": True, "rev": rev, "applied": [], "skipped_missing": missing, "undo": {}, "crops": [], "checks": {}}
+        ordered = [eff_main] + [f for f in present if f != eff_main]
+
+        def mutate(d):
+            undo = {}
+            for crop in targets:
+                undo[crop["id"]] = _link_snapshot(d["links"].get(crop["id"]))
+                ln = _touch(drefs.fix_link(d, refs_dir, crop, "edit"))
+                if mode == "replace":
+                    ln["files"], ln["main"] = list(ordered), eff_main
+                else:
+                    have = {f.casefold() for f in ln["files"]}
+                    ln["files"] = ln["files"] + [f for f in present if f.casefold() not in have]
+                    if ln["main"] is None:
+                        ln["main"] = eff_main
+                if len(ln["files"]) > drefs.MAX_LINK_FILES:
+                    raise _Reject(400, f"크롭당 레퍼런스는 {drefs.MAX_LINK_FILES}장까지입니다(영역 {crop['name']} — {len(ln['files'])}장)")
+                if "send_all" not in data:
+                    if len(ln["files"]) >= 2:
+                        ln["send_all"] = True
+                elif data["send_all"]:
+                    ln["send_all"] = True
+                else:
+                    ln.pop("send_all", None)
+            return undo
+
+        undo, new_rev = _write_refs(root, rev, refs_dir, mutate)
+    return {"ok": True, "rev": new_rev, "applied": crop_ids, "skipped_missing": missing, "undo": undo, **_group_crop_reply(root, crop_ids)}
+
+
+def _group_undo(root: str, rev: int | None, data: dict, m: dict, refs_dir: str) -> dict:
+    """op undo(D740 ③): apply 응답의 undo({영역: 직전 연결 | null})를 그대로 받아 한 번의 쓰기로 되돌린다. null = 고정 풀기(연결 제거),
+    아니면 files·main·send_all·auto 를 그 값으로(고정 기록 fixed 의 나머지는 지금 것 — 연결이 그새 없어졌으면 why "edit" 로 다시 고정).
+    그새 사라진 영역은 건너뛴다(skipped). rev 가 apply 뒤로 바뀌었으면 여느 쓰기처럼 409 — 새 rev 로 다시 보내면 그 사이의 편집을
+    덮으므로 화면은 그 되돌리기 항목을 버리거나 사용자에게 묻는다.
+    → {ok, rev, restored, skipped, crops, checks}."""
+    links = data.get("links")
+    if not isinstance(links, dict):
+        raise _Reject(400, "links 는 {영역 ID: 직전 연결 | null} 이어야 합니다(apply 응답의 undo)")
+    crop_ids = _group_crop_ids(list(links), "links")
+    clean = {}
+    for cid, snap in links.items():
+        if snap is None:
+            clean[cid] = None
+            continue
+        if (not isinstance(snap, dict) or not isinstance(snap.get("files"), list)
+                or not all(isinstance(snap.get(k, False), bool) for k in ("send_all", "auto"))):
+            raise _Reject(400, f"links[{cid}] 형식이 잘못되었습니다(files 목록 · main · send_all·auto 는 true/false)")
+        files = [_group_file_name(f) for f in snap["files"]]
+        main = snap.get("main")
+        clean[cid] = {"files": files, "main": None if main is None else _group_file_name(main),
+                      "send_all": snap.get("send_all") is True, "auto": snap.get("auto") is True}
+    names = {c["id"]: c["name"] for c in _ref_crops(root, m)}
+    restored = [cid for cid in crop_ids if cid in names]
+
+    def mutate(d):
+        for cid in restored:
+            snap = clean[cid]
+            if snap is None:
+                d["links"].pop(cid, None)
+                continue
+            ln = d["links"].get(cid)
+            if ln is None:
+                ln = d["links"][cid] = {"files": [], "main": None,
+                                        "fixed": {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "why": "edit", "name": names[cid]}}
+            ln["files"], ln["main"] = list(snap["files"]), snap["main"]
+            if snap["send_all"]:
+                ln["send_all"] = True
+            else:
+                ln.pop("send_all", None)
+            if snap["auto"]:
+                ln["fixed"] = {**(ln.get("fixed") or {}), "auto": True}
+            else:
+                _touch(ln)
+
+    with _refs_write_lock(root):
+        if _refs_at(root, rev, refs_dir) is None:
+            raise _Reject(404, "되돌릴 레퍼런스 연결이 없습니다")
+        _r, new_rev = _write_refs(root, rev, refs_dir, mutate)
+    return {"ok": True, "rev": new_rev, "restored": restored, "skipped": [cid for cid in crop_ids if cid not in names],
+            **_group_crop_reply(root, restored)}
+
+
+def ref_groups(root: str, rev: int | None, op, data: dict) -> dict:
+    """POST /refs/groups(Wave 1 묶음 1-C §5.2) {root, rev, op, …}. rev = GET /refs 의 rev(refs.json 이 없으면 null — create 가 만든다).
+    - create {name, subject_ko?, subject_en?, files?, main?, color?} → {ok, rev, group, groups}. id 는 서버가 만든다("grp_<8hex>").
+      이름 1–48자(같은 이름 = 409 reason "dup_name") · 그룹 32개까지 · files 는 지금 refs_dir 바로 아래의 그림 16장까지(없는 이름 = 404)
+      · main 이 없으면 첫 파일 · color "#RRGGBB"(선택).
+    - update {id, name?·subject_ko?·subject_en?·files?·main?·color?(null = 지움)} → {ok, rev, group, groups}. 준 키만 바꾼다. files 만
+      주면 대표는 남아 있으면 그대로, 빠졌으면 첫 파일. 이미 멤버인 이름은 파일이 사라졌어도 둘 수 있다.
+    - delete {id} → {ok, rev, groups}. 그림 파일과 영역 연결은 그대로(그룹 기록만 없앤다). 마지막 그룹을 없애면 groups 키도 없앤다.
+    - apply·undo → _group_apply·_group_undo.
+    그룹만 고치는 쓰기(create·update·delete)는 links 를 건드리지 않는다 — refs_sig·반영 결과·생성 조건이 그대로다."""
+    if op not in _GROUP_OPS:
+        raise _Reject(400, f"op 는 {', '.join(_GROUP_OPS)} 중 하나여야 합니다")
+    m = store.load_manifest(root)
+    refs_dir = _refs_dir_for_write(m)
+    if op == "apply":
+        return _group_apply(root, rev, data, m, refs_dir)
+    if op == "undo":
+        return _group_undo(root, rev, data, m, refs_dir)
+    if op == "create":
+        fields = {"name": drefs.group_text(data.get("name"), "이름", 1, drefs.GROUP_NAME_MAX),
+                  **{k: _group_subject(data, k, what) for k, what in _GROUP_SUBJECTS},
+                  "color": None if data.get("color") is None else _group_color(data["color"])}
+        with _refs_write_lock(root):
+            _refs_at(root, rev, refs_dir)
+            fields["files"] = _group_files(data.get("files", []), refs_dir)
+            fields["main"] = _group_main(data.get("main"), fields["files"])
+
+            def mutate(d):
+                groups = d.get("groups") or []
+                if len(groups) >= drefs.GROUPS_MAX:
+                    raise _Reject(400, f"그룹은 {drefs.GROUPS_MAX}개까지입니다")
+                _group_dup(groups, fields["name"])
+                used = {g["id"] for g in groups}
+                gid = next(g for g in iter(lambda: "grp_" + secrets.token_hex(4), None) if g not in used)
+                d["groups"] = groups + [_group_doc({**fields, "id": gid})]
+                return gid
+
+            gid, new_rev = _write_refs(root, rev, refs_dir, mutate)
+        return {"ok": True, "rev": new_rev, **_group_reply(root, refs_dir, gid)}
+    gid = _field(data, "id", drefs._GROUP_ID_RE)
+    if op == "update" and not any(k in data for k in _GROUP_FIELDS):
+        raise _Reject(400, f"바꿀 값이 없습니다({'·'.join(_GROUP_FIELDS)} 중 하나 이상)")
+    with _refs_write_lock(root):
+        cur = drefs.find_group(_refs_at(root, rev, refs_dir), gid)
+        if cur is None:
+            raise _Reject(404, f"그룹이 없습니다: {gid}")
+        if op == "update":
+            fields = {**cur, "files": list(cur["files"]), "subject_ko": cur.get("subject_ko", ""), "subject_en": cur.get("subject_en", "")}
+            if "name" in data:
+                fields["name"] = drefs.group_text(data["name"], "이름", 1, drefs.GROUP_NAME_MAX)
+            for k, what in _GROUP_SUBJECTS:
+                if k in data:
+                    fields[k] = _group_subject(data, k, what)
+            if "files" in data:
+                fields["files"] = _group_files(data["files"], refs_dir, cur["files"])
+            if "main" in data:
+                fields["main"] = _group_main(data["main"], fields["files"])
+            elif "files" in data:
+                kept = {drefs.ref_key(f): f for f in fields["files"]}  # 대표는 남아 있으면 그대로 — 적힌 꼴은 files 의 것을 따른다
+                key = None if cur.get("main") is None else drefs.ref_key(cur["main"])
+                fields["main"] = kept[key] if key in kept else (fields["files"][0] if fields["files"] else None)
+            if "color" in data:
+                fields["color"] = None if data["color"] is None else _group_color(data["color"])
+
+        def mutate(d):
+            groups = d.get("groups") or []
+            i = next((i for i, g in enumerate(groups) if g["id"] == gid), None)
+            if i is None:
+                raise _Reject(404, f"그룹이 없습니다: {gid}")
+            if op == "update":
+                _group_dup(groups, fields["name"], skip=gid)
+                groups[i] = _group_doc(fields)
+            elif len(groups) > 1:
+                del groups[i]
+            else:
+                del d["groups"]  # 마지막 그룹 — 키도 없앤다(D736: 그룹을 쓰지 않는 refs.json 의 모양 그대로)
+
+        _r, new_rev = _write_refs(root, rev, refs_dir, mutate)
+    return {"ok": True, "rev": new_rev, **_group_reply(root, refs_dir, gid if op == "update" else None)}
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -6337,7 +6685,8 @@ def _run_sel(root: str, m: dict, run_cfg: dict, only: str, mock: bool | None = N
     """선택(only) Run 계획: hash(노드 Run 이 같은 only 로 대조할 실행 전 해시)·need·filtered·est_usd·credits·reasons. only 의 style
     토큰은 뺀다(Run 위젯과 같은 문자열 — pl.strip_style). groups=False 면 승인 상자용 묶음(서버 모드의 groups)을 만들지 않는다 —
     해시·건수만 다시 확인하는 제출 검증용. unread = _approval_groups 의 같은 인자. 서버 모드에는 retries(need 가운데 실패 재시도
-    건수 — run_cfg 의 retry_failed 가 켜져 있을 때만 0 보다 큼)도 싣는다."""
+    건수 — run_cfg 의 retry_failed 가 켜져 있을 때만 0 보다 큼)와, 그 건수가 0 보다 클 때 retry_crops([{id, name, n}] — 재시도
+    요청이 있는 영역과 영역마다 건수, n 의 합 = retries)도 싣는다."""
     try:
         runner, _backend, plan, ap = _run_plans(root, m, run_cfg, pl.strip_style(only), mock)
     except Exception as e:  # _run_free 와 같은 이유
@@ -6350,11 +6699,20 @@ def _run_sel(root: str, m: dict, run_cfg: dict, only: str, mock: bool | None = N
     blocked = ([{"reason": "blocked", "n": len(blocked_entries),
                  "msg": "발사 못 함 — " + "; ".join(dict.fromkeys(e["blocked"] for e in blocked_entries))}]
                if blocked_entries else [])
+    # BL-55 ②: 그 재시도 요청이 어느 영역의 것인지(승인 대상 순서 · 영역마다 건수) — 카드가 그린 실패 영역과 계획이 고른 대상이
+    # 다를 때 승인 상자의 건수만으로는 가려지지 않는다. 재시도가 없는 계획에는 키를 싣지 않는다(평소 계획 응답 그대로).
+    retry_crops: dict[str, int] = {}
+    for e in ap["needs_approval"]:
+        if e.get("kind") == "retry_failed":
+            retry_crops[e["crop_id"]] = retry_crops.get(e["crop_id"], 0) + 1
+    names = {c["id"]: c.get("name") for c in m.get("crops", [])}
     return {"hash": ap["pending_hash"], "need": len(ap["needs_approval"]), "filtered": plan["filtered"], "est_usd": [lo, hi],
             "credits": [round(lo * runner.CREDITS_PER_USD), round(hi * runner.CREDITS_PER_USD)],
             "reasons": [{"reason": r, "n": n} for r, n in reasons.items()] + blocked,
             # BL-46 D805: 승인 대상 가운데 앞서 실패한 요청을 다시 보내는 건수(서버 모드 — 승인 상자의 「재시도 n건」 줄)
-            **({"retries": sum(1 for e in ap["needs_approval"] if e.get("kind") == "retry_failed")} if server_mode() else {}),
+            **({"retries": sum(retry_crops.values())} if server_mode() else {}),
+            **({"retry_crops": [{"id": cid, "name": str(names.get(cid) or cid), "n": n} for cid, n in retry_crops.items()]}
+               if retry_crops and server_mode() else {}),
             **({"groups": _approval_groups(ap["needs_approval"], root, unread)} if groups and server_mode() else {})}
 
 
@@ -6926,13 +7284,13 @@ def _root_param(value) -> str:
     return root
 
 
-async def _body(request: web.Request) -> dict:
+async def _body(request: web.Request, limit: int = _MAX_BODY) -> dict:
     if request.content_type != "application/json":
         raise _Reject(415, "Content-Type 은 application/json 이어야 합니다")
-    if request.content_length is not None and request.content_length > _MAX_BODY:
+    if request.content_length is not None and request.content_length > limit:
         raise _Reject(413, "요청 본문이 너무 큽니다")
     raw = await request.read()
-    if len(raw) > _MAX_BODY:
+    if len(raw) > limit:
         raise _Reject(413, "요청 본문이 너무 큽니다")
     try:
         data = json.loads(raw.decode("utf-8"))
@@ -8693,6 +9051,21 @@ async def import_received(data: dict, raw: bytes, filename: str, source=None, *,
 MASK_STACK_ROUTES = (
     ("POST", f"{API}/mask/stack", mask_stack_handler),
     ("GET", f"{API}/mask/stack/img", mask_stack_img_handler),
+)
+
+
+@_guard
+async def refs_groups_handler(request: web.Request) -> web.StreamResponse:
+    if not _smart_refs_enabled(request):  # 라우트는 켜진 서버에만 등록된다(GROUP_ROUTES) — 다른 길로 붙어도 꺼진 앱에서는 없는 주소다
+        raise _Reject(404, "레퍼런스 그룹을 쓸 수 없습니다")
+    data = await _body(request, _MAX_GROUP_BODY)
+    root = _root_param(data.get("root"))
+    return _json(await asyncio.to_thread(ref_groups, root, _refs_rev(data), data.get("op"), data))
+
+
+# 레퍼런스 그룹(Wave 1 묶음 1-C) — 서버 모드에서 smart_refs 가 켜진 앱에만 등록한다(꺼지면 404 · 로컬판에는 없다).
+GROUP_ROUTES = (
+    ("POST", f"{API}/refs/groups", refs_groups_handler),
 )
 
 

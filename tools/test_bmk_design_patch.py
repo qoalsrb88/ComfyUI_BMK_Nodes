@@ -61637,6 +61637,49 @@ await test("계획 질의: 고른 영역이 없으면 retry 를 싣지 않는다
   const s = studio(); await s.api.plan(root, "", "failed"); await s.api.plan(root, only, "failed"); await s.api.plan(root, only);
   eq(s.calls.map(c => c.query), [{ root }, { root, only, retry: "failed" }, { root, only }]);
 });
+// BL-55 ②: 재시도 계획이 싣는 대상 영역(retry_crops) — 승인 상자의 재시도 줄 바로 아래에 영역 이름을 알린다
+const retryHead = n => `이 가운데 재시도 ${n}건 — 앞서 실패한 요청을 다시 보냅니다`;
+const area = (name, n = 1, id = name) => ({ id, name, n });
+await test("재시도 영역 줄: 이름·건수 표기·접기·이름 줄임·잘못된 값", () => {
+  const s = studio();
+  const lines = (retries, retry_crops, need = 8) => s.api.approvalLines({ need, retries, retry_crops }, prepare);
+  eq(lines(1, [area("001_face")]).slice(1, 4), [retryHead(1), "재시도 영역: 001_face", "모델 " + s.api.modelText(prepare)]);
+  assert.equal(lines(3, [area("001_face", 2), area("002_hand")])[2], "재시도 영역: 001_face 2건 · 002_hand");
+  const many = Array.from({ length: 7 }, (_, i) => area(`00${i + 1}_p`));
+  assert.equal(lines(7, many)[2], "재시도 영역: 001_p · 002_p · 003_p · 004_p · 005_p 외 2곳");
+  assert.equal(lines(6, many.slice(0, 6))[2], "재시도 영역: " + many.slice(0, 6).map(r => r.name).join(" · "));
+  assert.equal(lines(1, [area(" " + "가".repeat(41) + " ")])[2], "재시도 영역: " + "가".repeat(39) + "…");
+  // 값을 싣지 않는 서버(재시도 건수만) — 영역 줄 없이 예전 그대로
+  assert.equal(lines(1, undefined)[2], "모델 " + s.api.modelText(prepare));
+  for (const bad of [[], "001_face", null, {}, [area("a", 2)], [area("a"), area("b")], [{ id: "a", n: 1 }], [area(" ")], [area("a", 0), area("b")],
+    [area("a", 1.5)], [null]]) assert.equal(lines(1, bad), null);
+  // 재시도가 없는 계획에 영역이 실려 있으면 계획을 읽지 못한 것으로 본다
+  assert.equal(lines(0, [area("a")]), null); assert.equal(s.api.approvalLines({ need: 2, retry_crops: [area("a")] }, prepare), null);
+  const group = (need, quality) => ({ model: model.name, quality, need, images: need, fan_out: true });
+  const rows = s.api.approvalLines({ need: 3, retries: 2, retry_crops: [area("001_face", 2)], groups: [group(1, "a"), group(2, "b")] });
+  eq(rows.slice(1, 3), [retryHead(2), "재시도 영역: 001_face 2건"]); assert.equal(rows.at(-1), "합계 잡 3건 · 그림 3장");
+});
+await test("재시도 제출: 승인 상자의 영역 줄 · 승인 사이 대상 영역이 바뀌면 stale · 읽지 못한 값 · mock", async () => {
+  const withAreas = { ...retryPlan, run: { ...retryPlan.run, retry_crops: [area("001_face", 1, "c1")] } };
+  const s = studio({ plans: [withAreas] }), result = retryPaid(s); await flush();
+  eq(s.elements("P").map(p => p.textContent).slice(0, 4), ["Forge 로 생성 2건을 요청합니다. 사내 사용량이 잡힙니다.", retryHead(1),
+    "재시도 영역: 001_face", "모델 " + s.api.modelText(prepare)]);
+  s.click(true); assert((await result).ok); assert.equal(s.calls.at(-1).body.retry, "failed");
+  // 건수·승인 해시가 같아도 대상 영역이 달라졌으면 다시 보이고 승인받는다
+  for (const second of [{ ...withAreas, run: { ...withAreas.run, retry_crops: [area("002_hand", 1, "c2")] } }, retryPlan]) {
+    const t = studio({ plans: [withAreas, second] }), again = retryPaid(t); await flush();
+    t.click(true); assert.equal((await again).reason, "stale"); assert(!t.actions.includes("run"));
+  }
+  const broken = studio({ plans: [{ ...withAreas, run: { ...withAreas.run, retry_crops: [area("001_face", 2, "c1")] } }] });
+  assert.equal((await retryPaid(broken)).reason, "plan_error"); assert(!broken.api.asking()); assert(!broken.calls.some(c => c.body));
+  const m = studio({ env: { backend: "mock" }, plans: [{ ...withAreas, run: { ...withAreas.run, backend: "mock" } }] }), mock = retryPaid(m);
+  await flush();
+  eq(m.elements("P").map(p => p.textContent), ["[MOCK] 과금 없음 — 생성 2건", retryHead(1), "재시도 영역: 001_face",
+    "mock 백엔드 — 승인 코드가 mock 에 묶여 있어 유료 실행을 승인하지 못합니다."]);
+  m.click(false); await mock;
+  const mockBad = studio({ env: { backend: "mock" }, plans: [{ ...withAreas, run: { ...withAreas.run, backend: "mock", retry_crops: "x" } }] });
+  assert.equal((await retryPaid(mockBad)).reason, "plan_error"); assert(!mockBad.api.asking());
+});
 console.log(JSON.stringify(results));
 '''
     script = out / "submit.mjs"
@@ -64764,6 +64807,11 @@ def bl45_bl46_unit():
                       and again["hash"] == node["pending_hash"] and (lone["need"], lone["hash"], lone["retries"]) == (0, "", 0)
                       and sum(g["need"] for g in again["groups"]) == 4,
                       f"BL46 재시도 건수 retries · 재시도 계획의 승인 해시는 평소와 다르고 Run 노드의 실행 전 해시와 같다 {plain} {again}")
+                crop_names = {c["id"]: c["name"] for c in m["crops"]}
+                check("retry_crops" not in plain and "retry_crops" not in lone and "retry_crops" not in local_sel
+                      and again["retry_crops"] == [{"id": ids[0], "name": crop_names[ids[0]], "n": 3}]
+                      and sum(r["n"] for r in again["retry_crops"]) == again["retries"],
+                      f"BL55 ② 재시도 계획의 대상 영역 retry_crops([{{id, name, n}}] — n 의 합 = retries) · 평소 계획·로컬판에는 키가 없다 {again.get('retry_crops')}")
                 check(board._retry_cfg(off, True) == on and off["retry_failed"] is False and board._retry_cfg(off, False) is off
                       and board._retry_cfg(on, True) == on,
                       "BL46 이 요청의 설정 사본만 켠다(넘긴 설정은 그대로)")
@@ -64781,6 +64829,11 @@ def bl45_bl46_unit():
                       and (retry["run"]["need"], retry["run"]["retries"]) == (4, 3)
                       and retry["run"]["by_crop"] == normal["run"]["by_crop"] and retry["draft"] == normal["draft"],
                       "BL46 재시도 계획 — run.retry·sig 꼬리·해시·건수 · by_crop·Draft 는 평소 계획 그대로")
+                check(retry["run"]["retry_crops"] == again["retry_crops"] and "retry_crops" not in normal["run"],
+                      "BL55 ② 계획 라우트 — 재시도 계획에만 retry_crops")
+                example = json.loads((PKG / "tools/fixtures/server_api.json").read_bytes())["plan_retry_crops"]["response"]["run"]
+                check(set(example) <= set(retry["run"]) and set(example["retry_crops"][0]) == set(retry["run"]["retry_crops"][0])
+                      and sum(r["n"] for r in example["retry_crops"]) == example["retries"], "BL55 ② 응답 예시(plan_retry_crops)의 키 구성")
                 check(retry2["run"] == retry["run"] and retry2["computed_at"] == retry["computed_at"] and normal2["run"] == normal["run"]
                       and normal2["sig"] == normal["sig"], "BL46 계획 기억은 재시도 유무로 따로 — 서로 덮지 않는다")
                 check(rejected(lambda: board.pipeline_plan(root, only_ids=[], style=False, retry=True)) == (400, None, None),
@@ -64803,6 +64856,8 @@ def bl45_bl46_unit():
                 # 내도 승인한 그 호출만 나간다), 실패뿐인 선택을 retry 없이 내면 승인할 것이 없다
                 new_plain, new_retry = board._run_sel(root, m, off, ids[1], mock=False), board._run_sel(root, m, on, ids[1], mock=False)
                 lone_retry = board._run_sel(root, m, on, ids[0], mock=False)
+                check("retry_crops" not in new_retry and lone_retry["retry_crops"] == again["retry_crops"],
+                      "BL55 ② 다시 보낼 실패가 없는 선택의 재시도 계획에는 retry_crops 가 없다 · 실패뿐인 선택은 그 영역만")
                 crossed = prompt(new_plain["hash"], "failed", sel=ids[1])
                 check(new_plain["hash"] == new_retry["hash"] != "" and (new_retry["need"], new_retry["retries"]) == (1, 0)
                       and run_inputs(crossed)["approve"] == new_plain["hash"] and (lone_retry["need"], lone_retry["retries"]) == (3, 3)
@@ -71788,6 +71843,7 @@ def wave1a_prompt_unit():
 #   wave1b_invariant_unit  갈래 I — 화풍을 쓰지 않은 프로젝트의 바이트 불변(D747 — 구현 전 판 7015438 의 다이제스트) · 로컬판 경로의 _v2_style 보존(D749)
 #   wave1b_style_unit      갈래 S — _v2_style 저장 · GET/POST /style · POST /style/describe · GET /state 의 style_v(D728–D731 · D734 · D735 · §4.2 ①–③)
 #   wave1b_prompt_unit     갈래 P — 유효 화풍 · 작성 해시 · 작성기 글 · use_project_style · GET /spec(D732 · D733 · §4.2 ④)
+# 묶음 1-C(레퍼런스 그룹 — §5·§14)는 1-B 묶음 끝 표지 뒤에 있다: wave1c_core_unit · wave1c_groups_unit · wave1c_invariant_unit.
 # 갈래마다 자기 묶음만 고친다(다른 갈래의 묶음·도우미는 건드리지 않는다). 도우미 이름은 _w1b<갈래 글자>_ 로 시작한다.
 # ══════════════════════════════════════════════════════════════════════
 def wave1b_core_unit():
@@ -73246,6 +73302,835 @@ def wave1b_prompt_unit():
 
 
 # ── Wave 1 묶음 1-B 끝 ────────────────────────────────────────────────
+
+
+# ── Wave 1 묶음 1-C(레퍼런스 그룹 — 명세 D736–D741·D747·D750 · §14) ─────────────────────
+# wave1c_core_unit = refs 모듈의 그룹 스키마·순수 함수 · wave1c_groups_unit = 그룹 쓰기(CRUD·apply·undo)·파일 수명주기·라우트 ·
+# wave1c_invariant_unit = 그룹을 쓰지 않은 프로젝트의 불변(D747)과 그룹만 고친 프로젝트의 생성 조건 불변(D736).
+W1C_REFS = ("001_panel_t.png", "002_hat_t.png", "hero_a.png", "hero_b.png", "hero_c.png", "side_a.png", "ref_cape_t.png", "ref_boot_t.png")
+# 구현 전 판(a8b0db4)에서 같은 시험 프로젝트로 뽑은 SHA-256(DP_W1C_PRINT=1 로 다시 뽑는다) — 그룹을 쓰지 않은 프로젝트의 매니페스트·
+# refs.json·refs_sig·GET /refs(플래그 꺼짐 · 켜짐에서 groups 키만 뺀 것)가 그 판과 바이트가 같다.
+W1C_PINNED = {
+    "fresh.manifest": "c1c20b558f2c0c790db01f7cc00094916d5edf892a221663d523fbdd6d8f6895",
+    "fresh.refs.json": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "fresh.refs_sig": "dc937b59892604f5a86ac96936cd7ff09e25f18ae6b758e8014a24c7fa039e91",
+    "fresh.state.off": "47c95d197b2b44f9e006e6822f4c83ab5f61d5c3426a74e40c626179a3d5fba2",
+    "fresh.state.on": "43bcb0f1d9c68346dd04daa57ca4f8530d4f91961d6986b5e014e6c5df21b5ae",
+    "edited.manifest": "c1c20b558f2c0c790db01f7cc00094916d5edf892a221663d523fbdd6d8f6895",
+    "edited.refs.json": "7e042b2e5529a3f21d139de8a766f158fbf7b28d5d602629187b9bc9e9795889",
+    "edited.refs_sig": "a8b6d5af2e01853bf129de23b0e576a8d2302c9b9b716e7519c2072bfd562a49",
+    "edited.state.off": "e843525555110d76a1b2f9f1ce64400ed099d238c75d049c0e0a1bb909d3db3e",
+    "edited.state.on": "ec95e90fbc4a50a4a0f6ed54395da704e43bc9e9473fff464e4570d4305fe5aa",
+    "applied.manifest": "db987abc68652cf4e75d6030f4bd7cf1aa447acc8cedb3b5df5729ea644be9dc",
+    "applied.refs.json": "7e042b2e5529a3f21d139de8a766f158fbf7b28d5d602629187b9bc9e9795889",
+    "applied.refs_sig": "a8b6d5af2e01853bf129de23b0e576a8d2302c9b9b716e7519c2072bfd562a49",
+    "applied.state.off": "46a8671b648efba55ee31b77a4f031e97a2c3c7853134d21f603ea5f0654c99e",
+    "applied.state.on": "227cf3cd80db8e112607befe7ac692b540699b51ae7ec6656a20226f948fc893",
+}
+
+
+def _w1c_project(dp, out, name="groups"):
+    """합성 프로젝트(크롭 셋 · refs 여덟 장) — PSD 를 다시 읽지 않고 Import 의 레퍼런스 해석만 실행한다(_w1ar_project 와 같은 틀).
+    → (root, refs 폴더, apply() = 반영하고 매니페스트 크롭을 돌려줌)."""
+    handle, root = _fx_project(dp, out, name, [("001_panel", [0, 0, 16, 16]), ("002_hat", [16, 0, 32, 16]), ("003_cape", [32, 0, 48, 16])],
+                               np.full((16, 48, 3), 128, np.uint8))
+    folder = Path(root, "refs")
+    folder.mkdir()
+    psd = Path(root, "cached.psd")
+    psd.write_bytes(b"cached")
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNoAAAAggCBd81ytgAAAABJRU5ErkJggg==")
+    for ref in W1C_REFS:
+        (folder / ref).write_bytes(png)
+    for path in [psd, *folder.iterdir()]:
+        os.utime(path, (1700000000, 1700000000))
+    args = dict(psd_path=str(psd), crop_group="auto", clean_plate_layer="auto", base_layer="auto", crop_pixels_group="auto",
+                refs_dir=str(folder), glossary_path="")
+    m = store.load_manifest(root)
+    m["source"].update({k: args[k] for k in ("crop_group", "clean_plate_layer", "base_layer", "crop_pixels_group")})
+    m["source"].update(psd=psd.as_posix(), fingerprint=store.file_fingerprint(psd))
+    store.save_manifest(root, m)
+
+    def apply():
+        dp.BMKDesignPatchImportPSD().run(handle, **args)
+        return store.load_manifest(root)["crops"]
+
+    return root, folder, apply
+
+
+def _w1c_rejected(bd, call, status, label, reason=None):
+    try:
+        call()
+    except bd._Reject as e:
+        check(e.status == status and (reason is None or e.extra.get("reason") == reason),
+              f"{label} → {e.status} {e.extra.get('reason') or ''} {e.message}")
+    else:
+        check(False, f"{label} — 거절 누락")
+
+
+def wave1c_core_unit():
+    """Wave 1 묶음 1-C 공용 자리(명세 D736·D737·D738·D739) — refs.json 의 선택 키 groups 검증 · 그룹 글 정리 · 파일이 빠지거나
+    이름이 바뀔 때의 멤버 동기화 · 실존 걸러 내기와 대표 다시 고르기. --quick 포함."""
+    section("Wave 1 묶음 1-C — 그룹 스키마·순수 함수 (wave1c_core_unit)")
+    from tempfile import mkdtemp
+
+    dp = _dp_package()
+    rf = dp.refs
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    folder = Path(mkdtemp(prefix="w1c_core_", dir=OUT_ROOT.resolve()), "refs")
+    folder.mkdir()
+
+    def group(**kw):
+        return {"id": "grp_00000001", "name": "1_시운", "subject_ko": "중앙 앞쪽 시운", "subject_en": "", "files": ["a.png", "b.png"],
+                "main": "a.png"} | kw
+
+    def without(key):
+        return {k: v for k, v in group().items() if k != key}
+
+    check((rf.GROUPS_MAX, rf.GROUP_FILES_MAX, rf.GROUP_NAME_MAX, rf.GROUP_SUBJECT_MAX) == (32, 16, 48, 200), "W1C1 그룹 상한 상수(D737)")
+    doc = rf.new_refs(folder)
+    doc["links"]["c1"] = {"main": "a.png", "files": ["a.png"]}
+    base = rf.refs_sig(doc, folder)
+    check(rf.validate_refs(doc) == [] and "groups" not in doc, "W1C1 그룹 키가 없는 문서(예전 모양) 검증")
+    doc["groups"] = [group(), group(id="grp_00000002", name="가" * 48, subject_ko="나" * 200, files=[], main=None, color="#A1b2C3"),
+                     without("subject_ko") | {"id": "grp_00000003", "name": "설명 키 없음"}]
+    check(rf.validate_refs(doc) == [] and rf.refs_sig(doc, folder) == base, "W1C1 그룹은 검증되고 refs_sig 의 재료가 아니다(D736)")
+    doc["groups"] = [group(id=f"grp_{i:08x}", name=f"g{i}", files=[f"f{j}.png" for j in range(16)], main="f15.png") for i in range(32)]
+    check(rf.validate_refs(doc) == [] and rf.refs_sig(doc, folder) == base, "W1C1 상한까지(32그룹 · 16파일)")
+    doc["groups"] = []
+    check(rf.validate_refs(doc) == [], "W1C1 빈 groups 목록도 유효(쓰기는 빈 목록 대신 키를 없앤다)")
+    nfd = unicodedata.normalize("NFD", "가나")
+    bad = {
+        "목록 아님": {"a": 1}, "항목이 객체 아님": ["x"],
+        "id 꼴": [group(id="grp_1")], "id 대문자": [group(id="grp_0000000A")], "id 없음": [without("id")],
+        "id 중복": [group(), group(name="다른 이름")],
+        "이름 없음": [without("name")], "이름 빈 글": [group(name="")], "이름 공백뿐": [group(name="   ")], "이름 49자": [group(name="가" * 49)],
+        "이름 줄바꿈": [group(name="a\nb")], "이름 숫자": [group(name=3)],
+        "이름 중복(앞뒤 공백)": [group(), group(id="grp_00000002", name=" 1_시운 ")],
+        "이름 중복(대소문자)": [group(name="Hero"), group(id="grp_00000002", name="hERO")],
+        "이름 중복(NFD)": [group(name="가나"), group(id="grp_00000002", name=nfd)],
+        "설명 201자": [group(subject_ko="가" * 201)], "영문 설명 형식": [group(subject_en=None)], "설명 탭": [group(subject_ko="a\tb")],
+        "files 없음": [without("files")], "files 17장": [group(files=[f"f{i}.png" for i in range(17)], main="f0.png")],
+        "files 중복(대소문자)": [group(files=["a.png", "A.PNG"], main="a.png")],
+        "파일 경로": [group(files=["sub/a.png"], main="sub/a.png")], "확장자": [group(files=["a.txt"], main="a.txt")],
+        "main 이 files 밖": [group(main="c.png")], "files 가 있는데 main null": [group(main=None)],
+        "빈 files 의 main": [group(files=[], main="a.png")],
+        "color 꼴": [group(color="red")], "color null": [group(color=None)],
+        "33개": [group(id=f"grp_{i:08x}", name=f"g{i}") for i in range(33)],
+    }
+    for label, groups in bad.items():
+        doc["groups"] = groups
+        expect_raises(lambda: rf.validate_refs(doc), f"W1C1 잘못된 groups — {label}")
+
+    check(rf.group_text("  " + nfd + " ", "이름", 1, 48) == "가나" and rf.group_text("", "대상 설명", 0, 200) == ""
+          and rf.group_text(" a  b ", "이름", 1, 48) == "a  b", "W1C2 그룹 글 정리 — NFC · 앞뒤 공백 제거(가운데 공백은 그대로)")
+    for value in (None, 3, "a\tb", "a\rb", "a b", "\ud800", "x" * 49, " "):
+        expect_raises(lambda: rf.group_text(value, "이름", 1, 48), f"W1C2 그룹 글 거절 {value!r}")
+    check(rf.group_name_key(" Hero ") == rf.group_name_key("hERO") == "hero" and rf.group_name_key(nfd) == rf.group_name_key("가나"),
+          "W1C2 이름 비교 키 — 대소문자·NFC·앞뒤 공백을 접는다")
+
+    d = {"groups": [group(files=["a.png", "b.png", "c.png"], main="b.png"), group(id="grp_00000002", name="둘", files=["B.PNG"], main="B.PNG"),
+                    group(id="grp_00000003", name="셋", files=["x.png"], main="x.png")]}
+    dropped = rf.groups_drop_file(d, "b.png")
+    check(dropped == [{"id": "grp_00000001", "name": "1_시운", "file": "b.png"}, {"id": "grp_00000002", "name": "둘", "file": "b.png"}]
+          and (d["groups"][0]["files"], d["groups"][0]["main"]) == (["a.png", "c.png"], "a.png")
+          and (d["groups"][1]["files"], d["groups"][1]["main"]) == ([], None) and d["groups"][2] == group(id="grp_00000003", name="셋", files=["x.png"], main="x.png"),
+          f"W1C3 파일이 빠지면 모든 그룹에서 빼고 대표는 남은 첫 파일(없으면 null) — 대소문자를 접는다 {dropped}")
+    check(rf.groups_drop_file(d, "b.png") == [] and rf.groups_drop_file(d, "c.png") == [{"id": "grp_00000001", "name": "1_시운", "file": "c.png"}]
+          and d["groups"][0]["main"] == "a.png", "W1C3 없는 이름은 무변화 · 대표가 아닌 파일을 빼면 대표 그대로")
+    plain = {"links": {}}
+    rf.groups_rename_file(plain, "a.png", "z.png")
+    check(rf.groups_drop_file(plain, "a.png") == [] and plain == {"links": {}}, "W1C3 그룹이 없는 문서는 건드리지 않는다(키도 만들지 않음)")
+    d = {"groups": [group(files=["a.png", "b.png", "c.png"], main="a.png"), group(id="grp_00000002", name="둘", files=["x.png"], main="x.png")]}
+    rf.groups_rename_file(d, "A.PNG", "new.png")
+    check((d["groups"][0]["files"], d["groups"][0]["main"]) == (["new.png", "b.png", "c.png"], "new.png") and d["groups"][1]["files"] == ["x.png"],
+          "W1C4 이름 바꾸기 — 같은 자리에서 새 이름으로, 대표였으면 대표도")
+    rf.groups_rename_file(d, "c.png", "third.png")
+    check((d["groups"][0]["files"], d["groups"][0]["main"]) == (["new.png", "b.png", "third.png"], "new.png"), "W1C4 대표가 아닌 파일의 이름 바꾸기")
+    rf.groups_rename_file(d, "new.png", "B.png")
+    check((d["groups"][0]["files"], d["groups"][0]["main"]) == (["b.png", "third.png"], "b.png"),
+          "W1C4 새 이름이 이미 그 그룹에 있으면 옛 이름만 뺀다(대표였으면 있던 것이 대표)")
+    rf.groups_rename_file(d, "b.png", "B.png")
+    check(d["groups"][0]["files"] == ["B.png", "third.png"] and d["groups"][0]["main"] == "B.png", "W1C4 대소문자만 바뀌는 이름 바꾸기 = 제자리")
+
+    for name in ("a.png", "b.png"):
+        (folder / name).write_bytes(b"x")
+    g = group(files=["a.png", "gone.png", "b.png"], main="gone.png")
+    check(rf.group_present(folder, g) == (["a.png", "b.png"], ["gone.png"], "a.png")
+          and rf.group_present(str(folder), dict(g, main="b.png")) == (["a.png", "b.png"], ["gone.png"], "b.png"),
+          "W1C5 실존 걸러 내기 — 대표가 사라졌으면 남은 첫 파일, 남아 있으면 그대로(D739)")
+    check(rf.group_present(folder, group(files=["gone.png"], main="gone.png")) == ([], ["gone.png"], None)
+          and rf.group_present("", g) == ([], ["a.png", "gone.png", "b.png"], None)
+          and rf.group_present(folder, group(files=[], main=None)) == ([], [], None), "W1C5 전부 사라짐·폴더 없음·빈 그룹 = 대표 없음")
+    doc["groups"] = [group(), group(id="grp_00000002", name="둘")]
+    check(rf.find_group(doc, "grp_00000002")["name"] == "둘" and rf.find_group(doc, "grp_ffffffff") is None
+          and rf.find_group(None, "grp_00000001") is None and rf.find_group(rf.new_refs(folder), "grp_00000001") is None, "W1C5 find_group")
+
+
+def _w1c_crud(dp, root, folder, apply):
+    """그룹 만들기·고치기·없애기(D736·D737) — 요청 검증 · 상한 · 같은 이름 · rev 경합 · 저장 모양 · 그룹만 고친 쓰기의 불변."""
+    bd, rf = dp.board, dp.refs
+    crops = apply()
+    ids = [c["id"] for c in crops]
+    refs_json = Path(root, "refs.json")
+
+    def rev():
+        return (rf.load_refs(root) or {}).get("rev")
+
+    def grp(op, **data):
+        return bd.ref_groups(root, rev(), op, data)
+
+    def groups():
+        return bd.refs_state(root, smart_refs=True)["groups"]
+
+    check("groups" not in bd.refs_state(root) and groups() == [], "W1C6 그룹이 없는 프로젝트 — 켜진 응답은 빈 목록, 꺼진 응답에는 키가 없다")
+    _w1c_rejected(bd, lambda: grp("rename"), 400, "W1C6 모르는 op")
+    _w1c_rejected(bd, lambda: grp(None), 400, "W1C6 op 없음")
+    for label, data in {"이름 없음": {}, "이름 숫자": {"name": 3}, "이름 빈 글": {"name": "  "}, "이름 49자": {"name": "가" * 49},
+                        "이름 줄바꿈": {"name": "a\nb"}, "설명 형식": {"name": "a", "subject_ko": 3}, "설명 201자": {"name": "a", "subject_en": "x" * 201},
+                        "파일 경로": {"name": "a", "files": ["sub/hero_a.png"]}, "파일 확장자": {"name": "a", "files": ["hero_a.txt"]},
+                        "main 경로": {"name": "a", "files": ["hero_a.png"], "main": "../hero_a.png"}}.items():
+        expect_raises(lambda: grp("create", **data), f"W1C6 create 거절(400) — {label}")
+    for label, data in {"files 꼴": {"files": "hero_a.png"}, "files 항목": {"files": [3]}, "files 17장": {"files": [f"f{i}.png" for i in range(17)]},
+                        "files 중복": {"files": ["hero_a.png", "HERO_A.png"]}, "main 이 files 밖": {"files": ["hero_a.png"], "main": "hero_b.png"},
+                        "빈 files 의 main": {"main": "hero_a.png"}, "color 꼴": {"color": "red"}, "color 숫자": {"color": 3}}.items():
+        _w1c_rejected(bd, lambda: grp("create", name="a", **data), 400, f"W1C6 create 거절 — {label}")
+    expect_raises(lambda: grp("create", name="a", files=["hero_a.png", "absent.png"]), "W1C6 없는 파일은 그룹에 넣지 못한다(404)", FileNotFoundError)
+    expect_raises(lambda: grp("create", name="a", files=[rf.HELD_DIR + "/hero_a.png"]), "W1C6 보류 경로 거절")
+    for op, data in (("update", {"id": "grp_00000001", "name": "x"}), ("delete", {"id": "grp_00000001"}),
+                     ("apply", {"id": "grp_00000001", "crop_ids": [ids[0]]}), ("undo", {"links": {ids[0]: None}})):
+        _w1c_rejected(bd, lambda: grp(op, **data), 404, f"W1C6 refs.json 이 없는 프로젝트의 {op}")
+    check(rev() is None and not refs_json.exists(), "W1C6 거절된 요청은 refs.json 을 만들지 않는다")
+
+    m_first = store.load_manifest(root)
+    made = grp("create", name="  1_시운 ", subject_ko=" 중앙 앞쪽 시운 ", files=["hero_a.png", "hero_b.png", "hero_c.png"], main="HERO_B.png",
+               color="#aa3355")
+    g1 = made["group"]
+    check(made["ok"] and made["rev"] == 0 and re.fullmatch(r"grp_[0-9a-f]{8}", g1["id"]) and made["groups"] == [g1] == groups()
+          and g1 == {"id": g1["id"], "name": "1_시운", "subject_ko": "중앙 앞쪽 시운", "subject_en": "", "files": ["hero_a.png", "hero_b.png", "hero_c.png"],
+                     "main": "hero_b.png", "missing": [], "color": "#aa3355"},
+          f"W1C7 create — 서버가 만든 id · 정리한 글 · 대표는 files 의 꼴로 · 응답 행 {made}")
+    doc = rf.load_refs(root)
+    check(doc["links"] == {} and list(doc["groups"][0]) == ["id", "name", "subject_ko", "subject_en", "files", "main", "color"]
+          and "groups" not in bd.refs_state(root) and b'"groups"' not in bd._json(bd.refs_state(root)).body,
+          "W1C7 저장 모양(키 순서 · missing 은 저장하지 않음) · 연결은 그대로 · 꺼진 응답에는 그룹이 없다")
+    sig = rf.refs_sig(doc, folder)
+    check([c["status"] for c in bd.refs_state(root)["crops"]] == ["same"] * 3, "W1C7 첫 그룹이 refs.json 을 만들어도 미반영 영역이 생기지 않는다")
+    after = apply()
+    m_after = store.load_manifest(root)
+    strip = lambda m: {**m, "rev": None, "source": {k: v for k, v in m["source"].items() if k != "refs_links"}}  # noqa: E731
+    check(after == crops and [c["status"] for c in bd.refs_state(root)["crops"]] == ["same"] * 3
+          and m_after["source"]["refs_links"] == sig and "refs_links" not in m_first["source"] and strip(m_after) == strip(m_first),
+          "W1C7 그룹만 있는 refs.json — 반영해도 크롭의 레퍼런스 해석이 그대로다(매니페스트의 차이는 source.refs_links 지문 하나 — "
+          "refs.json 이 처음 생길 때의 기존 동작)")
+    manifest = Path(root, store.MANIFEST_NAME).read_bytes()
+    expect_raises(lambda: bd.ref_groups(root, None, "create", {"name": "x"}), "W1C7 낡은 rev(null)로 create → 409", rf.RefsConflict)
+    for dup in ("1_시운", " 1_시운  ", unicodedata.normalize("NFD", "1_시운")):
+        _w1c_rejected(bd, lambda: grp("create", name=dup), 409, "W1C7 같은 이름의 그룹", "dup_name")
+    g2 = grp("create", name="2_Rita")["group"]
+    check(g2 == {"id": g2["id"], "name": "2_Rita", "subject_ko": "", "subject_en": "", "files": [], "main": None, "missing": []} and g2["id"] != g1["id"]
+          and "color" not in rf.find_group(rf.load_refs(root), g2["id"]), "W1C7 이름만으로 만든 빈 그룹 — 대표 null · color 키 없음")
+    _w1c_rejected(bd, lambda: grp("create", name="2_rita"), 409, "W1C7 같은 이름(대소문자)", "dup_name")
+
+    def upd(**data):
+        return grp("update", id=g2["id"], **data)["group"]
+
+    check((upd(files=["side_a.png", "hero_a.png"])["main"], upd(main="HERO_A.png")["main"], upd(files=["hero_a.png", "side_a.png"])["main"],
+           upd(files=["side_a.png"])["main"], upd(files=["hero_a.png", "side_a.png"], main=None)["main"])
+          == ("side_a.png", "hero_a.png", "hero_a.png", "side_a.png", "hero_a.png"),
+          "W1C8 update — files 만 주면 대표는 남아 있으면 그대로·빠졌으면 첫 파일 · main 은 files 의 꼴로 · main null = 첫 파일")
+    full = upd(name=" 2_Rita 정면 ", subject_ko="왼쪽 리타", subject_en="Rita on the left", color="#000000")
+    check(full == {"id": g2["id"], "name": "2_Rita 정면", "subject_ko": "왼쪽 리타", "subject_en": "Rita on the left", "files": ["hero_a.png", "side_a.png"],
+                   "main": "hero_a.png", "missing": [], "color": "#000000"}, f"W1C8 update — 준 키만 바꾼다 {full}")
+    cleared = upd(color=None, subject_en=None)
+    check("color" not in cleared and cleared["subject_en"] == "" and cleared["name"] == "2_Rita 정면" and upd(name="2_rita 정면")["name"] == "2_rita 정면",
+          "W1C8 color null = 지움 · 설명 null = 빈 글 · 자기 이름의 대소문자만 바꾸는 것은 중복이 아니다")
+    _w1c_rejected(bd, lambda: upd(), 400, "W1C8 바꿀 값이 없는 update")
+    _w1c_rejected(bd, lambda: upd(name="1_시운"), 409, "W1C8 다른 그룹의 이름으로 바꾸기", "dup_name")
+    _w1c_rejected(bd, lambda: upd(main="hero_b.png"), 400, "W1C8 files 밖의 main")
+    _w1c_rejected(bd, lambda: upd(files=["hero_a.png", "hero_a.png"]), 400, "W1C8 같은 파일 두 번")
+    _w1c_rejected(bd, lambda: grp("update", id="grp_ffffffff", name="x"), 404, "W1C8 없는 그룹")
+    _w1c_rejected(bd, lambda: grp("update", id="GRP_1", name="x"), 400, "W1C8 id 꼴")
+    _w1c_rejected(bd, lambda: grp("delete", id="grp_ffffffff"), 404, "W1C8 없는 그룹 delete")
+    expect_raises(lambda: upd(name="가" * 49), "W1C8 update 이름 49자")
+    for op, data in (("update", {"id": g2["id"], "name": "x"}), ("delete", {"id": g2["id"]}), ("create", {"name": "x"})):
+        expect_raises(lambda: bd.ref_groups(root, rev() - 1, op, data), f"W1C8 낡은 rev 의 {op} → 409", rf.RefsConflict)
+    same = rev()
+    check(upd(name="2_rita 정면", files=["hero_a.png", "side_a.png"])["name"] == "2_rita 정면" and rev() == same,
+          "W1C8 같은 값으로 고치면 아무것도 쓰지 않는다(rev 그대로)")
+
+    (folder / "hero_c.png").unlink()  # 탐색기로 지운 것처럼 — 이 시험이 만든 파일
+    check(groups()[0]["missing"] == ["hero_c.png"] and groups()[0]["files"] == ["hero_a.png", "hero_b.png", "hero_c.png"],
+          "W1C9 바깥에서 사라진 파일은 그룹에 남고 missing 으로 알린다")
+    kept = grp("update", id=g1["id"], files=["hero_c.png", "hero_a.png", "hero_b.png"])["group"]
+    check(kept["files"] == ["hero_c.png", "hero_a.png", "hero_b.png"] and kept["main"] == "hero_b.png" and kept["missing"] == ["hero_c.png"],
+          "W1C9 이미 멤버인 이름은 파일이 사라졌어도 둘 수 있다(순서만 바꾸기)")
+    expect_raises(lambda: grp("update", id=g1["id"], files=["hero_a.png", "absent.png"]), "W1C9 새로 넣는 이름은 있어야 한다", FileNotFoundError)
+    # 한글 이름의 정규형이 바뀐 파일(NFD → NFC 로 다시 저장됨): 그룹에는 옛 꼴이 남아 missing 이다 — 지금 있는 파일을 다시 고르면 그 꼴로 바뀐다
+    nfc, nfd = "가나_ref.png", unicodedata.normalize("NFD", "가나_ref.png")
+    (folder / nfd).write_bytes((folder / "hero_a.png").read_bytes())
+    gk = grp("create", name="정규형", files=[nfd, "hero_a.png"], main=nfd)["group"]
+    os.replace(folder / nfd, folder / nfc)
+    shown = next(g for g in groups() if g["id"] == gk["id"])
+    if not (folder / nfd).exists() and (folder / nfc).exists():  # 이름의 정규형을 구분하는 파일 시스템(NTFS 등) — 디스크로 판정한다
+        check(shown["missing"] == [nfd], f"W1C9 정규형이 바뀐 파일 — 그룹에 남은 옛 꼴은 missing 이다 {shown['missing']}")
+        fixed = grp("update", id=gk["id"], files=[nfc, "hero_a.png"])["group"]
+        check(fixed["files"] == [nfc, "hero_a.png"] and fixed["main"] == nfc and fixed["missing"] == [],
+              f"W1C9 정규형이 바뀐 파일 — 지금 있는 파일을 고르면 그 이름으로 저장되고 대표도 따라간다 {fixed}")
+        (folder / nfc).unlink()  # 이 시험이 만든 파일
+        gone = grp("update", id=gk["id"], files=["hero_a.png", nfd])["group"]
+        check(gone["files"] == ["hero_a.png", nfc] and gone["missing"] == [nfc], "W1C9 둘 다 없으면 저장된 꼴을 지킨다(순서만 바뀜)")
+    else:
+        skip("W1C9 정규형이 바뀐 파일 — 이 파일 시스템은 NFC·NFD 이름을 같은 파일로 본다")
+        (folder / nfc).unlink()  # 이 시험이 만든 파일
+    grp("delete", id=gk["id"])
+    check(apply() == crops, "W1C9 그룹의 파일이 사라져도 반영한 크롭은 그대로다(연결이 아니다)")
+    manifest = Path(root, store.MANIFEST_NAME).read_bytes()  # 폴더 지문(source.refs_fingerprint)은 파일이 사라져 바뀌었다 — 여기부터 다시 잰다
+
+    extra = [grp("create", name=f"extra {i}")["group"]["id"] for i in range(30)]
+    check(len(set(extra) | {g1["id"], g2["id"]}) == 32 and len(groups()) == 32, "W1C10 그룹 32개까지")
+    _w1c_rejected(bd, lambda: grp("create", name="33번째"), 400, "W1C10 33번째 그룹")
+    for gid in extra:
+        left = grp("delete", id=gid)
+    check([g["id"] for g in left["groups"]] == [g1["id"], g2["id"]] and "group" not in left and left["groups"] == groups(),
+          "W1C10 delete 응답 — 남은 그룹 목록(순서 유지)")
+    history = sorted(Path(root, "refs_history").glob("r*.json"))
+    doc = rf.load_refs(root)
+    check(len(history) >= 10 and doc["links"] == {} and rf.refs_sig(doc, folder) == sig and apply() == crops
+          and Path(root, store.MANIFEST_NAME).read_bytes() == manifest,
+          "W1C10 그룹만 고친 쓰기 60여 번 — 이력은 남고 연결·refs_sig·반영 결과(매니페스트 바이트)는 그대로다(D736)")
+    return ids, g1["id"], g2["id"], crops
+
+
+def _w1c_apply(dp, root, folder, apply, ids, g1, g2, crops):
+    """여러 영역에 한 번에 연결하기(D739·D740) — append·replace · 실존 걸러 내기·대표 다시 고르기 · send_all · 전부 사라짐 · 원자성 ·
+    미반영 새 영역 · 되돌리기. 들어올 때: g1 = [hero_c(사라짐), hero_a, hero_b] 대표 hero_b · g2 = [hero_a, side_a] 대표 hero_a."""
+    from unittest.mock import patch
+    bd, rf = dp.board, dp.refs
+
+    def rev():
+        return rf.load_refs(root)["rev"]
+
+    def grp(op, **data):
+        return bd.ref_groups(root, rev(), op, data)
+
+    def link(cid):
+        return rf.load_refs(root)["links"].get(cid)
+
+    sig0, start = rf.refs_sig(rf.load_refs(root), folder), rev()
+    for label, data in {"crop_ids 없음": {}, "빈 목록": {"crop_ids": []}, "글이 아닌 항목": {"crop_ids": [3]}, "같은 영역 두 번": {"crop_ids": [ids[0], ids[0]]},
+                        "201곳": {"crop_ids": [f"c{i}" for i in range(201)]}, "모르는 mode": {"crop_ids": [ids[0]], "mode": "merge"},
+                        "send_all 꼴": {"crop_ids": [ids[0]], "send_all": "yes"}}.items():
+        _w1c_rejected(bd, lambda: grp("apply", id=g1, **data), 400, f"W1C11 apply 거절 — {label}")
+    _w1c_rejected(bd, lambda: grp("apply", id="grp_1", crop_ids=[ids[0]]), 400, "W1C11 apply id 꼴")
+    _w1c_rejected(bd, lambda: grp("apply", id="grp_ffffffff", crop_ids=[ids[0]]), 404, "W1C11 없는 그룹")
+    _w1c_rejected(bd, lambda: grp("apply", id=g1, crop_ids=[ids[0], "ghost"]), 404, "W1C11 없는 영역이 하나라도 있으면 전체 거절")
+    expect_raises(lambda: bd.ref_groups(root, start - 1, "apply", {"id": g1, "crop_ids": [ids[0]]}), "W1C11 낡은 rev 의 apply → 409", rf.RefsConflict)
+    check(rev() == start and rf.load_refs(root)["links"] == {}, "W1C11 거절된 apply 는 아무것도 쓰지 않는다")
+
+    # ── append(기본): 고정 안 된 영역은 지금 이름 매칭으로 고정한 뒤 끝에 더한다
+    saved_groups = rf.load_refs(root)["groups"]
+    r = grp("apply", id=g1, crop_ids=[ids[0], ids[2]])
+    a, c = link(ids[0]), link(ids[2])
+    check(r["ok"] and r["rev"] == start + 1 and r["applied"] == [ids[0], ids[2]] and r["skipped_missing"] == ["hero_c.png"]
+          and r["undo"] == {ids[0]: None, ids[2]: None}, f"W1C12 append 응답 — applied·skipped_missing·undo(직전 연결 없음 = null) {r['undo']}")
+    check((a["files"], a["main"], a.get("send_all"), a["fixed"]["why"]) == (["001_panel_t.png", "hero_a.png", "hero_b.png"], "001_panel_t.png", True, "edit")
+          and (c["files"], c["main"], c.get("send_all")) == (["hero_a.png", "hero_b.png"], "hero_b.png", True)
+          and "auto" not in a["fixed"] and link(ids[1]) is None and rf.load_refs(root)["groups"] == saved_groups,
+          f"W1C12 append — 이름 매칭 연결은 유지·없던 것만 끝에 · 대표가 없던 영역만 그룹 대표 · 2장 이상이면 send_all(D717) · 그룹은 그대로 {a} {c}")
+    check([x["id"] for x in r["crops"]] == [ids[0], ids[2]] and all(x["status"] == "pending" and x["send_all"] and x["fixed"] for x in r["crops"])
+          and set(r["checks"]) == set(ids) and rf.refs_sig(rf.load_refs(root), folder) != sig0,
+          "W1C12 응답의 crops = 그 영역들의 GET /refs 행(미반영) · checks 는 전체 · 연결이 바뀌어 refs_sig 가 달라진다")
+    applied = apply()
+    check(applied[0]["refs_auto"] == a["files"] and applied[0]["refs_main"] == "001_panel_t.png" and applied[0].get("refs_send_all") is True
+          and applied[2]["refs_auto"] == c["files"] and applied[2]["refs_main"] == "hero_b.png" and applied[1] == crops[1],
+          "W1C12 반영 — 그 영역들의 refs_auto·refs_main·refs_send_all 만 바뀐다")
+    again = grp("apply", id=g1, crop_ids=[ids[0]])
+    check(again["rev"] == r["rev"] and again["undo"] == {ids[0]: {"files": a["files"], "main": a["main"], "send_all": True}} and link(ids[0]) == a,
+          "W1C12 같은 append 를 다시 — 아무것도 쓰지 않는다(rev 그대로) · undo 는 직전 연결 그대로")
+
+    # ── 되돌리기(D740 ③): 직전 연결이 없던 영역은 고정이 풀린다
+    u = grp("undo", links=r["undo"])
+    check(u["ok"] and u["restored"] == [ids[0], ids[2]] and u["skipped"] == [] and rf.load_refs(root)["links"] == {}
+          and rf.refs_sig(rf.load_refs(root), folder) == sig0 and [x["fixed"] for x in u["crops"]] == [False, False] and apply() == crops,
+          "W1C13 undo — 직전 상태(고정 안 됨)로 · refs_sig 와 반영 결과가 apply 전과 같다")
+
+    # ── replace · 직전 연결의 되돌리기 · 대표가 사라진 그룹
+    bd.ref_link(root, rev(), "add", {"crop_id": ids[0], "name": "side_a.png"}, smart_refs=True)
+    before = link(ids[0])
+    check((before["files"], before["main"]) == (["001_panel_t.png", "side_a.png"], "001_panel_t.png") and "send_all" not in before, "W1C14 준비 — 손으로 고친 연결")
+    r = grp("apply", id=g1, crop_ids=[ids[0]], mode="replace")
+    now = link(ids[0])
+    check((now["files"], now["main"], now.get("send_all")) == (["hero_b.png", "hero_a.png"], "hero_b.png", True)
+          and r["undo"] == {ids[0]: {"files": ["001_panel_t.png", "side_a.png"], "main": "001_panel_t.png"}} and now["fixed"] == before["fixed"],
+          f"W1C14 replace — [대표, 나머지(그룹 순서)] 로 바꾼다 · undo = 직전 files·main(send_all 은 켜져 있을 때만) {now}")
+    u = grp("undo", links=r["undo"])
+    check(link(ids[0]) == before and u["crops"][0]["fixed"] is True, "W1C14 undo — 직전 연결 그대로(고정·대표·send_all 없음)")
+    grp("update", id=g1, main="hero_c.png")
+    r = grp("apply", id=g1, crop_ids=[ids[2]], mode="replace")
+    check((link(ids[2])["files"], link(ids[2])["main"]) == (["hero_a.png", "hero_b.png"], "hero_a.png") and r["skipped_missing"] == ["hero_c.png"]
+          and rf.find_group(rf.load_refs(root), g1)["main"] == "hero_c.png",
+          "W1C14 그룹 대표가 사라졌으면 남은 첫 파일을 대표로 적용한다(그룹의 저장값은 그대로 — D739)")
+
+    # ── send_all: 키 없음 = 결과가 2장 이상일 때만 켠다 · true/false = 그 값
+    grp("update", id=g2, files=["side_a.png"])
+    one = grp("apply", id=g2, crop_ids=[ids[1]], mode="replace")
+    check((link(ids[1])["files"], link(ids[1])["main"]) == (["side_a.png"], "side_a.png") and "send_all" not in link(ids[1])
+          and one["undo"] == {ids[1]: None}, "W1C15 한 장짜리 결과 — send_all 을 켜지 않는다")
+    grp("apply", id=g2, crop_ids=[ids[1]], mode="replace", send_all=True)
+    check(link(ids[1]).get("send_all") is True, "W1C15 send_all true 를 주면 한 장이어도 켠다")
+    grp("apply", id=g2, crop_ids=[ids[1]], mode="replace")
+    check(link(ids[1]).get("send_all") is True, "W1C15 키가 없고 한 장이면 켜져 있던 값을 건드리지 않는다")
+    off = grp("apply", id=g1, crop_ids=[ids[1], ids[2]], send_all=False)
+    check((link(ids[1])["files"], link(ids[1])["main"]) == (["side_a.png", "hero_a.png", "hero_b.png"], "side_a.png")
+          and "send_all" not in link(ids[1]) and "send_all" not in link(ids[2])
+          and off["undo"][ids[1]] == {"files": ["side_a.png"], "main": "side_a.png", "send_all": True},
+          "W1C15 send_all false = 끈다(여러 장이어도) · append 는 있던 대표를 지킨다 · undo 는 켜져 있던 값을 기억한다")
+    grp("undo", links=off["undo"])
+    check(link(ids[1]).get("send_all") is True and link(ids[1])["files"] == ["side_a.png"], "W1C15 undo 가 send_all 을 되살린다")
+
+    # ── 전부 사라진 그룹: append = 아무것도 안 함 · replace = 409 all_missing(연결을 비우지 않는다)
+    g3 = grp("create", name="3_사라짐", files=["ref_boot_t.png"])["group"]["id"]
+    (folder / "ref_boot_t.png").unlink()  # 이 시험이 만든 파일
+    doc = rf.load_refs(root)
+    r = grp("apply", id=g3, crop_ids=[ids[0], ids[1]])
+    check(r == {"ok": True, "rev": doc["rev"], "applied": [], "skipped_missing": ["ref_boot_t.png"], "undo": {}, "crops": [], "checks": {}}
+          and rf.load_refs(root) == doc, f"W1C16 전부 사라진 그룹의 append — 아무것도 쓰지 않는다 {r}")
+    _w1c_rejected(bd, lambda: grp("apply", id=g3, crop_ids=[ids[0], ids[1]], mode="replace"), 409, "W1C16 전부 사라진 그룹의 replace", "all_missing")
+    fixture = json.loads((PKG / "tools/fixtures/server_api.json").read_bytes())
+    try:
+        grp("apply", id=g3, crop_ids=[ids[0]], mode="replace")
+    except bd._Reject as e:
+        check({"error": e.message.replace("3_사라짐", "1_시운"), **e.extra} == fixture["refs_groups_all_missing"]["response"],
+              "W1C16 응답 예시(refs_groups_all_missing) — 문구·reason")
+    check(rf.load_refs(root) == doc, "W1C16 all_missing 거절 — 기존 연결이 그대로다")
+    grp("delete", id=g3)
+
+    # ── 원자성: 한 영역이 상한을 넘으면 앞 영역의 변경도 쓰지 않는다
+    def stuff(d):
+        d["links"][ids[2]].update(files=["hero_a.png"] + [f"pad_{i:02d}.png" for i in range(rf.MAX_LINK_FILES - 1)], main="hero_a.png")
+
+    rf.update_refs(root, stuff, expect_rev=rev())
+    doc = rf.load_refs(root)
+    _w1c_rejected(bd, lambda: grp("apply", id=g1, crop_ids=[ids[1], ids[2]]), 400, "W1C17 영역당 64장 상한")
+    check(rf.load_refs(root) == doc, "W1C17 상한을 넘은 apply — 한 영역도 바뀌지 않는다(한 번의 쓰기)")
+    grp("apply", id=g1, crop_ids=[ids[2]], mode="replace")
+
+    # ── 미반영 새 영역(레이아웃에만 있는 영역 — 매니페스트에는 아직 없다)
+    real, fresh = bd._ref_crops, {"id": "newcrop01", "name": "009_new"}
+    with patch.object(bd, "_ref_crops", lambda root_, m_: real(root_, m_) + [fresh]):
+        r = grp("apply", id=g1, crop_ids=[ids[0], "newcrop01"], mode="replace")
+        check(r["applied"] == [ids[0], "newcrop01"] and r["crops"][1]["status"] == "new" and r["crops"][1]["manifest"] is None
+              and link("newcrop01")["files"] == ["hero_a.png", "hero_b.png"] and link("newcrop01")["fixed"]["name"] == "009_new"
+              and r["undo"]["newcrop01"] is None, "W1C18 미반영 새 영역에도 연결이 저장된다(D740 ① — 응답 행의 status new)")
+        u = grp("undo", links=r["undo"])
+        check(link("newcrop01") is None and link(ids[0])["files"] == ["001_panel_t.png", "side_a.png"] and u["restored"] == [ids[0], "newcrop01"],
+              "W1C18 새 영역의 undo — 연결을 없앤다")
+
+    # ── undo 의 검증 · 사라진 영역 · auto 표지
+    doc = rf.load_refs(root)
+    for label, data in {"links 없음": {}, "links 꼴": {"links": [ids[0]]}, "빈 links": {"links": {}}, "영역 ID 꼴": {"links": {"a b": None}},
+                        "연결 꼴": {"links": {ids[0]: "x"}}, "files 꼴": {"links": {ids[0]: {"files": "a.png", "main": None}}},
+                        "send_all 꼴": {"links": {ids[0]: {"files": [], "main": None, "send_all": 1}}},
+                        "auto 꼴": {"links": {ids[0]: {"files": [], "main": None, "auto": "y"}}}}.items():
+        _w1c_rejected(bd, lambda: grp("undo", **data), 400, f"W1C19 undo 거절 — {label}")
+    for label, snap in {"main 이 files 밖": {"files": ["hero_a.png"], "main": "hero_b.png"}, "파일 경로": {"files": ["../x.png"], "main": None},
+                        "files 가 있는데 main null": {"files": ["hero_a.png"], "main": None}}.items():
+        expect_raises(lambda: grp("undo", links={ids[0]: snap}), f"W1C19 undo 거절(검증) — {label}")
+    expect_raises(lambda: bd.ref_groups(root, rev() - 1, "undo", {"links": {ids[0]: None}}), "W1C19 낡은 rev 의 undo → 409", rf.RefsConflict)
+    check(rf.load_refs(root) == doc, "W1C19 거절된 undo 는 아무것도 쓰지 않는다")
+    history = Path(root, "refs_history")
+    before = (Path(root, "refs.json").read_bytes(), sorted((p.name, p.read_bytes()) for p in history.iterdir()))
+    lone = "a\ud800.png"
+    expect_raises(lambda: grp("undo", links={ids[0]: {"files": [lone], "main": lone}}), "W1C19 저장할 수 없는 문자가 든 이름의 undo → 400")
+    expect_raises(lambda: grp("create", name="서러게이트", files=[lone]), "W1C19 저장할 수 없는 문자가 든 이름의 create → 400")
+    check((Path(root, "refs.json").read_bytes(), sorted((p.name, p.read_bytes()) for p in history.iterdir())) == before,
+          "W1C19 그 거절은 refs.json 도 이력 폴더도 건드리지 않는다(이력을 먼저 쓰고 인코딩에서 실패하지 않는다)")
+    u = grp("undo", links={"ghost": None, ids[1]: {"files": [], "main": None, "auto": True}})
+    check(u["restored"] == [ids[1]] and u["skipped"] == ["ghost"] and link(ids[1])["files"] == [] and link(ids[1])["fixed"].get("auto") is True
+          and "send_all" not in link(ids[1]) and "ghost" not in rf.load_refs(root)["links"],
+          "W1C19 그새 사라진 영역은 건너뛴다(skipped) · 부수 효과 고정(auto)은 그대로 되살린다")
+    grp("undo", links={ids[1]: None})
+    check(link(ids[1]) is None and rf.validate_refs(rf.load_refs(root)) == [], "W1C19 null = 고정 풀기 · 끝난 문서는 유효하다")
+
+
+def _w1c_lifecycle(dp, out):
+    """파일이 보류·삭제·이름 변경될 때의 그룹 멤버 동기화(D738) — 보관함·영역 쪽 쓰기 모두, 플래그와 무관하게(저장된 그룹은 꺼진 뒤에도
+    깨지지 않는다 — D712). 서버 모드의 보관함 삭제는 계정 범위 안의 다른 프로젝트를 훑으므로 범위를 건다."""
+    token = dp.board.set_scope(_fj_scope(out))
+    try:
+        _w1c_lifecycle_run(dp, out)
+    finally:
+        dp.board.reset_scope(token)
+
+
+def _w1c_lifecycle_run(dp, out):
+    bd, rf = dp.board, dp.refs
+    root, folder, apply = _w1c_project(dp, out, "life")
+    ids = [c["id"] for c in apply()]
+
+    def create(doc):
+        doc.update(rf.new_refs(folder))
+        for name in ("ref_cape_t.png", "ref_boot_t.png", "hero_c.png", "side_a.png", "hero_b.png"):
+            with Image.open(folder / name) as im:
+                doc["files"][name] = {"for": None, "size": list(im.size), "sha": store.pixel_sha(im.convert("RGBA")), "at": "2020-09-13 12:26:40"}
+
+    rf.update_refs(root, create, create=True, expect_rev=None)
+
+    def rev():
+        return rf.load_refs(root)["rev"]
+
+    def grp(op, **data):
+        return bd.ref_groups(root, rev(), op, data)
+
+    def members(gid):
+        g = rf.find_group(rf.load_refs(root), gid)
+        return g["files"], g["main"]
+
+    ga = grp("create", name="A", files=["ref_cape_t.png", "hero_a.png", "hero_c.png", "001_panel_t.png"])["group"]["id"]
+    gb = grp("create", name="B", files=["hero_c.png", "ref_boot_t.png"])["group"]["id"]
+    gc = grp("create", name="C", files=["hero_b.png"])["group"]["id"]
+
+    renamed = bd.ref_pool(root, rev(), "rename", {"name": "ref_cape_t.png", "desc": "mantle"})
+    new = renamed["file"]
+    check(new != "ref_cape_t.png" and (folder / new).is_file() and members(ga) == ([new, "hero_a.png", "hero_c.png", "001_panel_t.png"], new)
+          and "groups_dropped" not in renamed and members(gb) == (["hero_c.png", "ref_boot_t.png"], "hero_c.png"),
+          f"W1C20 보관함 이름 바꾸기 — 그룹의 이름도 같은 자리에서(대표 포함) {new}")
+    held = bd.ref_pool(root, rev(), "hold", {"name": "ref_boot_t.png"})
+    check(held["groups_dropped"] == [{"id": gb, "name": "B", "file": "ref_boot_t.png"}] and members(gb) == (["hero_c.png"], "hero_c.png")
+          and set(held) == {"ok", "rev", "file", "groups_dropped"}, f"W1C21 보관함 보류 — 그룹에서 빠지고 응답 groups_dropped {held}")
+    back = bd.ref_pool(root, rev(), "restore", {"name": held["file"]})
+    check("groups_dropped" not in back and members(gb) == (["hero_c.png"], "hero_c.png") and (folder / "ref_boot_t.png").is_file(),
+          "W1C21 되살려도 그룹에 다시 넣지 않는다")
+    gone = bd.ref_pool(root, rev(), "delete", {"items": [{"name": "hero_c.png"}]})
+    check(gone["groups_dropped"] == [{"id": ga, "name": "A", "file": "hero_c.png"}, {"id": gb, "name": "B", "file": "hero_c.png"}]
+          and members(ga) == ([new, "hero_a.png", "001_panel_t.png"], new) and members(gb) == ([], None),
+          f"W1C22 보관함 삭제 — 모든 그룹에서 빠지고 마지막 파일이 빠진 그룹은 빈 그룹(대표 null)으로 남는다 {gone.get('groups_dropped')}")
+    example = json.loads((PKG / "tools/fixtures/server_api.json").read_bytes())["refs_groups_dropped"]["response"]
+    check(set(example) == set(gone) and set(example["groups_dropped"][0]) == set(gone["groups_dropped"][0]), "W1C22 응답 예시(refs_groups_dropped)의 키 구성")
+    side = bd.ref_pool(root, rev(), "hold", {"name": "side_a.png"})
+    plain = bd.ref_pool(root, rev(), "delete", {"items": [{"name": side["file"], "held": True}]})
+    check("groups_dropped" not in side and "groups_dropped" not in plain and set(plain) == {"ok", "rev", "deleted"},
+          "W1C22 그룹에 없는 파일의 보류·삭제 응답은 예전 키 그대로(groups_dropped 없음)")
+    head = bd.ref_pool(root, rev(), "hold", {"name": new})
+    check(head["groups_dropped"] == [{"id": ga, "name": "A", "file": new}] and members(ga) == (["hero_a.png", "001_panel_t.png"], "hero_a.png"),
+          "W1C23 대표가 보류되면 남은 첫 파일이 대표")
+    linked = bd.ref_link(root, rev(), "hold", {"crop_id": ids[0], "name": "001_panel_t.png"})
+    check(linked["groups_dropped"] == [{"id": ga, "name": "A", "file": "001_panel_t.png"}] and members(ga) == (["hero_a.png"], "hero_a.png")
+          and linked["crop"]["files"] == [], f"W1C24 영역의 보류(ref_link hold) — 그룹에서도 빠진다 {linked.get('groups_dropped')}")
+    restored = bd.ref_link(root, rev(), "restore", {"crop_id": ids[0], "name": linked["held"]})
+    check("groups_dropped" not in restored and members(ga) == (["hero_a.png"], "hero_a.png") and restored["file"] == "001_panel_t.png",
+          "W1C24 영역의 되살리기 — 그룹은 그대로")
+    doc = rf.load_refs(root)
+    check(rf.validate_refs(doc) == [] and members(gc) == (["hero_b.png"], "hero_b.png") and len(doc["groups"]) == 3
+          and "groups" not in bd.refs_state(root) and [g["missing"] for g in bd.refs_state(root, smart_refs=True)["groups"]] == [[], [], []],
+          "W1C25 동기화 뒤의 문서는 유효 · 사라진 이름을 가리키는 그룹이 없다 · 꺼진 응답에는 여전히 그룹이 없다")
+    # 그룹 소속은 삭제 차단이 아니다(D738): 그룹에만 든 파일은 보관함의 「쓰임 없는 파일」로 지울 수 있다
+    only = bd.ref_pool(root, rev(), "delete", {"items": [{"name": "hero_b.png"}]})
+    check(only["groups_dropped"] == [{"id": gc, "name": "C", "file": "hero_b.png"}] and members(gc) == ([], None),
+          "W1C25 그룹에만 든 파일은 삭제를 막지 않는다 — 지우면 그룹에서 빠진다")
+    for gid in (ga, gb, gc):
+        last = grp("delete", id=gid)
+    doc = rf.load_refs(root)
+    check(last["groups"] == [] and "groups" not in doc and rf.validate_refs(doc) == [], "W1C26 마지막 그룹을 없애면 groups 키도 없다(D736)")
+
+
+async def _w1c_route_checks(dp, root, request, enabled):
+    rf = dp.refs
+    key = store.root_key(root)
+    before = Path(root, "refs.json").read_bytes()
+    status, state = await request("GET", "/refs?root=" + key)
+    rev = state["rev"]
+    check(status == 200 and ("groups" in state) == enabled and (not enabled or state["groups"] == []), f"W1C27 GET /refs 의 groups — 켜진 서버 모드 앱에만 {enabled}")
+    body = {"root": key, "rev": rev, "op": "create", "name": "route", "files": ["hero_a.png"]}
+    status, made = await request("POST", "/refs/groups", body)
+    if not enabled:
+        check(status == 404 and "error" in made and Path(root, "refs.json").read_bytes() == before, "W1C27 꺼진 앱의 그룹 라우트 = 404 · 아무것도 쓰지 않는다")
+        return
+    gid = made["group"]["id"]
+    check(status == 200 and made["rev"] == rev + 1 and made["group"]["files"] == ["hero_a.png"] and made["groups"] == [made["group"]], "W1C27 create 200")
+    fixture = json.loads((PKG / "tools/fixtures/server_api.json").read_bytes())
+
+    def shape(name, live, *rows):
+        want = fixture[name]["response"]
+        return set(want) == set(live) and all(set(pick(want)) == set(pick(live)) for pick in rows)
+
+    check(shape("refs_groups_create", made) and set(made["group"]) == set(fixture["refs_groups_create"]["response"]["group"]) - {"color"},
+          "W1C27 응답 예시(refs_groups_create) — 키 구성이 실제 응답과 같다(color 는 있을 때만)")
+    for label, data, want, reason in (
+            ("낡은 rev", dict(body, name="other"), 409, None),
+            ("같은 이름", dict(body, rev=made["rev"]), 409, fixture["refs_groups_dup_name"]["response"]["reason"]),
+            ("이름 49자", dict(body, rev=made["rev"], name="가" * 49), 400, None),
+            ("없는 파일", dict(body, rev=made["rev"], name="x", files=["absent.png"]), 404, None),
+            ("모르는 op", {"root": key, "rev": made["rev"], "op": "merge"}, 400, None),
+            ("rev 없음", {"root": key, "op": "delete", "id": gid}, 400, None),
+            ("없는 그룹", {"root": key, "rev": made["rev"], "op": "delete", "id": "grp_ffffffff"}, 404, None)):
+        status, ans = await request("POST", "/refs/groups", data)
+        check(status == want and "error" in ans and ans.get("reason") == reason, f"W1C27 {label} → {status} {ans}")
+    crop = store.load_manifest(root)["crops"][2]["id"]
+    status, ans = await request("POST", "/refs/groups", {"root": key, "rev": made["rev"], "op": "apply", "id": gid, "crop_ids": [crop], "mode": "replace"})
+    check(status == 200 and ans["applied"] == [crop] and ans["crops"][0]["files"][0]["name"] == "hero_a.png" and ans["undo"] == {crop: None},
+          f"W1C27 apply 200 {status}")
+    check(shape("refs_groups_apply", ans, lambda r: r["crops"][0], lambda r: r["crops"][0]["files"][0], lambda r: r["crops"][0]["manifest"]),
+          "W1C27 응답 예시(refs_groups_apply) — 응답·영역 행·파일 행의 키 구성이 실제와 같다")
+    status, state = await request("GET", "/refs?root=" + key)
+    check(state["groups"] == made["groups"] and state["rev"] == ans["rev"], "W1C27 GET /refs 가 저장된 그룹을 돌려준다")
+    status, undone = await request("POST", "/refs/groups", {"root": key, "rev": ans["rev"], "op": "undo", "links": ans["undo"]})
+    check(status == 200 and undone["restored"] == [crop] and shape("refs_groups_undo", undone, lambda r: r["crops"][0]),
+          "W1C27 undo 200 · 응답 예시(refs_groups_undo)의 키 구성")
+    # 되돌리기 본문은 영역 수 × 파일 수만큼 커진다 — 일반 JSON 한도(16KiB)를 넘어도 받는다(서버가 준 undo 를 그대로 보내는 길)
+    big = [f"{i:02d}_" + "가" * 120 + ".png" for i in range(60)]
+    body = {"root": key, "rev": undone["rev"], "op": "undo", "links": {crop: {"files": big, "main": big[0]}}}
+    size = len(json.dumps(body).encode())
+    status, wide = await request("POST", "/refs/groups", body)
+    check(size > dp.board._MAX_BODY and status == 200 and wide["restored"] == [crop] and rf.load_refs(root)["links"][crop]["files"] == big,
+          f"W1C27 16KiB 를 넘는 undo 본문({size}바이트) 200")
+    status, undone = await request("POST", "/refs/groups", {"root": key, "rev": wide["rev"], "op": "undo", "links": {crop: None}})
+    check(status == 200 and undone["restored"] == [crop], "W1C27 큰 undo 를 다시 되돌림")
+    lone = "a\ud800.png"
+    for label, body in (("create", {"op": "create", "name": "서러게이트", "files": ["hero_a.png"], "main": lone}),
+                        ("update", {"op": "update", "id": made["group"]["id"], "main": lone})):
+        status, ans = await request("POST", "/refs/groups", {"root": key, "rev": undone["rev"], **body})
+        check(status == 400 and "error" in ans and rf.load_refs(root)["rev"] == undone["rev"],
+              f"W1C27 대표(main)에만 저장할 수 없는 문자가 든 {label} → 400(500 아님) {status}")
+    huge = {"root": key, "rev": undone["rev"], "op": "undo", "links": {crop: None}, "pad": "x" * dp.board._MAX_GROUP_BODY}
+    status, ans = await request("POST", "/refs/groups", huge)
+    check(status == 413 and "error" in ans and rf.load_refs(root)["rev"] == undone["rev"], "W1C27 그룹 라우트의 본문 한도(1MiB) 초과 → 413")
+    status, ans = await request("POST", "/refs/groups", {"root": key, "rev": undone["rev"], "op": "delete", "id": gid})
+    check(status == 200 and ans["groups"] == [] and "groups" not in rf.load_refs(root), "W1C27 delete 200 — 마지막 그룹이 없어지면 키도 없다")
+
+
+async def _w1c_routes(dp, root, *, socket):
+    from unittest.mock import AsyncMock, patch
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+    bd = dp.board
+    with patch.object(bd, "_root_param", return_value=root):
+        for server, flag in ((True, False), (False, True), (True, True)):
+            app = web.Application()
+            app[bd.SMART_REFS_ENABLED] = flag
+            app.router.add_get("/refs", bd.refs_handler)
+            app.router.add_post("/refs/groups", bd.refs_groups_handler)
+            with patch.object(bd, "server_mode", return_value=server):
+                if socket:
+                    async with TestClient(TestServer(app)) as client:
+                        async def request(method, url, data=None):
+                            async with client.request(method, url, json=data) as response:
+                                return response.status, await response.json()
+                        await _w1c_route_checks(dp, root, request, server and flag)
+                else:
+                    async def request(method, url, data=None):
+                        req = make_mocked_request(method, url, headers={"Content-Type": "application/json"}, app=app)
+                        req.read = AsyncMock(return_value=json.dumps(data).encode())
+                        response = await (await app.router.resolve(req)).handler(req)
+                        return response.status, json.loads(response.body)
+                    await _w1c_route_checks(dp, root, request, server and flag)
+
+
+def _w1c_registered(dp, out):
+    """라우트 등록 — 서버 모드에서 smart_refs 가 켜진 앱에만 있다(꺼지면 404 · 로컬판의 라우트 표에는 없다)."""
+    bd = dp.board
+    srv = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_server")
+    path = bd.API + "/refs/groups"
+    check(bd.GROUP_ROUTES == (("POST", path, bd.refs_groups_handler),) and all(r[1] != path for r in bd._ROUTES),
+          "W1C28 GROUP_ROUTES — 로컬판 라우트 표(_ROUTES)에는 없다")
+
+    def group_paths(flag):
+        # make_app 은 서버 모드·mock 스위치 환경 변수를 걸고, 되돌리는 것은 앱의 cleanup 이다 — 라우트만 보고 버리면 뒤 묶음으로 샌다.
+        app = srv.make_app(srv.ServerConfig(str(out / f"data_{int(flag)}"), dev_handoff=True, smart_refs=flag))
+        try:
+            return sorted((r.method, r.resource.canonical) for r in app.router.routes() if r.resource is not None and r.resource.canonical == path)
+        finally:
+            app.freeze()
+            asyncio.run(app.cleanup())
+
+    env_keys = (bd.SERVER_ENV, "BMK_DP_MOCK_API", "BMK_DP_FORGE")
+    env_before = {k: os.environ.get(k) for k in env_keys}
+    old_mode = env_before[bd.SERVER_ENV]
+    try:
+        check(group_paths(False) == [], "W1C28 플래그가 꺼진 앱에는 그룹 라우트가 없다(404)")
+        check(group_paths(True) == [("POST", path)], "W1C28 켜진 앱의 그룹 라우트")
+    finally:
+        bd.set_server_mode(old_mode == "1")
+        if old_mode is None:
+            os.environ.pop(bd.SERVER_ENV, None)
+        else:
+            os.environ[bd.SERVER_ENV] = old_mode
+    check({k: os.environ.get(k) for k in env_keys} == env_before, "W1C28 뒤 환경 변수(서버 모드·mock·Forge 스위치) 원복")
+
+
+def wave1c_groups_unit():
+    """Wave 1 묶음 1-C(명세 D736–D740·D750) — 그룹 쓰기(create·update·delete·apply·undo) · 파일 수명주기 동기화 · 라우트와 플래그.
+    --quick 포함."""
+    section("Wave 1 묶음 1-C — 레퍼런스 그룹 쓰기·라우트 (wave1c_groups_unit)")
+    from tempfile import mkdtemp
+
+    dp = _dp_package()
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="wave1c_groups_", dir=OUT_ROOT.resolve()))
+    _w1c_registered(dp, out / "reg")
+    with _v2b_env(dp, out):
+        root, folder, apply = _w1c_project(dp, out)
+        ids, g1, g2, crops = _w1c_crud(dp, root, folder, apply)
+        _w1c_apply(dp, root, folder, apply, ids, g1, g2, crops)
+        _w1c_lifecycle(dp, out)
+        root, _folder, apply = _w1c_project(dp, out, "routes")
+        apply()
+        dp.refs.update_refs(root, lambda d: d.update(dp.refs.new_refs(_folder)), create=True, expect_rev=None)
+        asyncio.run(_w1c_routes(dp, root, socket=False))
+        asyncio.run(_w1c_routes(dp, root, socket=True))
+
+
+def _w1ci_norm(root, data):
+    return data.replace(Path(root).as_posix().encode(), b"<root>").replace(store.root_key(root).encode(), b"<key>")
+
+
+def _w1ci_pins(dp, root, folder, apply):
+    """그룹을 쓰지 않는 프로젝트를 구현 전부터 있던 함수로만 움직여 뽑는 지문(구현 전 판에서도 같은 코드로 뽑힌다)."""
+    from unittest.mock import patch
+    bd, rf = dp.board, dp.refs
+    pins = {}
+
+    def pin(label):
+        doc = rf.load_refs(root)
+        on = bd.refs_state(root, smart_refs=True)
+        groups = on.pop("groups", [])
+        check(groups == [], f"W1C30 그룹을 쓰지 않은 프로젝트의 켜진 응답 groups = [] ({label})")
+        with patch.object(rf, "norm_refs_dir", return_value="refs"):
+            sig = rf.refs_sig(doc, folder)
+        manifest = Path(root, store.MANIFEST_NAME).read_bytes()
+        real = rf.refs_sig(doc, folder)  # 매니페스트의 source.refs_links 는 refs 폴더의 실제 경로에 묶인다 — 경로와 무관한 값으로 바꿔 잰다
+        if isinstance(real, str) and real:
+            manifest = manifest.replace(real.encode(), repr(sig).encode())
+        parts = {"manifest": _w1ci_norm(root, manifest),
+                 "refs.json": _w1ci_norm(root, Path(root, "refs.json").read_bytes()) if doc is not None else b"",
+                 "refs_sig": repr(sig).encode(),
+                 "state.off": _w1ci_norm(root, bd._json(bd.refs_state(root)).body),
+                 "state.on": _w1ci_norm(root, bd._json(on).body)}
+        pins.update({f"{label}.{k}": hashlib.sha256(v).hexdigest() for k, v in parts.items()})
+
+    crops = apply()
+    cid = crops[0]["id"]
+    pin("fresh")
+    rev = bd.ref_link(root, None, "set_send_all", {"crop_id": cid, "send_all": True}, smart_refs=True)["rev"]
+    rev = bd.ref_link(root, rev, "add", {"crop_id": cid, "name": "hero_a.png"}, smart_refs=True)["rev"]
+    bd.ref_pool(root, rev, "set_role", {"name": "side_a.png", "ref_role": "style"}, smart_refs=True)
+    pin("edited")
+    apply()
+    pin("applied")
+    return pins
+
+
+def _w1ci_groups_only(dp, root, folder, apply):
+    """그룹만 고친 프로젝트 — 연결·refs_sig·반영 결과·화면 응답(꺼짐)·Export 해시 재료가 그대로다(D736)."""
+    bd, rf = dp.board, dp.refs
+
+    def snap():
+        doc = rf.load_refs(root)
+        m = store.load_manifest(root)
+        off, on = bd.refs_state(root), bd.refs_state(root, smart_refs=True)
+        on.pop("groups")
+        for view in (off, on):
+            view.pop("rev")
+        return {"doc": {k: v for k, v in doc.items() if k not in ("rev", "groups")}, "keys": [k for k in doc if k != "groups"],
+                "sig": rf.refs_sig(doc, folder), "manifest": Path(root, store.MANIFEST_NAME).read_bytes(),
+                "off": bd._json(off).body, "on": bd._json(on).body,
+                "export": dp._export_hash(m, {}, dict(dp._COMPOSE_DEFAULTS), {}), "state_sig": store.export_state_sig(m)}
+
+    def rev():
+        return rf.load_refs(root)["rev"]
+
+    before = snap()
+    a = bd.ref_groups(root, rev(), "create", {"name": "1_시운", "subject_ko": "중앙", "files": ["hero_a.png", "hero_b.png"]})["group"]["id"]
+    b = bd.ref_groups(root, rev(), "create", {"name": "2_리타", "files": ["side_a.png", "001_panel_t.png"], "color": "#102030"})["group"]["id"]
+    bd.ref_groups(root, rev(), "update", {"id": a, "files": ["hero_b.png", "hero_a.png", "hero_c.png"], "main": "hero_c.png"})
+    apply()
+    with_groups = snap()
+    check(with_groups == before and len(rf.load_refs(root)["groups"]) == 2,
+          "W1C31 그룹을 만들고 고친 뒤 — 연결·refs_sig·반영한 매니페스트 바이트·GET /refs(꺼짐 · 켜짐에서 groups 만 뺀 것)·Export 해시가 그대로다")
+    for gid in (a, b):
+        bd.ref_groups(root, rev(), "delete", {"id": gid})
+    apply()
+    doc = rf.load_refs(root)
+    check(snap() == before and "groups" not in doc and list(doc) == before["keys"], "W1C31 그룹을 모두 없앤 뒤 — refs.json 의 키 구성까지 처음과 같다")
+
+
+def _w1ci_prepare(dp, out):
+    """실제 PSD 로 Import → Prepare 한 프로젝트(wave1a_invariant_unit 의 서버 사례)에 그룹을 더해도 작업·생성 조건 키(cell_key)·
+    승인 해시·Export 해시가 그대로이고, 환경이 맞으면 구현 전 판의 고정값(W1A_PINNED_PIXEL)과도 같다."""
+    from unittest.mock import patch
+    bd, rf, pl = dp.board, dp.refs, dp.board.pl
+    model = "gpt-image-2.6-sunburst"
+    name = "server-" + model
+    out.mkdir(parents=True, exist_ok=True)
+    with _v2b_env(dp, out), patch.object(bd, "_SAM3_CKPTS", ["sam3-fixture"]), patch.object(rf, "_now", return_value="2020-09-13 12:26:40"):
+        h, root = _w1ai_project(dp, out, name, model, style=True)
+        folder, psd = Path(root, "refs"), Path(root, "canvas.psd")
+
+        def run(reimport=True):
+            hh = dp.BMKDesignPatchImportPSD().run(h, str(psd), "auto", "none", "auto", "none", str(folder), "")[0] if reimport else h
+            _, _, report = dp.BMKDesignPatchPrepare().run(hh, **_v2b_args(pl, model))
+            m = store.load_manifest(root)
+            approval = dp.runner.split_approval(dp.runner.plan_calls(m, root), "", backend=dp.runner.backend_name(root))
+            return {"pack": _v2b_pack(m, report), "jobs": m["jobs"], "prepare_settings": m["prepare_settings"],
+                    "cells": [j["cell_key"] for j in m["jobs"]], "approve": approval["pending_hash"],
+                    "export": dp._export_hash(m, {}, dict(dp._COMPOSE_DEFAULTS), {}), "crops": m["crops"],
+                    "sig": m["source"]["refs_links"], "inputs": m["prepare_inputs"]}
+
+        def fresh():
+            m = store.load_manifest(root)
+            return store.prepare_inputs_fp(root, m) == m["prepare_inputs"]
+
+        def same(a, b, *skip):
+            return all(a[k] == b[k] for k in a if k not in skip)
+
+        first = run(reimport=False)  # wave1a_invariant_unit 과 같은 순서(Import 한 번 → Prepare)
+        base = run()
+        # 보고 글은 「신규 n · 기존 n」 줄만 다르다(pack 은 보고 글을 품는다) — 작업·설정·키·해시·입력 지문은 같다
+        check(len(base["cells"]) > 0 and same(first, base, "pack") and fresh(), "W1C32 준비 — 다시 Import → Prepare 해도 작업·키·해시·입력 지문이 같다")
+
+        def rev():
+            return rf.load_refs(root)["rev"]
+
+        a = bd.ref_groups(root, rev(), "create", {"name": "1_시운", "subject_ko": "중앙 앞쪽", "files": ["001_a.png", "001_c.png", "ref_spare_t.png"],
+                                                  "main": "001_c.png"})["group"]["id"]
+        bd.ref_groups(root, rev(), "create", {"name": "배경", "files": ["004_panel.png"], "color": "#445566"})
+        bd.ref_groups(root, rev(), "update", {"id": a, "subject_en": "Siun, front center"})
+        m = store.load_manifest(root)
+        check(not fresh() and m["source"]["refs_links"] == rf.refs_sig(rf.load_refs(root), folder) == base["sig"]
+              and dp.runner.split_approval(dp.runner.plan_calls(m, root), "", backend=dp.runner.backend_name(root))["pending_hash"] == base["approve"],
+              "W1C32 그룹 쓰기 뒤 — refs.json 이 바뀌어 Prepare 입력 지문은 낡지만(반영 필요 · D736 의 트레이드오프) 연결 지문·승인 해시는 그대로다")
+        grouped = run()
+        check(same(base, grouped, "pack", "inputs") and grouped["inputs"] != base["inputs"] and fresh() and len(rf.load_refs(root)["groups"]) == 2,
+              "W1C32 그룹이 있는 프로젝트의 Import → Prepare — 작업 전체·설정·cell_key·승인 해시·Export 해시·매니페스트 크롭·refs_links 가 그룹이 없을 때와 같다"
+              "(입력 지문만 새로 찍힌다)")
+        if _v2c_env_canary() == W1A_PINNED_ENV:
+            check(first["pack"] == W1A_PINNED_PIXEL.get(name), "W1C32 첫 Prepare 전체 바이트 = 1-A 구현 전 판의 고정값(W1A_PINNED_PIXEL) — 그 작업이 그룹 뒤에도 그대로다")
+        else:
+            skip("W1C32 Prepare 픽셀 의존 다이제스트 — 환경 지문이 기준과 다름")
+
+
+def wave1c_invariant_unit():
+    """D747·D736 — 그룹을 쓰지 않은 프로젝트의 바이트 불변(구현 전 판에서 뽑은 고정값)과, 그룹만 고친 프로젝트의 생성 조건 불변."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    section("Wave 1 묶음 1-C — 그룹을 쓰지 않은 프로젝트의 불변 (wave1c_invariant_unit)")
+    dp = _dp_package()
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="w1ci_", dir=OUT_ROOT.resolve()) as tmp:
+        out = Path(tmp)
+        with _v2b_env(dp, out), patch.object(dp.refs, "_now", return_value="2020-09-13 12:26:40"):
+            root, folder, apply = _w1c_project(dp, out, "inv")
+            pins = _w1ci_pins(dp, root, folder, apply)
+            if os.environ.get("DP_W1C_PRINT") == "1":
+                print("W1C_PIN", json.dumps(pins, ensure_ascii=False))
+            check(pins.keys() == W1C_PINNED.keys(), "W1C30 대조 항목 전체")
+            for k, v in pins.items():
+                check(v == W1C_PINNED.get(k), f"W1C30 {k} 기준 바이트")
+            _w1ci_groups_only(dp, root, folder, apply)
+        _w1ci_prepare(dp, out / "prepare")
+
+
+# ── Wave 1 묶음 1-C 끝 ────────────────────────────────────────────────
 
 
 def forge_models_unit():
@@ -84678,6 +85563,12 @@ if __name__ == "__main__":
         wave1b_style_unit()
     if want("wave1b_prompt_unit"):
         wave1b_prompt_unit()
+    if want("wave1c_core_unit"):
+        wave1c_core_unit()
+    if want("wave1c_invariant_unit"):
+        wave1c_invariant_unit()
+    if want("wave1c_groups_unit"):
+        wave1c_groups_unit()
     if want("ux_v2c_post_pixels_unit"):
         ux_v2c_post_pixels_unit()
     if want("ux_v2c_post_unit"):

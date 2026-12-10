@@ -1103,6 +1103,7 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
             except ImportError:
                 import bmk_design_patch_style as style
             style_routes = style.routes(accounts, limit=assist_limit, model=config.assist_model)
+        group_routes = board.GROUP_ROUTES if config.smart_refs else ()  # 레퍼런스 그룹(묶음 1-C) — 꺼진 서버에는 라우트가 없다(404)
         app[board.DEFAULT_UI] = config.default_ui
         stack_routes = board.MASK_STACK_ROUTES if config.mask_stack else ()
         post_routes = ()
@@ -1113,7 +1114,7 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
                 import bmk_design_patch_post as post
             post_routes = post.routes(runner, accounts)
         for method, path, handler in (*jobs_module.routes(runner), *v2.routes(), *crop_routes, *stack_routes, *post_routes, *home_routes,
-                                      *style_routes):
+                                      *style_routes, *group_routes):
             app.router.add_route(method, path, handler)
         app.add_routes([web.get("/", index), web.get("/api/session", session_get), web.post("/api/session", session_post),
                         web.post("/api/session/logout", logout), web.get("/api/preferences", preferences),

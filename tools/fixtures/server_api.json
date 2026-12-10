@@ -985,5 +985,286 @@
       "rev": 1,
       "style_v": "b8dabdf7de6a"
     }
+  },
+  "refs_groups_create": {
+    "_comment": "Wave 1 묶음 1-C — 레퍼런스 그룹(smart_refs 가 켜진 서버 모드 앱에만 있는 주소). op = create·update·delete·apply·undo. rev 는 GET refs 의 값(refs.json 이 없으면 null). update 의 응답도 같은 꼴, delete 는 group 이 없다. GET refs 응답의 groups 가 이 groups 와 같은 행이다(missing = 지금 폴더에 없는 파일 이름 · color 는 있을 때만).",
+    "method": "POST",
+    "path": "{API}/refs/groups",
+    "request": {
+      "root": "0123456789ab",
+      "rev": 4,
+      "op": "create",
+      "name": "1_시운",
+      "subject_ko": "중앙 앞쪽 시운",
+      "files": [
+        "hero_a.png",
+        "hero_b.png"
+      ],
+      "main": "hero_a.png",
+      "color": "#aa3355"
+    },
+    "response": {
+      "ok": true,
+      "rev": 5,
+      "group": {
+        "id": "grp_1a2b3c4d",
+        "name": "1_시운",
+        "subject_ko": "중앙 앞쪽 시운",
+        "subject_en": "",
+        "files": [
+          "hero_a.png",
+          "hero_b.png"
+        ],
+        "main": "hero_a.png",
+        "missing": [],
+        "color": "#aa3355"
+      },
+      "groups": [
+        {
+          "id": "grp_1a2b3c4d",
+          "name": "1_시운",
+          "subject_ko": "중앙 앞쪽 시운",
+          "subject_en": "",
+          "files": [
+            "hero_a.png",
+            "hero_b.png"
+          ],
+          "main": "hero_a.png",
+          "missing": [],
+          "color": "#aa3355"
+        }
+      ]
+    }
+  },
+  "refs_groups_apply": {
+    "_comment": "고른 영역들에 한 번에 연결. mode = append(기본) | replace. send_all 을 안 보내면 결과가 2장 이상일 때 켠다. crops = 적용된 영역의 GET refs 행, checks = 전체 영역의 확인 항목, undo = 영역마다의 직전 연결(null = 고정되지 않았음 · 아니면 {files, main, send_all?, auto?}) — undo 요청의 links 로 그대로 보낸다. 전부 사라진 그룹의 append 는 applied [] · undo {} · crops [] · checks {} 이고 rev 가 그대로다.",
+    "method": "POST",
+    "path": "{API}/refs/groups",
+    "request": {
+      "root": "0123456789ab",
+      "rev": 5,
+      "op": "apply",
+      "id": "grp_1a2b3c4d",
+      "crop_ids": [
+        "003_3dada2"
+      ],
+      "mode": "replace"
+    },
+    "response": {
+      "ok": true,
+      "rev": 6,
+      "applied": [
+        "003_3dada2"
+      ],
+      "skipped_missing": [],
+      "undo": {
+        "003_3dada2": null
+      },
+      "crops": [
+        {
+          "id": "003_3dada2",
+          "name": "003_cape",
+          "fixed": true,
+          "auto": false,
+          "pick": "hero_a.png",
+          "status": "pending",
+          "files": [
+            {
+              "name": "hero_a.png",
+              "role": "main",
+              "size": [
+                1024,
+                1024
+              ],
+              "bytes": 734003,
+              "origin": "ps",
+              "missing": false,
+              "outside_edit": false,
+              "thumb_url": "refs/img?root=0123456789ab&where=refs&name=hero_a.png&size=256&v=c297d823f66694ff",
+              "thumb_url_512": "refs/img?root=0123456789ab&where=refs&name=hero_a.png&size=512&v=c297d823f66694ff",
+              "record": null,
+              "ref_role": "design"
+            },
+            {
+              "name": "hero_b.png",
+              "role": "extra",
+              "size": [
+                1024,
+                1024
+              ],
+              "bytes": 698112,
+              "origin": "ps",
+              "missing": false,
+              "outside_edit": false,
+              "thumb_url": "refs/img?root=0123456789ab&where=refs&name=hero_b.png&size=256&v=5d0e1f3a9b7c2468",
+              "thumb_url_512": "refs/img?root=0123456789ab&where=refs&name=hero_b.png&size=512&v=5d0e1f3a9b7c2468",
+              "record": null,
+              "ref_role": "design"
+            }
+          ],
+          "unlinked": [],
+          "held": [],
+          "explicit": [],
+          "manifest": {
+            "refs_auto": [],
+            "refs_main": null,
+            "send_all": false,
+            "roles": {}
+          },
+          "jobs_ref_sha": null,
+          "checks": [
+            {
+              "code": "R-pending",
+              "level": "info",
+              "msg": "미반영 — 반영 뒤 이 레퍼런스를 씀"
+            }
+          ],
+          "link_info": {
+            "prepare_auto": true,
+            "draft_prefix": []
+          },
+          "send_all": true,
+          "match_files": [],
+          "match_pick": null
+        }
+      ],
+      "checks": {
+        "001_e6d00c": [],
+        "003_3dada2": [
+          {
+            "code": "R-pending",
+            "level": "info",
+            "msg": "미반영 — 반영 뒤 이 레퍼런스를 씀"
+          }
+        ]
+      }
+    }
+  },
+  "refs_groups_undo": {
+    "_comment": "apply 를 되돌린다 — 그새 없어진 영역은 skipped. 고정이 풀린 영역의 행에는 match_files·match_pick 이 없다(GET refs 와 같다).",
+    "method": "POST",
+    "path": "{API}/refs/groups",
+    "request": {
+      "root": "0123456789ab",
+      "rev": 6,
+      "op": "undo",
+      "links": {
+        "003_3dada2": null
+      }
+    },
+    "response": {
+      "ok": true,
+      "rev": 7,
+      "restored": [
+        "003_3dada2"
+      ],
+      "skipped": [],
+      "crops": [
+        {
+          "id": "003_3dada2",
+          "name": "003_cape",
+          "fixed": false,
+          "auto": false,
+          "pick": null,
+          "status": "same",
+          "files": [],
+          "unlinked": [],
+          "held": [],
+          "explicit": [],
+          "manifest": {
+            "refs_auto": [],
+            "refs_main": null,
+            "send_all": false,
+            "roles": {}
+          },
+          "jobs_ref_sha": null,
+          "checks": [
+            {
+              "code": "R-none",
+              "level": "warn",
+              "msg": "레퍼런스 없음(refs_dir 에 '003_…' 파일 없음)"
+            }
+          ],
+          "link_info": {
+            "prepare_auto": true,
+            "draft_prefix": []
+          },
+          "send_all": false
+        }
+      ],
+      "checks": {
+        "001_e6d00c": [],
+        "003_3dada2": [
+          {
+            "code": "R-none",
+            "level": "warn",
+            "msg": "레퍼런스 없음(refs_dir 에 '003_…' 파일 없음)"
+          }
+        ]
+      }
+    }
+  },
+  "refs_groups_dup_name": {
+    "status": 409,
+    "response": {
+      "error": "같은 이름의 그룹이 이미 있습니다: 1_시운",
+      "reason": "dup_name"
+    }
+  },
+  "refs_groups_all_missing": {
+    "_comment": "replace 인데 그룹의 파일이 모두 사라졌다 — 영역의 연결을 비우지 않는다.",
+    "status": 409,
+    "response": {
+      "error": "그룹 '1_시운' 의 그림이 레퍼런스 폴더에 하나도 없어 연결을 바꾸지 않았습니다",
+      "reason": "all_missing"
+    }
+  },
+  "refs_groups_dropped": {
+    "_comment": "그룹에 든 그림을 보류·삭제하면 그 쓰기 응답(POST refs/pool hold·delete · POST refs/link hold)에 groups_dropped 가 붙는다(빠진 것이 있을 때만 · 플래그와 무관).",
+    "method": "POST",
+    "path": "{API}/refs/pool",
+    "request": {
+      "root": "0123456789ab",
+      "rev": 7,
+      "op": "delete",
+      "items": [
+        {
+          "name": "hero_b.png"
+        }
+      ]
+    },
+    "response": {
+      "ok": true,
+      "rev": 8,
+      "deleted": [
+        "hero_b.png"
+      ],
+      "groups_dropped": [
+        {
+          "id": "grp_1a2b3c4d",
+          "name": "1_시운",
+          "file": "hero_b.png"
+        }
+      ]
+    }
+  },
+  "plan_retry_crops": {
+    "_comment": "BL-55 ② — 재시도 계획(GET pipeline/plan?…&retry=failed)의 run 가운데 관련 필드. retry_crops = 다시 보낼 실패 요청이 있는 영역(매니페스트 순서 · n 의 합 = retries). 다시 보낼 것이 없는 계획·평소 계획·로컬판에는 키가 없다.",
+    "method": "GET",
+    "path": "{API}/pipeline/plan?root=0123456789ab&only=001_e6d00c&retry=failed",
+    "response": {
+      "run": {
+        "need": 4,
+        "retries": 3,
+        "retry": "failed",
+        "retry_crops": [
+          {
+            "id": "001_e6d00c",
+            "name": "001_face",
+            "n": 3
+          }
+        ]
+      }
+    }
   }
 }
