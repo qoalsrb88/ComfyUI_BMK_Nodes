@@ -896,6 +896,7 @@ window.DPV2Overlays = (() => {
           saveBody.desc = "";
         }
         const savedRes = await sendSave(saveBody);
+        let lastRev = (savedRes && typeof savedRes.rev === "number") ? savedRes.rev : null;
         // Wave 1-A (D717 · Q6 확정): 시트 오리기로 보조(aux) 컷을 연결해 2장 이상이 되면 다중 전송(send_all)도 자동 활성화한다
         let autoSendAll = false;
         let autoSendAllErr = null;
@@ -905,17 +906,21 @@ window.DPV2Overlays = (() => {
           if (multi && sc.send_all !== true) {
             try {
               const r2 = await Api.setSendAll(Store.state.root, savedRes.rev ?? null, cropId, true);
-              if (r2 && r2.ok !== false && !r2.unsupported) autoSendAll = true;
+              if (r2 && r2.ok !== false && !r2.unsupported) {
+                autoSendAll = true;
+                if (typeof r2.rev === "number") lastRev = r2.rev;
+              }
             } catch (e) {
               autoSendAllErr = e;
             }
           }
         }
-        return Object.assign({}, savedRes || {}, { _autoSendAll: autoSendAll, _autoSendAllErr: autoSendAllErr });
+        return Object.assign({}, savedRes || {}, { _autoSendAll: autoSendAll, _autoSendAllErr: autoSendAllErr, _lastRev: lastRev });
       };
 
+      const shiftCropIds = cropId ? [cropId] : null;
       const saved = await (typeof Store.trackRefWrite === "function"
-        ? Store.trackRefWrite(runCutAndSave(), { isNoWrite: (v) => !!(v && v.cancelled) })
+        ? Store.trackRefWrite(runCutAndSave(), { isNoWrite: (v) => !!(v && v.cancelled), cropIds: shiftCropIds })
         : runCutAndSave());
       if (saved && saved.cancelled) {
         Store.emit("selection");
@@ -923,8 +928,9 @@ window.DPV2Overlays = (() => {
       }
       if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(saved);
       Store.invalidateAllSpecs();
+      const okShift = !(saved && saved._autoSendAllErr);
       const refSync = typeof Store.refreshAfterRefWrite === "function"
-        ? Store.refreshAfterRefWrite()
+        ? Store.refreshAfterRefWrite(okShift ? { expectedRefsRev: saved ? saved._lastRev : null, cropIds: shiftCropIds, allowSelfShift: true } : {})
         : Store.refreshAll(true);
       closeSheetOverlay();
       if (saved && saved._autoSendAllErr) {

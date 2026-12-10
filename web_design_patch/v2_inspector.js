@@ -18,14 +18,17 @@ window.DPV2Inspector = (() => {
   let lastAutoOpenRawKey = "";
   const expandedFailureMoreKeys = new Set();
   let useStyleBusy = false;
+  let focusedInstPatchId = null;
+  let focusedRawPatchId = null;
 
-  // Wave 1-B (#C99 · D745): 프로젝트 화풍 바 로컬 편집 상태 (409 stale·폴링 재조회 시 미저장 입력 보호)
+  // Wave 1-B (#C99 · D745 · BL-60 ②): 프로젝트 화풍 바 로컬 편집 상태 (409 stale·폴링 재조회 시 미저장 입력 보호)
   const styleEditor = {
     lastRoot: "",
     expanded: false,
     mode: "", // "" | "extract" | "edit"
     dirty: false,
     editBaseSeen: null, // Codex #1: 편집 시작 시점의 서버 seen 고정 (폴링 뒤 다른 창 저장분 무확인 덮어쓰기 차단)
+    focusBaseSeen: null, // BL-60 ②: 포커스 시점(화면에 실제로 보고 있던 판)의 서버 seen 고정
     draftEn: "",
     draftKo: "",
     alertMsg: "",
@@ -33,6 +36,13 @@ window.DPV2Inspector = (() => {
     staleConflict: false,
     selectedRef: "",
   };
+
+  function getStyleBusyInfo() {
+    const ps = Store.state.projectStyle || {};
+    if (ps.describing) return { busy: true, describing: true, saving: false };
+    if (ps.saving) return { busy: true, describing: false, saving: true };
+    return { busy: false, describing: false, saving: false };
+  }
 
   function syncStyleEditorRoot() {
     const curRoot = Store.state.root || "";
@@ -42,6 +52,7 @@ window.DPV2Inspector = (() => {
       styleEditor.mode = "";
       styleEditor.dirty = false;
       styleEditor.editBaseSeen = null;
+      styleEditor.focusBaseSeen = null;
       styleEditor.draftEn = "";
       styleEditor.draftKo = "";
       styleEditor.alertMsg = "";
@@ -51,11 +62,30 @@ window.DPV2Inspector = (() => {
     }
   }
 
-  // Codex #1 · #3: 첫 입력 시점의 화면 두 값(영문·한국어 요약)과 서버 기준 seen 을 함께 고정한다
+  // BL-60 ②: 화풍 영문·한국어 요약 입력 칸에 포커스를 둔 시점의 서버 seen 을 고정한다.
+  // 포커스 중 폴링으로 다른 창 저장분이 도착해도 입력 칸 DOM 은 갱신되지 않으므로, 첫 입력 시점의 최신 seen 이 아닌
+  // 포커스 당시 판으로 editBaseSeen 을 고정해 무확인 덮어쓰기를 차단한다.
+  function captureStyleFocusSeen() {
+    syncStyleEditorRoot();
+    if (styleEditor.dirty || styleEditor.focusBaseSeen) return;
+    const ps = Store.state.projectStyle || {};
+    if (ps.loaded || ps.attemptedOnce) {
+      const seen = (typeof ps.seen === "string" && ps.seen)
+        ? ps.seen
+        : ((typeof ps.lastLoadedSeen === "string" && ps.lastLoadedSeen) ? ps.lastLoadedSeen : "null");
+      styleEditor.focusBaseSeen = seen;
+    } else {
+      styleEditor.focusBaseSeen = "null";
+    }
+  }
+
+  // Codex #1 · #3 · BL-60 ②: 첫 입력 시점의 화면 두 값(영문·한국어 요약)과 포커스(또는 편집 시작) 시점의 서버 기준 seen 을 함께 고정한다
   function beginStyleDraftEdit(field, value) {
     syncStyleEditorRoot();
     const ps = Store.state.projectStyle || {};
+    let justBegan = false;
     if (!styleEditor.dirty) {
+      justBegan = true;
       const enInp = $("inp-ps-note-en");
       const koInp = $("inp-ps-summary-ko");
       styleEditor.draftEn = enInp ? enInp.value : (ps.style_note_en || "");
@@ -63,7 +93,9 @@ window.DPV2Inspector = (() => {
       const baseSeen = (typeof ps.seen === "string" && ps.seen)
         ? ps.seen
         : ((typeof ps.lastLoadedSeen === "string" && ps.lastLoadedSeen) ? ps.lastLoadedSeen : null);
-      styleEditor.editBaseSeen = (ps.loaded || ps.attemptedOnce) ? baseSeen : null;
+      const fallbackBase = (ps.loaded || ps.attemptedOnce) ? baseSeen : null;
+      styleEditor.editBaseSeen = styleEditor.focusBaseSeen || fallbackBase;
+      styleEditor.focusBaseSeen = null;
       styleEditor.dirty = true;
     }
     if (field === "en") styleEditor.draftEn = value;
@@ -71,6 +103,11 @@ window.DPV2Inspector = (() => {
     if (!styleEditor.staleConflict) {
       styleEditor.alertMsg = "";
       styleEditor.alertKind = "";
+    }
+    // BL-60 ②: 포커스 중 다른 창이 저장해 이미 seen 이 바뀐 상태에서 첫 입력이 시작되면 즉시 충돌 복구 UI 를 표시한다
+    if (justBegan && styleEditor.editBaseSeen && ps.loaded
+        && typeof ps.seen === "string" && ps.seen && ps.seen !== styleEditor.editBaseSeen) {
+      renderProjectStyleCard();
     }
   }
 
@@ -270,18 +307,19 @@ window.DPV2Inspector = (() => {
           }
         }
       }
-      return { unsupported: false, roleSaved, autoEnabledCount, roleErr, autoErr, roleRes };
+      return { unsupported: false, roleSaved, autoEnabledCount, roleErr, autoErr, roleRes, lastRev: typeof rev === "number" ? rev : null };
     };
     const res = await (typeof Store.trackRefWrite === "function"
-      ? Store.trackRefWrite(doWrite(), { isNoWrite: (v) => !!(v && v.unsupported) })
+      ? Store.trackRefWrite(doWrite(), { isNoWrite: (v) => !!(v && v.unsupported), cropIds: null })
       : doWrite());
     if (res.unsupported) {
       Store.toast(res.error || "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다.");
       return;
     }
     Store.invalidateAllSpecs();
+    const okShift = !!(res.roleSaved && !res.roleErr && !res.autoErr);
     const refSync = typeof Store.refreshAfterRefWrite === "function"
-      ? Store.refreshAfterRefWrite()
+      ? Store.refreshAfterRefWrite(okShift ? { expectedRefsRev: res.lastRev, cropIds: null, allowSelfShift: true } : {})
       : Store.refreshAll(true);
     if (res.roleSaved) {
       if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(res.roleRes);
@@ -341,18 +379,20 @@ window.DPV2Inspector = (() => {
       } catch (e) {
         err = e;
       }
-      return { unsupported: false, changed, err };
+      return { unsupported: false, changed, err, lastRev: typeof rev === "number" ? rev : null };
     };
+    const targetCropIds = list.map((p) => p.id);
     const res = await (typeof Store.trackRefWrite === "function"
-      ? Store.trackRefWrite(doWrites(), { isNoWrite: (v) => !!(v && v.unsupported) })
+      ? Store.trackRefWrite(doWrites(), { isNoWrite: (v) => !!(v && v.unsupported), cropIds: targetCropIds })
       : doWrites());
     if (res.unsupported) {
       Store.toast(res.error || "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다.");
       return;
     }
     Store.invalidateAllSpecs();
+    const okShift = !!(res.changed > 0 && !res.err);
     const refSync = typeof Store.refreshAfterRefWrite === "function"
-      ? Store.refreshAfterRefWrite()
+      ? Store.refreshAfterRefWrite(okShift ? { expectedRefsRev: res.lastRev, cropIds: targetCropIds, allowSelfShift: true } : {})
       : Store.refreshAll(true);
     if (res.err) {
       Store.toast(`다중 참조 전송 설정 실패: ${res.err.message}`, "err");
@@ -376,14 +416,15 @@ window.DPV2Inspector = (() => {
     const doWrite = async () => {
       try {
         const r = await sendLinkOp(Store.state.R?.rev ?? null, { op: "main", crop_id: patch.id, name: fileName });
-        if (r && typeof r.rev === "number" && Store.state.R) Store.state.R.rev = r.rev;
-        return { cancelled: !!(r && r.cancelled), res: r, err: null };
+        const lastRev = (r && typeof r.rev === "number") ? r.rev : null;
+        if (lastRev !== null && Store.state.R) Store.state.R.rev = lastRev;
+        return { cancelled: !!(r && r.cancelled), res: r, err: null, lastRev };
       } catch (e) {
-        return { cancelled: false, res: null, err: e };
+        return { cancelled: false, res: null, err: e, lastRev: null };
       }
     };
-    const { cancelled, res, err } = await (typeof Store.trackRefWrite === "function"
-      ? Store.trackRefWrite(doWrite(), { isNoWrite: (v) => !!(v && v.cancelled && !v.err) })
+    const { cancelled, res, err, lastRev } = await (typeof Store.trackRefWrite === "function"
+      ? Store.trackRefWrite(doWrite(), { isNoWrite: (v) => !!(v && v.cancelled && !v.err), cropIds: [patch.id] })
       : doWrite());
     if (err) {
       Store.invalidateAllSpecs();
@@ -401,7 +442,7 @@ window.DPV2Inspector = (() => {
     if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(res);
     Store.invalidateAllSpecs();
     const refSync = typeof Store.refreshAfterRefWrite === "function"
-      ? Store.refreshAfterRefWrite()
+      ? Store.refreshAfterRefWrite({ expectedRefsRev: lastRev, cropIds: [patch.id], allowSelfShift: true })
       : Store.refreshAll(true);
     Store.toast(`"${fileName}"를 대표(★) 레퍼런스로 지정했습니다.`, "ok");
     await refSync;
@@ -442,6 +483,7 @@ window.DPV2Inspector = (() => {
       let autoSendAllCount = 0;
       let err = null;
       const lastReplies = [];
+      const linkedCropIds = [];
       try {
         for (const p of list) {
           const curFiles = (p.refCrop && Array.isArray(p.refCrop.files)) ? p.refCrop.files : [];
@@ -458,16 +500,17 @@ window.DPV2Inspector = (() => {
           }
           if (body.send_all === true) autoSendAllCount += 1;
           lastReplies.push(r);
+          linkedCropIds.push(p.id);
           if (p.meta) p.meta.specLoaded = false; // 레퍼런스 구성 변경 시 /spec seen 지문이 달라짐
           linked += 1;
         }
       } catch (e) {
         err = e;
       }
-      return { linked, autoSendAllCount, err, lastReplies };
+      return { linked, autoSendAllCount, err, lastReplies, linkedCropIds, lastRev: typeof rev === "number" ? rev : null };
     };
-    const { linked, autoSendAllCount, err, lastReplies } = await (typeof Store.trackRefWrite === "function"
-      ? Store.trackRefWrite(doWrites(), { isNoWrite: (v) => !!(v && v.linked === 0 && !v.err) })
+    const { linked, autoSendAllCount, err, lastReplies, linkedCropIds, lastRev } = await (typeof Store.trackRefWrite === "function"
+      ? Store.trackRefWrite(doWrites(), { isNoWrite: (v) => !!(v && v.linked === 0 && !v.err), cropIds: list.map((p) => p.id) })
       : doWrites());
     if (linked > 0) {
       if (typeof Store.notifyRoleDropped === "function") {
@@ -475,7 +518,7 @@ window.DPV2Inspector = (() => {
       }
       Store.invalidateAllSpecs();
       const refSync = typeof Store.refreshAfterRefWrite === "function"
-        ? Store.refreshAfterRefWrite()
+        ? Store.refreshAfterRefWrite(!err ? { expectedRefsRev: lastRev, cropIds: linkedCropIds, allowSelfShift: true } : {})
         : Store.refreshAll(true);
       if (!err) {
         const multiNote = autoSendAllCount > 0 ? " (다중 전송 자동 켜짐)" : "";
@@ -510,14 +553,15 @@ window.DPV2Inspector = (() => {
     const doWrite = async () => {
       try {
         const r = await sendLinkOp(Store.state.R?.rev ?? null, { op: "remove", crop_id: patch.id, name: fileName });
-        if (r && typeof r.rev === "number" && Store.state.R) Store.state.R.rev = r.rev;
-        return { cancelled: !!(r && r.cancelled), res: r, err: null };
+        const lastRev = (r && typeof r.rev === "number") ? r.rev : null;
+        if (lastRev !== null && Store.state.R) Store.state.R.rev = lastRev;
+        return { cancelled: !!(r && r.cancelled), res: r, err: null, lastRev };
       } catch (e) {
-        return { cancelled: false, res: null, err: e };
+        return { cancelled: false, res: null, err: e, lastRev: null };
       }
     };
-    const { cancelled, res, err } = await (typeof Store.trackRefWrite === "function"
-      ? Store.trackRefWrite(doWrite(), { isNoWrite: (v) => !!(v && v.cancelled && !v.err) })
+    const { cancelled, res, err, lastRev } = await (typeof Store.trackRefWrite === "function"
+      ? Store.trackRefWrite(doWrite(), { isNoWrite: (v) => !!(v && v.cancelled && !v.err), cropIds: [patch.id] })
       : doWrite());
     if (err) {
       Store.invalidateAllSpecs();
@@ -535,7 +579,7 @@ window.DPV2Inspector = (() => {
     if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(res);
     Store.invalidateAllSpecs();
     const refSync = typeof Store.refreshAfterRefWrite === "function"
-      ? Store.refreshAfterRefWrite()
+      ? Store.refreshAfterRefWrite({ expectedRefsRev: lastRev, cropIds: [patch.id], allowSelfShift: true })
       : Store.refreshAll(true);
     Store.toast(`"${fileName}" 연결을 해제했습니다.`);
     await refSync;
@@ -956,6 +1000,16 @@ window.DPV2Inspector = (() => {
     }
     if (Store.state.freeApplyBusy) {
       return { locked: true, reason: "busy", msg: "합성 적용이 끝난 뒤 다시 시도해 주세요." };
+    }
+    const styleInfo = getStyleBusyInfo();
+    if (styleInfo.busy) {
+      return {
+        locked: true,
+        reason: "busy",
+        msg: styleInfo.describing
+          ? "프로젝트 화풍 추출이 끝난 뒤 다시 시도해 주세요."
+          : "프로젝트 화풍 저장이 끝난 뒤 다시 시도해 주세요.",
+      };
     }
     if (Store.state.assistBusy) {
       return { locked: true, reason: "busy", msg: "AI 프롬프트 작성이 끝난 뒤 다시 시도해 주세요." };
@@ -1437,6 +1491,7 @@ window.DPV2Inspector = (() => {
     if (res && res.ok) {
       styleEditor.dirty = false;
       styleEditor.editBaseSeen = null;
+      styleEditor.focusBaseSeen = null;
       styleEditor.staleConflict = false;
       styleEditor.draftEn = (Store.state.projectStyle && Store.state.projectStyle.style_note_en) || "";
       styleEditor.draftKo = (Store.state.projectStyle && Store.state.projectStyle.summary_ko) || "";
@@ -1499,17 +1554,35 @@ window.DPV2Inspector = (() => {
   async function clearProjectStyle() {
     syncStyleEditorRoot();
     if (!Api.can("v2_smart_refs")) return { ok: false, unsupported: true };
+    const styleInfo = getStyleBusyInfo();
+    if (styleInfo.busy) {
+      const msg = "진행 중인 화풍 작업이 끝난 뒤 다시 시도해 주세요.";
+      Store.toast(msg);
+      return { ok: false, busy: true, error: msg };
+    }
+    // BL-60 ③: 확인 상자를 열기 전의 서버 seen 을 스냅샷해, 상자가 뜬 사이 다른 창이 저장한 화풍을 지우지 않게 409 로 보호한다
+    const startRoot = Store.state.root || "";
+    const psBefore = Store.state.projectStyle || {};
+    const snapSeen = (styleEditor.dirty && typeof styleEditor.editBaseSeen === "string" && styleEditor.editBaseSeen)
+      ? styleEditor.editBaseSeen
+      : ((typeof styleEditor.focusBaseSeen === "string" && styleEditor.focusBaseSeen)
+        ? styleEditor.focusBaseSeen
+        : ((psBefore.loaded && typeof psBefore.seen === "string" && psBefore.seen)
+          ? psBefore.seen
+          : ((typeof psBefore.lastLoadedSeen === "string" && psBefore.lastLoadedSeen) ? psBefore.lastLoadedSeen : null)));
     const ok = await Data.askDialogConfirm(
       "프로젝트 공통 화풍을 해제할까요?\n(이전에 이미지에서 추출한 기억은 보존되어 다시 선택하면 추가 호출 없이 복원됩니다.)",
       { ok: "해제", cancel: "취소" }
     );
     if (!ok) return { ok: false, cancelled: true };
+    if ((Store.state.root || "") !== startRoot) return { ok: false, superseded: true };
     styleEditor.alertMsg = "";
     styleEditor.alertKind = "";
-    const res = await Store.saveProjectStyle({ style_note_en: "" });
+    const res = await Store.saveProjectStyle({ style_note_en: "" }, snapSeen ? { seen: snapSeen } : {});
     if (res && res.ok) {
       styleEditor.dirty = false;
       styleEditor.editBaseSeen = null;
+      styleEditor.focusBaseSeen = null;
       styleEditor.draftEn = "";
       styleEditor.draftKo = "";
       styleEditor.staleConflict = false;
@@ -1767,6 +1840,7 @@ window.DPV2Inspector = (() => {
               onClick: () => {
                 styleEditor.dirty = false;
                 styleEditor.editBaseSeen = null;
+                styleEditor.focusBaseSeen = null;
                 styleEditor.staleConflict = false;
                 styleEditor.draftEn = ps.style_note_en || "";
                 styleEditor.draftKo = ps.summary_ko || "";
@@ -2428,6 +2502,7 @@ window.DPV2Inspector = (() => {
 
       const aiDraftBtn = $("btn-ai-draft");
       if (aiDraftBtn) {
+        const styleInfo = getStyleBusyInfo();
         aiDraftBtn.innerHTML = "";
         aiDraftBtn.append(
           Data.icon("sparkles", 14),
@@ -2435,7 +2510,7 @@ window.DPV2Inspector = (() => {
             ? "AI 프롬프트 작성 중…"
             : (patch.meta.body_en ? "AI 프롬프트 다시 작성" : "AI 프롬프트 미리 작성"),
         );
-        aiDraftBtn.disabled = specLocked || !!Store.state.cropGenBusy || !!Store.state.pipelineSettingsBusy || !!Store.state.freeApplyBusy;
+        aiDraftBtn.disabled = specLocked || !!Store.state.cropGenBusy || !!Store.state.pipelineSettingsBusy || !!Store.state.freeApplyBusy || styleInfo.busy;
       }
 
       // D503 · #C18-5 · BL-45 (#C76): 차단 상태 · 미저장 충돌 원문 확인 · 미반영 새 크롭 · AI 프롬프트 작성 실패 사유 배너
@@ -3591,22 +3666,27 @@ window.DPV2Inspector = (() => {
     if (rightEl) rightEl.textContent = models.length ? models.join(", ") : "-";
 
     const postRunning = !!(Store.state.postprocess && (Store.state.postprocess.submitting || Store.state.postprocess.running));
-    const flowBusy = !!(Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy || postRunning);
+    const styleInfo = getStyleBusyInfo();
+    const flowBusy = !!(Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy || postRunning || styleInfo.busy);
     const btnRun = $("btn-run-selected");
     if (btnRun) {
-      // #C15-2 · R2-4 · #C43-9 · #C46-1: AI 프롬프트 작성·합성 적용·패치별/프로젝트 모델 설정 저장 중에도 생성 단추를 비활성화해 옛 조건 승인 상자를 막는다
+      // #C15-2 · R2-4 · #C43-9 · #C46-1 · BL-60 ①: AI 프롬프트 작성·합성 적용·패치별/프로젝트 모델 설정 저장·화풍 추출/저장 중에도 생성 단추를 비활성화해 옛 조건 승인 상자를 막는다
       btnRun.disabled = targets.length === 0 || running || flowBusy;
       btnRun.textContent = running
         ? "서버에서 생성 중…"
-        : (Store.state.cropGenBusy || Store.state.pipelineSettingsBusy)
-          ? "모델 설정 저장 중…"
-          : Store.state.freeApplyBusy
-            ? "합성 반영 중…"
-            : Store.state.assistBusy
-              ? "AI 프롬프트 작성 중…"
-              : Store.state.runFlowBusy
-                ? "생성 준비 중…"
-                : targets.length ? `선택 영역 ${targets.length}개 생성 시작` : "생성할 영역을 체크하세요";
+        : styleInfo.describing
+          ? "프로젝트 화풍 추출 중…"
+          : styleInfo.saving
+            ? "프로젝트 화풍 저장 중…"
+            : (Store.state.cropGenBusy || Store.state.pipelineSettingsBusy)
+              ? "모델 설정 저장 중…"
+              : Store.state.freeApplyBusy
+                ? "합성 반영 중…"
+                : Store.state.assistBusy
+                  ? "AI 프롬프트 작성 중…"
+                  : Store.state.runFlowBusy
+                    ? "생성 준비 중…"
+                    : targets.length ? `선택 영역 ${targets.length}개 생성 시작` : "생성할 영역을 체크하세요";
     }
     const btnApply = $("btn-apply-free");
     if (btnApply) {
@@ -4190,13 +4270,18 @@ window.DPV2Inspector = (() => {
 
   // ── 6. AI 스마트 프롬프트 작성 (계약 §3.4 · 최대 8패치 직렬 · 확인 창 없이 즉시 호출 D521 · 429/5xx/timeout/401/전송오류 즉시 중단 D520) ──
   async function runAssistForPatches(patches, force = true, opts = {}) {
-    // #C08-1① · R2-4 · #C43-9 · #C46-1: 이미 작성이 진행 중이거나 합성 적용·모델/기본 설정 저장 중이면 재진입/옛 모델 작성을 막는다
-    if (Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy) {
+    // #C08-1① · R2-4 · #C43-9 · #C46-1 · BL-60 ①: 이미 작성이 진행 중이거나 합성 적용·모델/기본 설정 저장·화풍 추출/저장 중이면 재진입/옛 조건 작성을 막는다
+    const styleInfo = getStyleBusyInfo();
+    if (Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy || styleInfo.busy) {
       Store.toast(
-        (Store.state.cropGenBusy || Store.state.pipelineSettingsBusy)
-          ? "모델 설정 저장이 끝난 뒤 AI 프롬프트를 작성해 주세요."
-          : Store.state.freeApplyBusy ? "합성 적용이 끝난 뒤 AI 프롬프트를 작성해 주세요."
-          : "AI 프롬프트 작성이 이미 진행 중입니다."
+        styleInfo.describing
+          ? "프로젝트 화풍 추출이 끝난 뒤 AI 프롬프트를 작성해 주세요."
+          : styleInfo.saving
+            ? "프로젝트 화풍 저장이 끝난 뒤 AI 프롬프트를 작성해 주세요."
+            : (Store.state.cropGenBusy || Store.state.pipelineSettingsBusy)
+              ? "모델 설정 저장이 끝난 뒤 AI 프롬프트를 작성해 주세요."
+              : Store.state.freeApplyBusy ? "합성 적용이 끝난 뒤 AI 프롬프트를 작성해 주세요."
+              : "AI 프롬프트 작성이 이미 진행 중입니다."
       );
       return { ok: false, count: 0, attempted: 0, calledIds: [], aborted: true, didApply: false };
     }
@@ -4496,6 +4581,10 @@ window.DPV2Inspector = (() => {
     }
     Store.state.freeApplyBusy = true;
     Store.emit("selection");
+    const preRefsRev = (Store.state.R && typeof Store.state.R.rev === "number")
+      ? Store.state.R.rev
+      : (Store.state.S && typeof Store.state.S.refs_rev === "number" ? Store.state.S.refs_rev : null);
+    if (typeof Store.beginSelfSpecShift === "function") Store.beginSelfSpecShift(null);
     try {
       if (statusToast) Store.toast(statusToast);
       const res = await Api.applyChecked(root);
@@ -4505,7 +4594,13 @@ window.DPV2Inspector = (() => {
       }
       if (res && res.ok) {
         if (typeof Store.invalidateCropGen === "function") Store.invalidateCropGen();
+        if (preRefsRev !== null && typeof Store.setSelfShiftExpectedRefsRev === "function") {
+          Store.setSelfShiftExpectedRefsRev(preRefsRev);
+        }
         await Store.refreshAll(true);
+        if (typeof Store.syncSelfShiftedSpecs === "function") {
+          await Store.syncSelfShiftedSpecs({ expectedRefsRev: preRefsRev });
+        }
         return { ok: true, res };
       }
       if (res && res.reason === "cancelled") {
@@ -4513,6 +4608,7 @@ window.DPV2Inspector = (() => {
         return { ok: false, reason: "cancelled", error: res.error };
       }
       if (res && res.reason === "apply_failed") {
+        if (typeof Store.clearSelfSpecShift === "function") Store.clearSelfSpecShift();
         await Store.refreshAll(true);
       }
       const msg = (res && (res.error || res.message || res.reason)) || "무료 반영을 완료하지 못했습니다.";
@@ -4522,19 +4618,26 @@ window.DPV2Inspector = (() => {
       Store.toast(`합성 적용 실패: ${err.message}`, "err");
       return { ok: false, reason: "error", error: err.message };
     } finally {
+      if (typeof Store.setSelfShiftExpectedRefsRev === "function") Store.setSelfShiftExpectedRefsRev(null);
+      if (typeof Store.clearSelfSpecShift === "function") Store.clearSelfSpecShift();
       Store.state.freeApplyBusy = false;
       Store.emit("selection");
     }
   }
 
-  // ── 7. 선택 영역 생성 실행 (#C06·#C09·#C10·#C11-1·#C13-3·#C15-2·#C21-1·#C23-1·#C23-2·#C26-1~3 선행 반영·미저장 스펙 저장 → D519 자동 assist → DPSubmit.submitPaid §3.6) ──
+  // ── 7. 선택 영역 생성 실행 (#C06·#C09·#C10·#C11-1·#C13-3·#C15-2·#C21-1·#C23-1·#C23-2·#C26-1~3·BL-59·BL-60 ①) ──
   async function runSelectedGeneration(useSelectedOnly = false) {
-    if (Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy) {
+    const styleInfo = getStyleBusyInfo();
+    if (Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy || styleInfo.busy) {
       Store.toast(
-        (Store.state.cropGenBusy || Store.state.pipelineSettingsBusy)
-          ? "모델 설정 저장이 끝난 뒤 생성해 주세요."
-          : Store.state.freeApplyBusy ? "합성 적용이 끝난 뒤 생성해 주세요."
-          : Store.state.assistBusy ? "AI 프롬프트 작성이 끝난 뒤 생성해 주세요." : "앞선 제출을 처리하는 중입니다"
+        styleInfo.describing
+          ? "프로젝트 화풍 추출이 끝난 뒤 생성해 주세요."
+          : styleInfo.saving
+            ? "프로젝트 화풍 저장이 끝난 뒤 생성해 주세요."
+            : (Store.state.cropGenBusy || Store.state.pipelineSettingsBusy)
+              ? "모델 설정 저장이 끝난 뒤 생성해 주세요."
+              : Store.state.freeApplyBusy ? "합성 적용이 끝난 뒤 생성해 주세요."
+              : Store.state.assistBusy ? "AI 프롬프트 작성이 끝난 뒤 생성해 주세요." : "앞선 제출을 처리하는 중입니다"
       );
       return;
     }
@@ -4684,6 +4787,33 @@ window.DPV2Inspector = (() => {
           }
         }
 
+        // #C18-5: 앞선 409 충돌로 확인이 필요한 미저장 원문이 남아 있으면 새 레퍼런스 기준으로 몰래 저장되지 않게 즉시 중단한다
+        const checkRawConfirmPending = () => {
+          const rawConfirmPending = targets.filter((p) => p.meta.rawNeedsConfirm);
+          if (!rawConfirmPending.length) return false;
+          const first = rawConfirmPending[0];
+          if (Store.state.primaryId === first.id && Store.state.selectedIds.size === 1) {
+            const det = $("raw-prompt-details");
+            if (det) det.open = true;
+          }
+          Store.toast(`${first.name}: 레퍼런스가 바뀐 뒤 원문 프롬프트 확인이 필요합니다 — 그 영역을 골라 그림 번호를 확인하고 [저장]해 주세요.`, "err");
+          return true;
+        };
+        const saveDirtyTargets = async () => {
+          for (const p of targets) {
+            if ((p.meta.dirtySpec || p.meta.rawDirty) && !p.meta.needsApplyForSpec) {
+              try {
+                await Store.savePatchSpec(p, { includeRaw: p.meta.rawDirty });
+              } catch (err) {
+                const msg = (err && (err.userMessage || err.message)) || "저장 실패";
+                Store.toast(err && err.staleRaw ? `${p.name}: ${msg}` : `${p.name} 지시문 저장 실패: ${msg}`, "err");
+                return false;
+              }
+            }
+          }
+          return true;
+        };
+
         const hasPendingNewWithEdits = targets.some((p) => p.meta.needsApplyForSpec && (
           p.meta.dirtySpec || p.meta.rawDirty
           || !!(p.meta.user_instruction_ko || "").trim()
@@ -4691,6 +4821,11 @@ window.DPV2Inspector = (() => {
           || !p.meta.aiAuto
         ));
         if (hasPendingNewWithEdits) {
+          // BL-59 (시나리오 E): 새 영역 선행 무료 반영이 매니페스트 roles·seen 을 바꾸기 전에
+          // 기존 영역(!needsApplyForSpec)의 미저장 지시문·원문을 먼저 편집 기준 seen 으로 저장해
+          // 다른 창 변경은 409 로 차단하고 같은 창 변경은 거짓 409 없이 200 으로 통과시킨다.
+          if (checkRawConfirmPending()) return;
+          if (!(await saveDirtyTargets())) return;
           const ap = await runGuardedFreeApply(Store.state.root, {
             statusToast: "새 영역을 먼저 반영한 뒤 지시문을 저장합니다 (무료 반영)…",
           });
@@ -4699,30 +4834,10 @@ window.DPV2Inspector = (() => {
           if (!(await reloadTargetSpecs(targets))) return;
         }
 
-        // #C18-5: 앞선 409 충돌로 확인이 필요한 미저장 원문이 남아 있으면 새 레퍼런스 기준으로 몰래 저장되지 않게 즉시 중단한다
-        const rawConfirmPending = targets.filter((p) => p.meta.rawNeedsConfirm);
-        if (rawConfirmPending.length) {
-          const first = rawConfirmPending[0];
-          if (Store.state.primaryId === first.id && Store.state.selectedIds.size === 1) {
-            const det = $("raw-prompt-details");
-            if (det) det.open = true;
-          }
-          Store.toast(`${first.name}: 레퍼런스가 바뀐 뒤 원문 프롬프트 확인이 필요합니다 — 그 영역을 골라 그림 번호를 확인하고 [저장]해 주세요.`, "err");
-          return;
-        }
+        if (checkRawConfirmPending()) return;
 
-        // 미저장 변경이 있는 모든 대상 패치를 서버에 저장 (직접 입력 포함)
-        for (const p of targets) {
-          if ((p.meta.dirtySpec || p.meta.rawDirty) && !p.meta.needsApplyForSpec) {
-            try {
-              await Store.savePatchSpec(p, { includeRaw: p.meta.rawDirty });
-            } catch (err) {
-              const msg = (err && (err.userMessage || err.message)) || "저장 실패";
-              Store.toast(err && err.staleRaw ? `${p.name}: ${msg}` : `${p.name} 지시문 저장 실패: ${msg}`, "err");
-              return;
-            }
-          }
-        }
+        // 미저장 변경이 있는 모든 대상 패치(방금 반영된 새 영역 포함)를 서버에 저장 (직접 입력 포함)
+        if (!(await saveDirtyTargets())) return;
       }
 
       // #C09-2: 출처가 "manual" 인 직접 입력 글은 레퍼런스 변경 등으로 blocked 가 되어도 AI 작성으로 덮어쓰지 않는다
@@ -5204,26 +5319,67 @@ window.DPV2Inspector = (() => {
     });
 
     const instEl = $("inp-instruction");
-    if (instEl) instEl.addEventListener("input", (e) => {
-      if (Store.state.runFlowBusy || Store.state.assistBusy) return;
-      const p = Store.primaryPatch();
-      if (!p) return;
-      p.meta.user_instruction_ko = e.target.value;
-      Store.markFieldDirty(p.meta, "instruction");
-      const fb = $("fb-instruction");
-      if (fb && document.activeElement !== fb) fb.value = e.target.value;
-      const sel = Store.selectedPatches();
-      renderRefLimitBanner(p, sel, sel.length > 1);
-    });
+    if (instEl) {
+      instEl.addEventListener("focus", () => {
+        const p = Store.primaryPatch();
+        if (p && p.meta) {
+          focusedInstPatchId = p.id;
+          if (typeof Store.captureFieldFocusSeen === "function") Store.captureFieldFocusSeen(p.meta, "instruction");
+        }
+      });
+      instEl.addEventListener("blur", () => {
+        const target = (focusedInstPatchId && Store.getPatch(focusedInstPatchId)) || Store.primaryPatch();
+        focusedInstPatchId = null;
+        if (target && target.meta) {
+          if (typeof Store.releaseFieldFocusSeen === "function") Store.releaseFieldFocusSeen(target.meta, "instruction");
+          const dirtyInst = !!((target.meta.dirtyFields && target.meta.dirtyFields.instruction)
+            || (target.meta.dirtySpec && (!target.meta.dirtyFields || (!target.meta.dirtyFields.purpose && !target.meta.dirtyFields.aiAuto))));
+          if (!dirtyInst && target.id === Store.state.primaryId) {
+            instEl.value = target.meta.user_instruction_ko || "";
+          }
+        }
+      });
+      instEl.addEventListener("input", (e) => {
+        if (Store.state.runFlowBusy || Store.state.assistBusy) return;
+        const p = Store.primaryPatch();
+        if (!p) return;
+        p.meta.user_instruction_ko = e.target.value;
+        Store.markFieldDirty(p.meta, "instruction");
+        const fb = $("fb-instruction");
+        if (fb && document.activeElement !== fb) fb.value = e.target.value;
+        const sel = Store.selectedPatches();
+        renderRefLimitBanner(p, sel, sel.length > 1);
+      });
+    }
 
     const rawEl = $("inp-raw-prompt");
-    if (rawEl) rawEl.addEventListener("input", (e) => {
-      if (Store.state.runFlowBusy || Store.state.assistBusy) return;
-      const p = Store.primaryPatch();
-      if (!p) return;
-      p.meta.body_en = e.target.value;
-      Store.markFieldDirty(p.meta, "raw");
-    });
+    if (rawEl) {
+      rawEl.addEventListener("focus", () => {
+        const p = Store.primaryPatch();
+        if (p && p.meta) {
+          focusedRawPatchId = p.id;
+          if (typeof Store.captureFieldFocusSeen === "function") Store.captureFieldFocusSeen(p.meta, "raw");
+        }
+      });
+      rawEl.addEventListener("blur", () => {
+        const target = (focusedRawPatchId && Store.getPatch(focusedRawPatchId)) || Store.primaryPatch();
+        focusedRawPatchId = null;
+        if (target && target.meta) {
+          if (typeof Store.releaseFieldFocusSeen === "function") Store.releaseFieldFocusSeen(target.meta, "raw");
+          const dirtyRaw = !!((target.meta.dirtyFields && target.meta.dirtyFields.raw) || target.meta.rawDirty);
+          if (!dirtyRaw && target.id === Store.state.primaryId) {
+            rawEl.value = target.meta.body_en || "";
+          }
+        }
+      });
+      rawEl.addEventListener("input", (e) => {
+        if (Store.state.runFlowBusy || Store.state.assistBusy) return;
+        const p = Store.primaryPatch();
+        if (!p) return;
+        p.meta.body_en = e.target.value;
+        Store.markFieldDirty(p.meta, "raw");
+      });
+    }
 
     const btnSaveSpec = $("btn-save-spec");
     if (btnSaveSpec) btnSaveSpec.addEventListener("click", async () => {
@@ -5347,7 +5503,7 @@ window.DPV2Inspector = (() => {
 
     const btnAiDraft = $("btn-ai-draft");
     if (btnAiDraft) btnAiDraft.addEventListener("click", () => {
-      if (Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy) return;
+      if (Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy || getStyleBusyInfo().busy) return;
       runAssistForSelection();
     });
 
@@ -5385,19 +5541,45 @@ window.DPV2Inspector = (() => {
       triggerExtractProjectStyle((selEl && selEl.value) || styleEditor.selectedRef, { force: true });
     });
     const inpPsEn = $("inp-ps-note-en");
-    if (inpPsEn) inpPsEn.addEventListener("input", (e) => {
-      beginStyleDraftEdit("en", e.target.value);
-      const cntEl = $("ps-char-count");
-      if (cntEl) {
-        const len = e.target.value.length;
-        cntEl.textContent = `${len}/240`;
-        cntEl.classList.toggle("over", len > 240);
-      }
-    });
+    if (inpPsEn) {
+      inpPsEn.addEventListener("focus", () => captureStyleFocusSeen());
+      inpPsEn.addEventListener("blur", () => {
+        if (!styleEditor.dirty) {
+          styleEditor.focusBaseSeen = null;
+          const ps = Store.state.projectStyle || {};
+          inpPsEn.value = ps.style_note_en || "";
+          const cntEl = $("ps-char-count");
+          if (cntEl) {
+            const len = inpPsEn.value.length;
+            cntEl.textContent = `${len}/240`;
+            cntEl.classList.toggle("over", len > 240);
+          }
+        }
+      });
+      inpPsEn.addEventListener("input", (e) => {
+        beginStyleDraftEdit("en", e.target.value);
+        const cntEl = $("ps-char-count");
+        if (cntEl) {
+          const len = e.target.value.length;
+          cntEl.textContent = `${len}/240`;
+          cntEl.classList.toggle("over", len > 240);
+        }
+      });
+    }
     const inpPsKo = $("inp-ps-summary-ko");
-    if (inpPsKo) inpPsKo.addEventListener("input", (e) => {
-      beginStyleDraftEdit("ko", e.target.value);
-    });
+    if (inpPsKo) {
+      inpPsKo.addEventListener("focus", () => captureStyleFocusSeen());
+      inpPsKo.addEventListener("blur", () => {
+        if (!styleEditor.dirty) {
+          styleEditor.focusBaseSeen = null;
+          const ps = Store.state.projectStyle || {};
+          inpPsKo.value = ps.summary_ko || "";
+        }
+      });
+      inpPsKo.addEventListener("input", (e) => {
+        beginStyleDraftEdit("ko", e.target.value);
+      });
+    }
     const btnPsSave = $("btn-ps-save");
     if (btnPsSave) btnPsSave.addEventListener("click", () => saveStyleFromEditor());
     const btnPsClear = $("btn-ps-clear");
@@ -5407,6 +5589,7 @@ window.DPV2Inspector = (() => {
       const ps = Store.state.projectStyle || {};
       styleEditor.dirty = false;
       styleEditor.editBaseSeen = null;
+      styleEditor.focusBaseSeen = null;
       styleEditor.staleConflict = false;
       styleEditor.draftEn = ps.style_note_en || "";
       styleEditor.draftKo = ps.summary_ko || "";
@@ -6184,7 +6367,7 @@ window.DPV2Inspector = (() => {
     });
     const btnApplyFree = $("btn-apply-free");
     if (btnApplyFree) btnApplyFree.addEventListener("click", async () => {
-      if (Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy) return;
+      if (Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy || getStyleBusyInfo().busy) return;
       const ap = await runGuardedFreeApply(Store.state.root, {
         statusToast: "무료 반영 작업을 실행 중입니다…",
       });
@@ -6263,6 +6446,19 @@ window.DPV2Inspector = (() => {
         const isMulti = selList.length > 1;
         const specLocked = !!(Store.state.runFlowBusy || Store.state.assistBusy);
         renderPatchStyleRow(patch, selList, isMulti, specLocked);
+        // BL-60 ①: 화풍 추출·저장 시작/종료(emit("style")) 시 하단 생성 버튼·AI 작성 버튼·실패 재시도 버튼 잠금 상태를 즉시 동기화한다
+        renderRunDock();
+        const aiDraftBtn = $("btn-ai-draft");
+        if (aiDraftBtn) {
+          aiDraftBtn.disabled = specLocked || !!Store.state.cropGenBusy || !!Store.state.pipelineSettingsBusy || !!Store.state.freeApplyBusy || styleBusy;
+        }
+        const btnRetry = $("btn-retry-failed");
+        if (btnRetry) {
+          const lock = getRunRetryLockReason();
+          const hasFailures = selList.some((p) => Array.isArray(p.failures) && p.failures.some((x) => x && typeof x === "object"));
+          btnRetry.disabled = lock.locked || !hasFailures;
+          if (lock.locked) btnRetry.title = lock.msg;
+        }
       } else if (reason === "filters") {
         // 캔버스 회전 손잡이 등으로 후보정 값이 바뀔 때 포커스를 깨지 않고 숫자 입력만 동기화한다
         const p = Store.primaryPatch();

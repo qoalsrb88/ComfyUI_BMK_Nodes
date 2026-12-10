@@ -483,6 +483,10 @@ window.DPV2Store = (() => {
         dirtyFields: { purpose: false, instruction: false, aiAuto: false, raw: false },
         editBaseSeen: null,
         instEditBaseSeen: null,
+        instFocusBaseSeen: null,
+        rawFocusBaseSeen: null,
+        _lastServerSpecSig: null,
+        _selfShiftPreSeen: null,
         forgeCalls: 0,
         cached: false,
         modelOverride: "", // "" = 프로젝트 기본 모델 상속
@@ -712,6 +716,68 @@ window.DPV2Store = (() => {
     m.lastAssistErrorSig = null;
   }
 
+  // BL-59: 서버 _token ("<spec_fp>.<12hex>") 에서 스펙 파일 지문 앞부분을 추출한다.
+  // 같은 창이 레퍼런스 쓰기·무료 반영을 수행한 뒤 재조회할 때 다른 창이 스펙 파일을 바꿨는지 판별하는 데 사용한다.
+  function extractSpecFileFp(seenStr) {
+    if (typeof seenStr !== "string" || !seenStr) return null;
+    const match = /^(.+)\.([0-9a-f]{12})$/.exec(seenStr);
+    return match ? match[1] : null;
+  }
+
+  function computeServerSpecSig(res) {
+    if (!res || typeof res !== "object") return null;
+    if (res.v2 === null) return "__null__";
+    if (res.v2 && typeof res.v2 === "object") {
+      const pr = (res.v2.prompt && typeof res.v2.prompt === "object") ? res.v2.prompt : null;
+      return JSON.stringify([
+        res.v2.purpose || "correct",
+        typeof res.v2.user_instruction_ko === "string" ? res.v2.user_instruction_ko : "",
+        typeof res.v2.ai_auto === "boolean" ? res.v2.ai_auto : true,
+        res.v2.use_project_style !== false,
+        pr ? (pr.body_en || "") : "",
+      ]);
+    }
+    return null;
+  }
+
+  // BL-60 ②: 입력 칸 포커스 시점(화면에 실제로 보고 있던 판)의 seen 을 고정해
+  // 포커스 중 폴링으로 서버 값이 바뀐 뒤 첫 입력에서 최신 seen 으로 무확인 덮어쓰는 일을 차단한다.
+  function captureFieldFocusSeen(meta, field) {
+    if (!meta || typeof meta !== "object") return;
+    if (field === "instruction") {
+      const dirtyInst = !!(meta.dirtyFields && meta.dirtyFields.instruction);
+      if (meta.instEditBaseSeen || dirtyInst || meta.instFocusBaseSeen) return;
+      const cand = (meta.specLoaded && typeof meta.seen === "string" && meta.seen)
+        ? meta.seen
+        : ((typeof meta.lastSpecSeen === "string" && meta.lastSpecSeen) ? meta.lastSpecSeen : null);
+      if (cand) meta.instFocusBaseSeen = cand;
+    } else if (field === "raw") {
+      const dirtyRaw = !!((meta.dirtyFields && meta.dirtyFields.raw) || meta.rawDirty);
+      if (meta.editBaseSeen || dirtyRaw || meta.rawFocusBaseSeen) return;
+      if (meta.specLoaded && typeof meta.seen === "string" && meta.seen && meta.seen !== "null") {
+        meta.rawFocusBaseSeen = meta.seen;
+      }
+    }
+  }
+
+  function releaseFieldFocusSeen(meta, field) {
+    if (!meta || typeof meta !== "object") return;
+    if (field === "instruction") {
+      meta.instFocusBaseSeen = null;
+    } else if (field === "raw") {
+      meta.rawFocusBaseSeen = null;
+    }
+  }
+
+  function clearAllFocusSeen(exceptCropId = null) {
+    for (const [cid, m] of state.patchMeta.entries()) {
+      if (exceptCropId && cid === exceptCropId) continue;
+      if (!m) continue;
+      m.instFocusBaseSeen = null;
+      m.rawFocusBaseSeen = null;
+    }
+  }
+
   function markFieldDirty(meta, field) {
     if (!meta) return;
     if (!meta.dirtyFields) {
@@ -720,18 +786,25 @@ window.DPV2Store = (() => {
     if (!meta._dirtyVer || typeof meta._dirtyVer !== "object") {
       meta._dirtyVer = { purpose: 0, instruction: 0, aiAuto: 0, raw: 0 };
     }
-    // #C11-2: 원문 편집 시작 시점의 seen 스냅샷을 기억해 두 창 간 레퍼런스 변경 충돌을 서버 409로 안전하게 감지한다
-    if (field === "raw" && !meta.editBaseSeen && meta.specLoaded && meta.seen && meta.seen !== "null") {
-      meta.editBaseSeen = meta.seen;
+    // #C11-2 · BL-60 ②: 원문 편집(또는 포커스) 시작 시점의 seen 스냅샷을 기억해 두 창 간 레퍼런스 변경 충돌을 서버 409로 안전하게 감지한다
+    const rawBaseCandidate = (typeof meta.rawFocusBaseSeen === "string" && meta.rawFocusBaseSeen)
+      ? meta.rawFocusBaseSeen
+      : ((meta.specLoaded && meta.seen && meta.seen !== "null") ? meta.seen : null);
+    if (field === "raw" && !meta.editBaseSeen && rawBaseCandidate) {
+      meta.editBaseSeen = rawBaseCandidate;
     }
-    // BL-57 ① · Codex #4: 한국어 지시문 편집 시작 시점의 seen 스냅샷을 기억해 폴링 invalidateAllSpecs · 선행 반영 재조회 뒤
+    if (field === "raw") meta.rawFocusBaseSeen = null;
+    // BL-57 ① · Codex #4 · BL-60 ②: 한국어 지시문 포커스/편집 시작 시점의 seen 스냅샷을 기억해 폴링 invalidateAllSpecs · 선행 반영 재조회 뒤
     // 다른 창이 저장한 지시문을 409 없이 덮어쓰는 일을 차단한다 (스펙 무효화 직후 specLoaded=false 구간에도 lastSpecSeen 사용)
-    const instBaseCandidate = (meta.specLoaded && typeof meta.seen === "string" && meta.seen)
-      ? meta.seen
-      : ((typeof meta.lastSpecSeen === "string" && meta.lastSpecSeen) ? meta.lastSpecSeen : null);
+    const instBaseCandidate = (typeof meta.instFocusBaseSeen === "string" && meta.instFocusBaseSeen)
+      ? meta.instFocusBaseSeen
+      : ((meta.specLoaded && typeof meta.seen === "string" && meta.seen)
+        ? meta.seen
+        : ((typeof meta.lastSpecSeen === "string" && meta.lastSpecSeen) ? meta.lastSpecSeen : null));
     if (field === "instruction" && !meta.instEditBaseSeen && instBaseCandidate) {
       meta.instEditBaseSeen = instBaseCandidate;
     }
+    if (field === "instruction") meta.instFocusBaseSeen = null;
     const hadAssistErr = !!meta.lastAssistError;
     if (hadAssistErr) {
       // BL-45 (#C76): 지시문·목적·AI 자동·원문 중 어느 칸이라도 고치면 이전 AI 작성 실패 문구를 지운다
@@ -776,10 +849,13 @@ window.DPV2Store = (() => {
     const sentAiAuto = fromSave && (!sentFields || sentFields.has("aiAuto"));
     const sentRaw = fromSave && includedRaw;
 
-    // #C11-2 · #C18-2 · BL-57 ① · Codex #5: 미저장 원문(rawDirty) · 미저장 지시문(dirtyInstruction) 편집 중에는
+    // #C11-2 · #C18-2 · BL-57 ① · Codex #5 · BL-59: 미저장 원문(rawDirty) · 미저장 지시문(dirtyInstruction) 편집 중에는
     // 편집 시작 시점의 seen(editBaseSeen · instEditBaseSeen)을 보존해 다른 창의 변경을 409 로 감지한다.
-    // 단 자기 저장이 그 기준 seen 과 같은 값으로 통과했다면(응답 대기 중 추가 입력으로 dirty 가 남아 있더라도)
-    // 다른 창 변경이 없음이 서버에서 검증된 것이므로 기준 seen 만 성공 응답 판으로 전진한다.
+    // 단 (1) 자기 저장이 그 기준 seen 과 같은 값으로 통과했거나,
+    //    (2) 이 창 자신이 수행한 레퍼런스 쓰기·무료 반영 직후 재조회(m._selfShiftPreSeen 일치 + refs_rev 일치 + 스펙 파일 지문/내용 불변)라면
+    //        다른 창 변경이 없음이 검증된 것이므로 지시문 기준 seen 만 새 판으로 안전 전진한다(원문 editBaseSeen 은 그림 번호 확인을 위해 유지).
+    const incomingSpecSig = computeServerSpecSig(res);
+    let selfShiftedInstSeen = false;
     if ("seen" in res) {
       const incomingSeen = res.seen ?? "null";
       if (fromSave) {
@@ -789,10 +865,49 @@ window.DPV2Store = (() => {
         if (m.instEditBaseSeen && seenSent && seenSent === m.instEditBaseSeen) {
           m.instEditBaseSeen = incomingSeen;
         }
+        m._selfShiftPreSeen = null;
         m.seen = incomingSeen;
-      } else if (!wasLoaded || !dirtyRaw || !m.editBaseSeen) {
-        m.seen = incomingSeen;
+      } else {
+        if (typeof m._selfShiftPreSeen === "string" && m._selfShiftPreSeen && selfShiftVerified) {
+          const pre = m._selfShiftPreSeen;
+          const actualRefsRev = (state.R && typeof state.R.rev === "number")
+            ? state.R.rev
+            : (state.S && typeof state.S.refs_rev === "number" ? state.S.refs_rev : null);
+          const refsRevOk = pendingSelfShiftExpectedRefsRev === null
+            || actualRefsRev === null
+            || actualRefsRev === pendingSelfShiftExpectedRefsRev;
+          const preFp = extractSpecFileFp(pre);
+          const nextFp = extractSpecFileFp(incomingSeen);
+          const specFileUnchanged = (preFp !== null && nextFp !== null)
+            ? (preFp === nextFp)
+            : (m._lastServerSpecSig !== null && incomingSpecSig !== null && m._lastServerSpecSig === incomingSpecSig);
+          if (refsRevOk && specFileUnchanged) {
+            if (m.instEditBaseSeen && m.instEditBaseSeen === pre) {
+              m.instEditBaseSeen = incomingSeen;
+              selfShiftedInstSeen = true;
+            }
+            if (m.instFocusBaseSeen && m.instFocusBaseSeen === pre) {
+              m.instFocusBaseSeen = incomingSeen;
+              selfShiftedInstSeen = true;
+            }
+            if (m.lastSpecSeen && m.lastSpecSeen === pre) {
+              m.lastSpecSeen = incomingSeen;
+            }
+            if (incomingSeen !== pre) {
+              m._selfShiftPreSeen = activeRefWritePromises.size > 0 ? incomingSeen : null;
+            }
+          } else {
+            // 다른 창이 스펙 파일이나 레퍼런스를 변경함 — 기준 seen 전진 거부(409 보호 유지)
+            m._selfShiftPreSeen = null;
+          }
+        }
+        if (!wasLoaded || !dirtyRaw || !m.editBaseSeen) {
+          m.seen = incomingSeen;
+        }
       }
+    }
+    if (incomingSpecSig !== null) {
+      m._lastServerSpecSig = incomingSpecSig;
     }
     if ("crop_sig" in res) m.crop_sig = res.crop_sig ?? "";
     if ("state" in res) m.specState = res.state || "template";
@@ -845,12 +960,14 @@ window.DPV2Store = (() => {
     const canOverwriteAiAuto = (directValues && sentAiAuto) ? aiAutoSameAsSent : (!dirtyAiAuto || aiAutoSameAsSent);
     const canOverwriteRaw = (directValues && sentRaw) ? rawSameAsSent : (!dirtyRaw || rawSameAsSent);
 
-    // Codex #4: 화면 지시문이 서버 판으로 갱신되거나 자기 저장이 기준 판에서 통과했을 때 마지막 표시 판(lastSpecSeen)을 갱신한다
+    // Codex #4 · BL-59: 화면 지시문이 서버 판으로 갱신되거나 자기 저장·자기 레퍼런스/반영 shift 가 검증 통과했을 때 마지막 표시 판(lastSpecSeen)을 갱신한다
     if ("seen" in res) {
       const incomingSeen = res.seen ?? "null";
       if (canOverwriteInst) {
         m.lastSpecSeen = incomingSeen;
       } else if (fromSave && seenSent && m.lastSpecSeen && seenSent === m.lastSpecSeen) {
+        m.lastSpecSeen = incomingSeen;
+      } else if (selfShiftedInstSeen) {
         m.lastSpecSeen = incomingSeen;
       }
     }
@@ -894,6 +1011,7 @@ window.DPV2Store = (() => {
     if (instSameAsSent) {
       df.instruction = false;
       m.instEditBaseSeen = null;
+      m.instFocusBaseSeen = null;
     } else if (!fromSave && !dirtyInstruction) {
       m.instEditBaseSeen = null;
     }
@@ -901,6 +1019,7 @@ window.DPV2Store = (() => {
     if (rawSameAsSent) {
       df.raw = false;
       m.editBaseSeen = null;
+      m.rawFocusBaseSeen = null;
       if (!m.rawNeedsConfirm || opts.confirmStaleRaw) {
         m.rawNeedsConfirm = false;
       }
@@ -1098,14 +1217,37 @@ window.DPV2Store = (() => {
       if (err && err.status === 409 && err.data && err.data.reason === "stale") {
         const hadRawConflict = !!(includeRaw || m.rawDirty);
         const hadInstConflict = !!(useInstBase || (wantInst && instIsDirty));
-        // Codex #2: 지시문/원문을 보내지 않은 부분 저장(화풍 토글·목적·AI 자동 등)의 409 에서는
-        // 미저장 지시문/원문의 기준 seen 을 지우지 않아 뒤이은 저장이 다른 창 저장분을 409 없이 덮는 틈새를 차단한다
+        const prevRawBase = m.editBaseSeen;
+        const prevInstBase = m.instEditBaseSeen;
+        m._selfShiftPreSeen = null;
+        // Codex #2 · BL-60 ④:
+        // - 지시문/원문을 보내지 않은 부분 저장(화풍 토글·목적·AI 자동 등)의 409 에서는 미저장 지시문/원문의 기준 seen 을 건드리지 않는다.
+        // - 지시문(또는 원문) 저장이 409 충돌한 경우 기준 seen 을 비우지 않고, 재조회한 서버 최신 판으로 안전하게 재고정해
+        //   두 번째 타 창 변경도 409 로 차단한다(재조회 실패 시 기존 기준 seen 유지).
         if (includeRaw) m.editBaseSeen = null;
-        if (hadInstConflict) m.instEditBaseSeen = null;
         if (hadRawConflict) {
           m.rawNeedsConfirm = true;
         }
         await loadSpec(patch.id, true);
+        const reloadedOk = !!(m._lastLoadOk && m.specLoaded && typeof m.seen === "string" && m.seen);
+        if (includeRaw) {
+          if (reloadedOk) {
+            m.editBaseSeen = (m.rawDirty && m.seen !== "null") ? m.seen : null;
+          } else {
+            m.editBaseSeen = prevRawBase;
+          }
+        }
+        if (hadInstConflict) {
+          if (reloadedOk) {
+            const stillDirtyInst = !!(
+              (m.dirtyFields && m.dirtyFields.instruction)
+              || (m.dirtySpec && (!m.dirtyFields || (!m.dirtyFields.purpose && !m.dirtyFields.aiAuto)))
+            );
+            m.instEditBaseSeen = stillDirtyInst ? m.seen : null;
+          } else {
+            m.instEditBaseSeen = prevInstBase;
+          }
+        }
         // #C15-4 · #C18-5: 원문 전송 중 409(stale) 가 나면 충돌한 영역을 단일 선택 중일 때만 원문 칸을 펼치고 확인을 안내한다
         if (includeRaw) {
           if (state.primaryId === patch.id && state.selectedIds.size === 1) {
@@ -1602,6 +1744,7 @@ window.DPV2Store = (() => {
   }
 
   function clearSelection() {
+    clearAllFocusSeen(null);
     state.primaryId = null;
     state.selectedIds.clear();
     state.initialSelectionDone = true;
@@ -1639,6 +1782,7 @@ window.DPV2Store = (() => {
         const [lo, hi] = a <= b ? [a, b] : [b, a];
         if (!opts.ctrl) state.selectedIds.clear();
         for (let i = lo; i <= hi; i++) state.selectedIds.add(list[i].id);
+        if (state.primaryId !== id) clearAllFocusSeen(id);
         state.primaryId = id;
         syncMaskWithActiveCandidate();
         emit("selection");
@@ -1652,10 +1796,13 @@ window.DPV2Store = (() => {
       if (state.selectedIds.has(id)) {
         state.selectedIds.delete(id);
         if (state.primaryId === id) {
-          state.primaryId = state.selectedIds.size ? [...state.selectedIds][0] : null;
+          const nextPrimary = state.selectedIds.size ? [...state.selectedIds][0] : null;
+          clearAllFocusSeen(nextPrimary);
+          state.primaryId = nextPrimary;
         }
       } else {
         state.selectedIds.add(id);
+        if (state.primaryId !== id) clearAllFocusSeen(id);
         state.primaryId = id;
       }
       state.lastClickedId = id;
@@ -1666,6 +1813,7 @@ window.DPV2Store = (() => {
       }
       return;
     }
+    if (state.primaryId !== id) clearAllFocusSeen(id);
     state.selectedIds = new Set([id]);
     state.primaryId = id;
     state.lastClickedId = id;
@@ -1893,6 +2041,84 @@ window.DPV2Store = (() => {
   let refsLoadedOnce = false;
   const activeRefWritePromises = new Set();
   const pendingRefRefreshPromises = new Set();
+  let pendingSelfShiftExpectedRefsRev = null;
+  let selfShiftVerified = false;
+
+  // BL-59: 이 창 자신이 레퍼런스 쓰기 또는 무료 반영을 시작하기 직전 각 영역의 기준 seen 스냅샷을 기록한다.
+  // 쓰기 직전에 이미 다른 창 변경으로 불일치가 난 영역(instEditBaseSeen !== preSeen)은 절대 전진 대상에 넣지 않는다.
+  function beginSelfSpecShift(cropIds = null) {
+    selfShiftVerified = false;
+    const ids = Array.isArray(cropIds)
+      ? cropIds.filter((cid) => typeof cid === "string" && cid)
+      : [...state.patchMeta.keys()];
+    for (const cid of ids) {
+      const m = state.patchMeta.get(cid);
+      if (!m) continue;
+      const preSeen = (m.specLoaded && typeof m.seen === "string" && m.seen)
+        ? m.seen
+        : ((typeof m.lastSpecSeen === "string" && m.lastSpecSeen) ? m.lastSpecSeen : null);
+      if (!preSeen) continue;
+      if (m.instEditBaseSeen && m.instEditBaseSeen !== preSeen && m.instEditBaseSeen !== m._selfShiftPreSeen) {
+        continue;
+      }
+      if (m.instFocusBaseSeen && m.instFocusBaseSeen !== preSeen && m.instFocusBaseSeen !== m._selfShiftPreSeen) {
+        continue;
+      }
+      if (!m._selfShiftPreSeen) {
+        m._selfShiftPreSeen = preSeen;
+      }
+    }
+  }
+
+  function clearSelfSpecShift(cropIds = null) {
+    if (Array.isArray(cropIds)) {
+      for (const cid of cropIds) {
+        const m = state.patchMeta.get(cid);
+        if (m) m._selfShiftPreSeen = null;
+      }
+      return;
+    }
+    selfShiftVerified = false;
+    for (const m of state.patchMeta.values()) {
+      if (m) m._selfShiftPreSeen = null;
+    }
+  }
+
+  function setSelfShiftExpectedRefsRev(rev) {
+    pendingSelfShiftExpectedRefsRev = (typeof rev === "number") ? rev : null;
+    selfShiftVerified = false;
+  }
+
+  async function syncSelfShiftedSpecs(opts = {}) {
+    const expectedRefsRev = (opts && typeof opts.expectedRefsRev === "number") ? opts.expectedRefsRev : null;
+    const cropIds = (opts && Array.isArray(opts.cropIds)) ? opts.cropIds : null;
+    const actualRefsRev = (state.R && typeof state.R.rev === "number")
+      ? state.R.rev
+      : (state.S && typeof state.S.refs_rev === "number" ? state.S.refs_rev : null);
+    if (expectedRefsRev !== null && actualRefsRev !== null && actualRefsRev !== expectedRefsRev) {
+      clearSelfSpecShift();
+      return false;
+    }
+    selfShiftVerified = true;
+    if (!state.root || !Api.can("v2_spec_edit")) return true;
+    const appliedIds = new Set(
+      (state.S && Array.isArray(state.S.crops)) ? state.S.crops.map((c) => c.id) : []
+    );
+    const ids = cropIds ? cropIds : [...state.patchMeta.keys()];
+    const toLoad = [];
+    for (const cid of ids) {
+      const m = state.patchMeta.get(cid);
+      if (!m || !m._selfShiftPreSeen || m.needsApplyForSpec) continue;
+      if (appliedIds.size && !appliedIds.has(cid)) continue;
+      const hasInstAnchor = !!((m.dirtyFields && m.dirtyFields.instruction) || m.instEditBaseSeen || m.instFocusBaseSeen);
+      if (!hasInstAnchor) continue;
+      toLoad.push(cid);
+    }
+    if (toLoad.length) {
+      await Promise.allSettled(toLoad.map((cid) => loadSpec(cid, true)));
+    }
+    return true;
+  }
 
   function setVaultRoleFilter(role) {
     const valid = role === "design" || role === "style" || role === "pose_guide" ? role : "all";
@@ -2081,6 +2307,9 @@ window.DPV2Store = (() => {
     const startEpoch = refsWriteEpoch + 1;
     refsWriteEpoch = startEpoch;
     refsDirtyAfterWrite = true;
+    if (opts && ("cropIds" in opts)) {
+      beginSelfSpecShift(opts.cropIds);
+    }
     const isNoWrite = typeof opts.isNoWrite === "function" ? opts.isNoWrite : null;
     let wrote = true;
     const p = Promise.resolve(promise).then((val) => {
@@ -2095,6 +2324,7 @@ window.DPV2Store = (() => {
       } else if (!prevDirty && activeRefWritePromises.size === 0 && pendingRefRefreshPromises.size === 0 && refsWriteEpoch === startEpoch) {
         // BL-57 ②: 실제 서버 쓰기 없이 취소/중단된 경우 이 작업이 새로 세운 refsDirtyAfterWrite 만 복원해 @참조N 칩 잠금 잔류를 차단한다
         refsDirtyAfterWrite = false;
+        clearSelfSpecShift();
       }
       syncRefWriteBusy();
     });
@@ -2138,12 +2368,34 @@ window.DPV2Store = (() => {
     return (await loadRefsDetailed(force)).ok;
   }
 
-  function refreshAfterRefWrite() {
+  function refreshAfterRefWrite(opts = {}) {
     refsWriteEpoch += 1;
     refsDirtyAfterWrite = true;
-    // Codex #6: 후속 /refs 재조회로 최신 rev 를 받기 전까지 refWriteBusy 를 유지해 연타 시 낡은 rev 409 를 방지한다
-    const p = refreshAll(true).finally(() => {
+    const hasExpected = !!(opts && typeof opts.expectedRefsRev === "number");
+    const expectedRefsRev = hasExpected ? opts.expectedRefsRev : null;
+    const cropIds = (opts && Array.isArray(opts.cropIds)) ? opts.cropIds : null;
+    selfShiftVerified = false;
+    if (hasExpected) {
+      pendingSelfShiftExpectedRefsRev = expectedRefsRev;
+    } else if (opts && opts.allowSelfShift !== true) {
+      // 외부 모달(Forge 가져오기) · 실패 복구 등 이 창 단일 쓰기 rev 가 확정되지 않은 재조회는 기준 seen 을 전진시키지 않는다
+      pendingSelfShiftExpectedRefsRev = null;
+      clearSelfSpecShift();
+    }
+    // Codex #6 · BL-59: 후속 /refs 재조회로 최신 rev 를 받기 전까지 refWriteBusy 를 유지해 연타 시 낡은 rev 409 를 방지하고,
+    // 이 창 쓰기 직후 미저장 지시문 영역의 스펙을 동기화한 뒤 _selfShiftPreSeen 수명을 즉시 종료한다.
+    const p = (async () => {
+      const ok = await refreshAll(true);
+      if (hasExpected || (opts && opts.allowSelfShift === true)) {
+        await syncSelfShiftedSpecs({ expectedRefsRev, cropIds });
+      }
+      return ok;
+    })().finally(() => {
       pendingRefRefreshPromises.delete(p);
+      if (activeRefWritePromises.size === 0 && pendingRefRefreshPromises.size === 0) {
+        pendingSelfShiftExpectedRefsRev = null;
+        clearSelfSpecShift();
+      }
       syncRefWriteBusy();
     });
     pendingRefRefreshPromises.add(p);
@@ -2835,6 +3087,9 @@ window.DPV2Store = (() => {
         state.plan = null;
         state.P = null;
         state.progress = null;
+        pendingSelfShiftExpectedRefsRev = null;
+        clearSelfSpecShift();
+        clearAllFocusSeen(null);
         resetProjectStyle();
       }
     }
@@ -2961,6 +3216,11 @@ window.DPV2Store = (() => {
     styleWriteEpoch += 1;
     styleLoadSeq += 1;
     Object.assign(state.projectStyle, defaultProjectStyle());
+  }
+
+  function isProjectStyleBusy() {
+    const ps = state.projectStyle;
+    return !!(ps && (ps.saving || ps.describing));
   }
 
   function applyStyleResponse(res, opts = {}) {
@@ -3490,9 +3750,14 @@ window.DPV2Store = (() => {
         const nextAppliedIdsSig = state.S && Array.isArray(state.S.crops)
           ? state.S.crops.map((c) => `${c.id}:${Array.isArray(c.rect) ? c.rect.join(",") : ""}`).join("|")
           : "";
-        // #C08-2 · #C30-3 · #C19-2 · #C43-4: 모델·레퍼런스·패치별 설정 판이 바뀌면 스펙 캐시를 무효화한다
+        // #C08-2 · #C30-3 · #C19-2 · #C43-4 · BL-59: 모델·레퍼런스·패치별 설정 판이 바뀌면 스펙 캐시를 무효화한다
         if (prevRefsRevBefore !== undefined && state.S.refs_rev !== prevRefsRevBefore) {
           refsDirtyAfterWrite = true;
+          // 이 창 쓰기·반영 중이 아닌 외부 폴링에서 refs_rev 변화가 감지되면 잔류 shift 후보를 즉시 폐기한다
+          if (activeRefWritePromises.size === 0 && pendingRefRefreshPromises.size === 0 && !state.freeApplyBusy) {
+            pendingSelfShiftExpectedRefsRev = null;
+            clearSelfSpecShift();
+          }
         }
         const styleVChanged = Api.can("v2_smart_refs")
           && prevStyleVBefore !== undefined
@@ -3553,6 +3818,20 @@ window.DPV2Store = (() => {
             : Promise.resolve(),
         ]);
         await loadSeams();
+        // BL-59: 이 창 쓰기·반영의 후속 loadSpec 직전, 실제 서버 refs_rev 가 예상 판과 일치할 때만 전진을 허용하고
+        // 불일치(그 사이 다른 창 변경)면 전진 후보를 즉시 취소한다.
+        if (pendingSelfShiftExpectedRefsRev !== null) {
+          const actualRefsRev = (state.R && typeof state.R.rev === "number")
+            ? state.R.rev
+            : (state.S && typeof state.S.refs_rev === "number" ? state.S.refs_rev : null);
+          if (actualRefsRev !== null && actualRefsRev !== pendingSelfShiftExpectedRefsRev) {
+            clearSelfSpecShift();
+          } else {
+            selfShiftVerified = true;
+          }
+        } else if (pendingRefRefreshPromises.size > 0 || state.freeApplyBusy) {
+          selfShiftVerified = true;
+        }
         const patches = getPatches();
         const validIds = new Set(patches.map((p) => p.id));
         // 삭제된 id 만 선택 집합에서 정리
@@ -5074,14 +5353,14 @@ window.DPV2Store = (() => {
     getHomePrefs, saveHomePrefs, saveHistoryPanelPrefs, togglePinnedProject,
     ensurePatchMeta, getCandidateFilters, snapshotAdjustBase, markTransformDraftTouched, syncCandidateFiltersFromAdjust, syncCandidateFiltersFromStack, isCandidatePicked, getMaskStackState, applyMaskAdjustResult, loadMaskStack, updateMaskStack,
     getPostprocessCand, loadPostprocess, setPostprocessState, runPostprocess, setPostBgPreviewMode, clearPostprocessFeedback,
-    markFieldDirty, getSpecAssistErrorSig, setPatchAssistError, clearPatchAssistError, loadSpec, savePatchSpec, applyQuickSpecChange, awaitPendingQuickSpecs, applySpecResponse, invalidateAllSpecs, projectPrepareRaw, projectPrepare, buildPreparePayload,
+    markFieldDirty, captureFieldFocusSeen, releaseFieldFocusSeen, getSpecAssistErrorSig, setPatchAssistError, clearPatchAssistError, loadSpec, savePatchSpec, applyQuickSpecChange, awaitPendingQuickSpecs, applySpecResponse, invalidateAllSpecs, projectPrepareRaw, projectPrepare, buildPreparePayload,
     isPatchCheckedForRun, setPatchCheckedForRun, setAllCheckedForRun,
     getCropFailures, getPatches, getPatch, primaryPatch, selectedPatches, clearSelection,
     currentCandidate, selectCandidate, selectTargetForCrop, moveCropZ, isPickBusy, pickCandidateGuarded,
     selectPatch, selectAllPatches, getCommonOrMixed,
     pushHistory, undoHistory, redoHistory, jumpHistory,
-    loadLayout, loadRefs, setVaultRoleFilter, getPatchRefSummary, notifyRoleDropped, trackRefWrite, refreshAfterRefWrite, getRefsWriteEpoch, hasActiveRefWrite, ensureFreshRefsAfterWrite, loadPlanOnly, loadPipelineAndPlan, loadSeams, refreshAll,
-    loadStyle, applyStyleResponse, saveProjectStyle, describeProjectStyle, setPatchesUseProjectStyle, getStyleImpactSummary,
+    loadLayout, loadRefs, setVaultRoleFilter, getPatchRefSummary, notifyRoleDropped, trackRefWrite, refreshAfterRefWrite, beginSelfSpecShift, setSelfShiftExpectedRefsRev, syncSelfShiftedSpecs, clearSelfSpecShift, getRefsWriteEpoch, hasActiveRefWrite, ensureFreshRefsAfterWrite, loadPlanOnly, loadPipelineAndPlan, loadSeams, refreshAll,
+    loadStyle, applyStyleResponse, saveProjectStyle, describeProjectStyle, setPatchesUseProjectStyle, getStyleImpactSummary, isProjectStyleBusy,
     applyCropGenResponse, invalidateCropGen, isCropGenUnavailable, loadCropGen, saveProjectPrepare, getDerivedExportIncludeBase, getLastExportIncludeBase, setLastExportIncludeBase, saveExportSettings, buildCropGenModelPatch, genEntryToPatch, buildGroupedChanges, updateCropGen, countCropGenOverrides, countCustomModelOverrides,
     startPolling, stopPolling,
     addCrop, updateCrop, updateCropFresh, deleteCrop,
