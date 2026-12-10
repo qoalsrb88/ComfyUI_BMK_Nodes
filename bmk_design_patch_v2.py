@@ -89,6 +89,8 @@ def _token(vlm, root, crop_id, roles, *, crop=None):
     # 이 크롭의 레퍼런스 연결(refs.json)도 넣는다 — 연결을 바꿨지만 아직 반영 전이면 매니페스트의 구성은 그대로라 roles 만으로는 모른다.
     linked, link, doc = _read_link(root, crop_id)
     material = [*roles, ["refs_link", linked]]
+    if crop is not None and crop.get("is_full") is True:  # 같은 ID 가 전체 화면 크롭으로 바뀐 판에서 쓴 글을 저장하지 않게(본문 틀이 다르다)
+        material.append(["is_full", True])
     if isinstance(doc.get("files"), dict) and doc["files"]:
         if link is None and crop is None:
             crop = board._crop(store.load_manifest(root), crop_id)

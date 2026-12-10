@@ -177,8 +177,9 @@ def expand_edit_mask(edit: dict, base: dict | None, rect: list[int] | None) -> d
     return {"arr": arr, "left": x0, "top": y0, "bg": 0}
 
 
-def apply_stack(mask: dict | None, rect: list[int], effect: dict) -> dict:
-    """편집 창의 기준·붓 마스크에 4면 페이드, 전체 페더, 불투명도를 차례로 적용한다."""
+def apply_stack(mask: dict | None, rect: list[int], effect: dict, *, big: bool = False) -> dict:
+    """편집 창의 기준·붓 마스크에 4면 페이드, 전체 페더, 불투명도를 차례로 적용한다.
+    big = 전체 화면 크롭의 ★(D760): 4096² 를 넘는 창을 float32 로 계산한다 — 그 밖의 후보는 창이 커도 지금까지의 float64 그대로."""
     x0, y0, x1, y1 = rect
     edge = effect.get("edge")
     if mask is None and not (edge and (edge["feather"] > 0 or any(edge["fade"].values()))):
@@ -188,8 +189,8 @@ def apply_stack(mask: dict | None, rect: list[int], effect: dict) -> dict:
             value = value * (effect["opacity"] / 100.0)
         value = np.floor(min(max(value, 0.0), 1.0) * 255.0 + 0.5)
         return {"arr": np.full((y1 - y0, x1 - x0), int(value), np.uint8), "left": x0, "top": y0, "bg": 0}
-    # 4096² 를 넘는 창(전체 화면 크롭)은 float32 로 — 그 이하는 지금까지의 float64 계산 그대로(결과 비트가 같다).
-    dtype = np.float32 if (y1 - y0) * (x1 - x0) > store.MASK_SAVE_PIXELS else np.float64
+    # 전체 화면 크롭의 4096² 를 넘는 창만 float32 로 — 그 밖은 지금까지의 float64 계산 그대로(결과 비트가 같다).
+    dtype = np.float32 if big and (y1 - y0) * (x1 - x0) > store.MASK_SAVE_PIXELS else np.float64
     values = np.full((y1 - y0, x1 - x0), 255 if mask is None else mask["bg"], dtype)
     if mask is not None:
         left, top = mask["left"], mask["top"]
@@ -231,12 +232,14 @@ def _keys(d, keys, what: str) -> None:
         raise ValueError(f"{what} 의 키는 {', '.join(keys)} 여야 합니다: {got}")
 
 
-def _check_rect(v, what: str = "rect") -> None:
+def _check_rect(v, what: str = "rect", limit: int | None = None) -> None:
+    """limit = 화소 상한(없으면 MAX_PIXELS — 읽고 합성하는 한도). 새로 저장할 창은 save_limit(big) 을 준다."""
+    limit = MAX_PIXELS if limit is None else limit
     if not (isinstance(v, list) and len(v) == 4 and all(isinstance(x, int) and not isinstance(x, bool) for x in v)):
         raise ValueError(f"{what} 는 정수 4개 [x0, y0, x1, y1] 여야 합니다: {v!r}")
     x0, y0, x1, y1 = v
-    if x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0 or (x1 - x0) * (y1 - y0) > MAX_PIXELS:
-        raise ValueError(f"{what} 가 잘못되었습니다(음수·빈 창·{MAX_PIXELS:,} 화소 초과): {v!r}")
+    if x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0 or (x1 - x0) * (y1 - y0) > limit:
+        raise ValueError(f"{what} 가 잘못되었습니다(음수·빈 창·{limit:,} 화소 초과): {v!r}")
 
 
 def _check_base(b, what: str = "base") -> None:
@@ -464,7 +467,7 @@ def import_ps_masks(root: str, psd_path: str, sidecar: dict, *, manifest: dict, 
                 raise ValueError("Export 뒤 패치 위치(정합·quad)가 바뀜 — 마스크 모드에서 직접")
             if group.name != t["group"]:
                 raise ValueError(f"부모 그룹 이름이 지금 계획과 다름({group.name} ≠ {t['group']}) — 매핑 불가")
-            _check_rect(t["rect"])
+            _check_rect(t["rect"], limit=save_limit(bool(t.get("big"))))  # 가져오면 새 편집 창으로 저장한다 — 저장 한도로 본다
             if not np.array_equal(t["export_mask"], t["mask"]):
                 raise ValueError("Export 뒤 Studio 에서 이 마스크가 바뀜 — 마스크 모드에서 직접")
             try:
@@ -485,7 +488,7 @@ def import_ps_masks(root: str, psd_path: str, sidecar: dict, *, manifest: dict, 
             result["seen"]["edits"][key] = record["file"] if record else ""
             result["seen"]["targets"][key] = {"rect": t["rect"], "base": t["fp"]}
             result["changed"].append({"key": key, "crop": t["crop"], "label": name, "diff_px": diff, "outside_px": outside})
-            pending.append((key, arr, t["rect"], t["fp"], t.get("preserve_mask")))
+            pending.append((key, arr, t["rect"], t["fp"], t.get("preserve_mask"), bool(t.get("big"))))
         except (ValueError, OSError, AttributeError, TypeError, KeyError, IndexError) as e:
             result["skipped"].append(dict(skipped, reason=str(e)))
         finally:
@@ -498,13 +501,13 @@ def import_ps_masks(root: str, psd_path: str, sidecar: dict, *, manifest: dict, 
     if seen != result["seen"]:
         raise MaskConflict("미리 보기 뒤 가져올 대상·편집 창·기준이 바뀌었습니다 — 다시 미리 보기", "changed")
     result["imported"], result["failed"] = [], []
-    for key, arr, rect, fp, preserve_mask in pending:
+    for key, arr, rect, fp, preserve_mask, big in pending:
         try:
             data = io.BytesIO()
             Image.fromarray(arr).save(data, "PNG")
             ops = _CTRL_RE.sub(" ", f"PS 그룹 마스크 {os.path.basename(psd_path)}")[:OPS_MAX]
             rec, rev = save_edit(root, key, data.getvalue(), seen=seen["edits"][key], rect=rect, base=fp, ops=ops,
-                                 placed=lambda m, k=key, fp=fp: placed(m, k, fp), preserve_mask=preserve_mask)
+                                 placed=lambda m, k=key, fp=fp: placed(m, k, fp), preserve_mask=preserve_mask, big=big)
             result["imported"].append({"key": key, "file": rec["file"], "rev": rev})
         except (ValueError, OSError) as e:
             result["failed"].append({"key": key, "reason": str(e), "conflict": isinstance(e, MaskConflict)})

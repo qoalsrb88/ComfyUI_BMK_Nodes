@@ -74273,14 +74273,20 @@ def wave2a_core_unit():
     calls = []
     real_full = np.full
     with patch.object(store, "MASK_SAVE_PIXELS", 10), patch.object(np, "full", side_effect=lambda *a, **k: (calls.append(a[2:]), real_full(*a, **k))[1]):
-        got32 = [dm.apply_stack(painted, rect, e)["arr"] for e in fx] + [dm.apply_stack(None, rect, fx[0])["arr"]]
+        got32 = [dm.apply_stack(painted, rect, e, big=True)["arr"] for e in fx] + [dm.apply_stack(None, rect, fx[0], big=True)["arr"]]
     check(all(a.dtype == np.uint8 and np.abs(a.astype(int) - b.astype(int)).max() <= 1 for a, b in zip(want64, got32))
           and calls and all(c == (np.float32,) for c in calls),
-          "W2C2 4096² 를 넘는 창은 float32 로 계산(값 차이 ≤ 1) — 그 이하는 float64 그대로")
+          "W2C2 전체 화면 크롭(big)의 4096² 를 넘는 창은 float32 로 계산(값 차이 ≤ 1)")
+    calls.clear()
+    with patch.object(store, "MASK_SAVE_PIXELS", 10), patch.object(np, "full", side_effect=lambda *a, **k: (calls.append(a[2:]), real_full(*a, **k))[1]):
+        plain_big = [dm.apply_stack(painted, rect, e)["arr"] for e in fx] + [dm.apply_stack(None, rect, fx[0])["arr"]]
+    check(all(np.array_equal(a, b) for a, b in zip(want64, plain_big)) and calls and all(c == (np.float64,) for c in calls),
+          "W2C2 일반 크롭의 큰 창은 지금까지의 float64 그대로(비트 동일) — float32 는 전체 화면 크롭에만")
     calls.clear()
     with patch.object(np, "full", side_effect=lambda *a, **k: (calls.append(a[2:]), real_full(*a, **k))[1]):
-        again = [dm.apply_stack(painted, rect, e)["arr"] for e in fx]
-    check(all(np.array_equal(a, b) for a, b in zip(want64, again)) and all(c == (np.float64,) for c in calls), "W2C2 작은 창은 float64(비트 그대로)")
+        again = [dm.apply_stack(painted, rect, e, big=True)["arr"] for e in fx]
+    check(all(np.array_equal(a, b) for a, b in zip(want64, again)) and all(c == (np.float64,) for c in calls),
+          "W2C2 4096² 이하의 창은 전체 화면 크롭이어도 float64(비트 그대로)")
     base_fp = {"src": "auto", "file": "derived/a.png", "ph": "p", "ms": "hand_else_auto"}
     cand, entry = {"hand_mask": None}, {"automask": "derived/a.png", "params_hash": "p"}
     hand = {"hand_mask": {"file": "masks/h.png"}}
@@ -74579,6 +74585,16 @@ def wave2a_layout_unit():
           and not any("3:1" in w for w in st.validate_layout(st.load_layout(rootp))), "W2L6 전체 화면 크롭은 3:1 을 넘는 캔버스에도 추가된다")
     renamed = bd.layout_crop(rootp, pano["rev"], "update", {"id": pano["crop"]["id"], "name": "000_전경"})
     check(renamed["crop"]["name"] == "000_전경" and renamed["crop"]["is_full"] is True, "W2L6 전체 화면 크롭의 이름 바꾸기")
+    lay_p = st.load_layout(rootp)
+    pano_id = pano["crop"]["id"]
+    wide = dict(lay_p, crops=[*lay_p["crops"], dict(lay_p["crops"][0], id="zz-wide", name="009_wide", rect=[0, 0, 200, 40])])
+
+    def codes(lay, cid):
+        return [r["code"] for r in st.layout_geom_checks(lay)[cid]]
+
+    check("L-ratio" not in codes(lay_p, pano_id) and "L-ratio" in codes(wide, "zz-wide") and "L-ratio" not in codes(wide, pano_id)
+          and "L-ratio" in codes(dict(lay_p, canvas=[400, 40]), pano_id) and not any(r["code"] == "L-ratio" for c in bd.layout_state(rootp)["crops"] if c["id"] == pano_id for r in c["checks"]),
+          "W2L6 레이아웃 검사(GET /layout 의 checks): 전체 화면 크롭에는 3:1 오류가 없다 — 일반 크롭·캔버스와 어긋난 is_full 에는 그대로")
 
     # ── Import: 소스 = 원화(베이스) 전체 · 알파 255
     m1 = apply()
@@ -74667,6 +74683,29 @@ def wave2a_layout_unit():
         check(abs(lift_half - lift / 2) < 2.5, f"W2L9 스택 불투명도 50% = 절반만 섞인다({lift_half:.1f} ≈ {lift / 2:.1f})")
     else:
         check(False, "W2L9 시험의 스택 기록 모양이 유효하지 않음")
+    faded_edge = {"feather": 1.5, "fade": {"top": 4, "bottom": 0, "left": 0, "right": 0}}
+    both = dict(m3, mask_stack={k: {"off": [], "edge": faded_edge, "opacity": 80, "at": "2026-12-10 00:00:00", "hist": []}
+                                for k in (cf["key"], cn["key"])})
+    with patch.object(bd.dmask, "apply_stack", wraps=bd.dmask.apply_stack) as stacked:
+        bd._star_plan(root, both, None)
+    bigs = sorted((list(c.args[1]) == [0, 0, W, H], c.kwargs.get("big")) for c in stacked.call_args_list)
+    check(bigs == [(False, False), (True, True)],
+          f"W2L9 합성 계획: 큰 창의 float32 계산(big)은 전체 화면 ★ 에만 넘긴다 — 일반 크롭은 창이 커도 지금까지의 계산 {bigs}")
+
+    # 순서를 직접 올리면(POST /zorder) 일반 크롭 위에 깔린다(D761 — 전체 조명·분위기 층)
+    bd.zorder_write(root, {"scope": "crops", "item": full_id, "op": "top", "seen": st.load_manifest(root)["rev"]})
+    m_top = st.load_manifest(root)
+    order_top = [it["cand"]["key"] for _c, _t, it in dp._slices_in_order(bd._star_plan(root, m_top, None)[0])]
+    top_px = bd._compose_full(root, m_top, None)[0]
+    covered = np.s_[n_rect[1] + 4:n_rect[3] - 4, n_rect[0] + 4:n_rect[2] - 4]
+    lift_in = float((top_px[covered].astype(np.int16) - base[covered].astype(np.int16)).mean())
+    check(order_top == [cn["key"], cf["key"]] and 24 < lift_in < 40 and not np.array_equal(top_px[covered], out_px[covered]),
+          f"W2L9 순서를 맨 위로 올리면 전체 화면 ★ 가 일반 크롭을 덮는다 {order_top} {lift_in:.1f}")
+    bd.zorder_write(root, {"scope": "crops", "item": full_id, "op": "reset", "seen": m_top["rev"]})
+    m3 = st.load_manifest(root)
+    check([it["cand"]["key"] for _c, _t, it in dp._slices_in_order(bd._star_plan(root, m3, None)[0])] == order
+          and np.array_equal(bd._compose_full(root, m3, None)[0], out_px), "W2L9 순서 초기화 = 자동 순서(맨 아래)와 같은 합성")
+    plain = dict(m3, crops=[{k: v for k, v in c.items() if k != "is_full"} for c in m3["crops"]])
 
     # ── 마스크 저장 한도의 크롭별 판정(D760 (나)안) — 상한을 낮춰 작은 캔버스로 경계를 본다
     check(bd._cand_big(m3, cf) is True and bd._cand_big(m3, cn) is False and bd._cand_big(plain, cf) is False, "W2L10 큰 창을 저장할 수 있는 후보 = 전체 화면 크롭의 것")
@@ -74693,6 +74732,44 @@ def wave2a_layout_unit():
     check(float(np.abs(painted.astype(np.int16) - base.astype(np.int16))[far].max()) == 0.0
           and float((painted.astype(np.int16) - base.astype(np.int16))[inside].mean()) > 24,
           "W2L10 붓으로 칠한 곳에만 전체 화면 ★ 가 보인다")
+    # ── PS 그룹 마스크 가져오기(5-3)도 같은 저장 한도 — 전체 화면 ★ 의 큰 창은 가져오고, 일반 크롭의 큰 창은 미리 보기에서 빠진다
+    with patch.object(dp.folder_paths, "get_output_directory", return_value=str(out)):
+        hh, _img, _a, _b2 = dp.BMKDesignPatchCompose().run(dp._handle(root, m4), "hand_else_auto", True, True, "auto_small_on_top")
+        exported = dp.BMKDesignPatchExportPSD().run(hh, "w2ps", "smart_object", "none", "toned", "hand_else_auto", True, False)
+    psd_path = Path(exported["result"][0])
+    names = {r["key"]: r["name"] for r in json.loads(psd_path.with_suffix(".json").read_text(encoding="utf-8"))["export_layers"]}
+    document = PSDImage.open(psd_path)
+    so = {x.name: x for x in document.descendants() if x.kind == "smartobject"}
+    repaint = paint.copy()
+    repaint[20:50] = 0
+    hole = np.full((n_win[3] - n_win[1], n_win[2] - n_win[0]), 255, np.uint8)
+    hole[:6, :6] = 0
+    for key, arr, left, top in ((cf["key"], repaint, 0, 0), (cn["key"], hole, n_win[0], n_win[1])):
+        group = so[names[key]].parent
+        group.remove_mask()
+        group.create_mask(Image.fromarray(arr), left=left, top=top)
+        group.mask.data.background_color = 0
+    document.save(psd_path)
+    with patch.object(bd.dmask, "SAVE_MAX_PIXELS", 64), patch.object(bd, "_OUTPUT_DIR", [os.path.abspath(str(out))]):
+        dry = bd.mask_ps_import(root, dict(psd=str(psd_path), dry_run=True))
+        reasons = {r["key"]: r["reason"] for r in dry["skipped"]}
+        check([r["key"] for r in dry["changed"]] == [cf["key"]] and "64 화소 초과" in reasons.get(cn["key"], ""),
+              f"W2L12 PS 마스크 미리 보기: 전체 화면 ★ 의 큰 창은 대상 · 일반 크롭의 큰 창은 저장 한도로 빠진다 {dry['changed']} {reasons}")
+        done = bd.mask_ps_import(root, dict(psd=str(psd_path), dry_run=False, seen=dry["seen"]))
+    m5 = st.load_manifest(root)
+    rec5 = m5["mask_edits"][cf["key"]]
+    brought = bd._compose_full(root, m5, None)[0]
+    gone = np.zeros((H, W), bool)
+    gone[24:46, 14:66] = True
+    gone &= outside
+    kept = np.zeros((H, W), bool)
+    kept[54:76, 14:66] = True
+    kept &= outside
+    check([r["key"] for r in done.get("imported", [])] == [cf["key"]] and done.get("failed") == [] and rec5["rect"] == [0, 0, W, H]
+          and rec5["file"] != rec["file"] and cn["key"] not in m5["mask_edits"]
+          and float(np.abs(brought.astype(np.int16) - base.astype(np.int16))[gone].max()) == 0.0
+          and float((brought.astype(np.int16) - base.astype(np.int16))[kept].mean()) > 24,
+          f"W2L12 PS 마스크 가져오기: 전체 화면 ★ 의 큰 창을 저장한다(PS 에서 지운 곳은 원화) {done.get('failed')}")
     if QUICK:
         print("  --quick: 실제 PSD Import(W2L11) 생략")
     else:
@@ -74773,6 +74850,15 @@ async def _w2_flow(dp, out):
           f"W2F1 GET /spec(전체 화면): is_full · request_size {view.get('request_size')} · low_res_warn · 기본 지시 · blocked")
     check(not {"is_full", "request_size", "low_res_warn"} & set(normal) and normal["state"] == "template" and normal["v2"] is None,
           "W2F1 GET /spec(일반 크롭): 새 키가 없고 지금처럼 템플릿 경로")
+    vlm = bd._vlm()
+    crops_now = {c["id"]: c for c in st.load_manifest(root)["crops"]}
+    as_plain = {k: v for k, v in crops_now[full_id].items() if k != "is_full"}
+    old_seen = dv2._token(vlm, root, full_id, [], crop=as_plain)
+    check(dv2._token(vlm, root, full_id, [], crop=crops_now[full_id]) == view["seen"] != old_seen
+          and dv2._token(vlm, root, normal_id, [], crop=crops_now[normal_id]) == normal["seen"]
+          == dv2._token(vlm, root, normal_id, [], crop=None),
+          "W2F1 스펙 편집 표지: 전체 화면 크롭에만 재료 한 칸이 더 든다(일반 크롭의 표지는 그대로)")
+    await call("POST", "spec", full_id, view=dict(view, seen=old_seen), status=409, user_instruction_ko="옛 창의 글")
     jobs0, report0 = prepare()
     check(full_id not in jobs0 and {normal_id, other_id} <= set(jobs0) and any("작업 없음" in line and "000_전체화면" in line for line in report0.splitlines())
           and all(j["template_version"] == P.TEMPLATE_VERSION for js in jobs0.values() for j in js),
@@ -75033,6 +75119,13 @@ def _w2_solo(dp, out, root, job, solo_id, normal_id):
     check(not st.solo_cutout(off, solo_c, root) and not st.solo_cutout(up, solo_c, root)
           and not st.solo_cutout(dict(cut, candidates=[dict(solo_c, picked=False), plain_c]), dict(solo_c, picked=False), root),
           "W2S4 파생본이 꺼졌거나 업스케일이거나 ★ 가 아니면 자동 마스크 그대로")
+    # 목적을 나중에 바꿔도(스펙의 purpose) 이미 만든 후보의 표지·판정은 그대로다 — 후보에 남긴 표지로만 판정한다
+    Path(root, "specs", f"{solo_id}.json").write_text(
+        json.dumps(P.v2_update(st.load_spec_override(root, solo_id), purpose="correct"), ensure_ascii=False), encoding="utf-8")
+    rows_after = {c["key"]: c for c in _w2_walk(bd.build_state(root)) if isinstance(c, dict) and c.get("key") == solo_c["key"] and "origin" in c}
+    check(P.v2_of(st.load_spec_override(root, solo_id))["purpose"] == "correct" and rows_after[solo_c["key"]].get("solo") is True
+          and st.solo_cutout(cut, solo_c, root) is True and dp._params_hash(solo_c, frame_s, prm, crops[solo_id]) == es["params_hash"],
+          "W2S4 스펙의 목적을 correct 로 바꿔도 후보의 solo 표지·분석 해시·합성 판정은 그대로")
     full_px, cut_px = bd._compose_full(root, m, None)[0], bd._compose_full(root, cut, None)[0]
     x0, y0, x1, y1 = crops[solo_id]["rect"]
     region = np.s_[y0:y1, x0 + (x1 - x0) // 2:x1]
@@ -75163,7 +75256,8 @@ def wave2a_big_unit():
     seen_dtypes = []
     real_full = np.full
     with patch.object(np, "full", side_effect=lambda *a, **k: (seen_dtypes.append(a[2] if len(a) > 2 else k.get("dtype")), real_full(*a, **k))[1]):
-        faded = bd.dmask.apply_stack(None, whole, {"edge": {"feather": 0, "fade": {"top": 64, "bottom": 0, "left": 0, "right": 0}}, "opacity": 80})
+        faded = bd.dmask.apply_stack(None, whole, {"edge": {"feather": 0, "fade": {"top": 64, "bottom": 0, "left": 0, "right": 0}}, "opacity": 80},
+                                     big=True)
     check(seen_dtypes == [np.float32] and faded["arr"].shape == (H, W) and int(faded["arr"][0, 0]) < 8 and int(faded["arr"][200, 200]) == 204,
           "W2B4 24MP 스택(경계 효과) = float32 계산")
     del fast, faded

@@ -1360,7 +1360,7 @@ def _automask_local(root: str, entry: dict | None, crop: dict) -> np.ndarray | N
 
 
 def _final_mask_local(root: str, crop: dict, cand: dict, entry: dict | None,
-                      mask_source: str = "hand_else_auto", edit: dict | None = None, *, no_auto: bool = False) -> np.ndarray | None:
+                      mask_source: str = "hand_else_auto", edit: dict | None = None) -> np.ndarray | None:
     """Compose 의 최종 마스크(bmk_design_patch._final_mask 와 같은 규칙): hand = 손 마스크(없으면 None), hand_else_auto = 손 마스크가
     있으면 손, auto·hand_else_auto = 자동 마스크, 자동 마스크가 없으면 손 마스크. None = 마스크 없음(전체 보임).
     edit = S4 마스크 편집 기록 — 쓸 수 있으면 mask_source 와 상관없이 그 래스터(노드 _plan 처럼 기준 대신, 못 읽으면 기준). 노드는 ★ 에만
@@ -1377,7 +1377,7 @@ def _final_mask_local(root: str, crop: dict, cand: dict, entry: dict | None,
                              "bg": int(hm.get("bg", 0))}, *crop["rect"])
     if mask_source == "hand" or (mask_source == "hand_else_auto" and hand is not None):
         return hand
-    auto = None if no_auto else _automask_local(root, entry, crop)  # no_auto = store.solo_cutout(자동 마스크를 쓰지 않는 ★)
+    auto = _automask_local(root, entry, crop)
     return auto if auto is not None else hand
 
 
@@ -1439,8 +1439,7 @@ def _render_context(root, m, crop, cand, entry, placed, size) -> bytes:
     base = _read_rgb(_open_rel(root, m["base"]))
     region = base[ry0:ry1, rx0:rx1].astype(np.float32)
     rgb, cov = placed
-    mask = _final_mask_local(root, crop, cand, entry, _compose_settings(root, m)["mask_source"], _edit_rec(m, cand["key"]),
-                             no_auto=store.solo_cutout(m, cand, root))
+    mask = _final_mask_local(root, crop, cand, entry, _compose_settings(root, m)["mask_source"], _edit_rec(m, cand["key"]))
     eff = np.ones((h, w), np.float32) if cov is None else cov
     if mask is not None:
         eff = eff * mask
@@ -2509,13 +2508,14 @@ def mask_ps_import(root: str, data: dict) -> dict:
         items, cs = plans[0]
         p, it, group = items[cand["key"]]
         rect = dmask.edit_rect(dpsd.quad_bbox(it["quad"]), _canvas_wh(m))
-        dmask._check_rect(rect)
+        big = _cand_big(m, cand)  # 전체 화면 크롭의 ★ 만 4096² 를 넘는 창을 저장한다(D760) — 미리 보기도 같은 한도로
+        dmask._check_rect(rect, limit=dmask.save_limit(big))
         old_mask = dmask.export_mask(root, snapshot, row, (export.get("options") or {}).get("mask_source"),
                                      use_registration=bool((export.get("compose") or {}).get("use_registration", True)))
         return {"rect": rect, "quad": it["quad"], "fp": _base_fp(root, m, cand, it["entry"], cs["mask_source"]),
                 "mask": _window_l(it["mask"], rect), "export_mask": _window_l(old_mask, rect),
                 "preserve_mask": _brush_mask(root, _edit_rec(m, cand["key"]), it, rect),
-                "crop": p["crop"]["name"], "group": group}
+                "crop": p["crop"]["name"], "group": group, "big": big}
 
     def placed(mm, key, fp):
         cand = dmask.star_cand(mm, key)

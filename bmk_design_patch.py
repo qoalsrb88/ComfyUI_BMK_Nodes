@@ -1011,7 +1011,7 @@ def _plan(root: str, m: dict, entries: dict, mask_source: str, use_registration:
             if off:
                 item["stack_off"] = off
             if filter_mask and rect is not None:
-                item["mask"] = dmask.apply_stack(mask, rect, fx)
+                item["mask"] = dmask.apply_stack(mask, rect, fx, big=crop.get("is_full") is True)
                 item["mask_stacked"] = True
         if adjust:
             item["adjust"] = adjust

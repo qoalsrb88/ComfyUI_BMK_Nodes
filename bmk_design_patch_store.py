@@ -2588,7 +2588,7 @@ def layout_geom_checks(lay: dict) -> dict[str, list[dict]]:
         x0, y0, x1, y1 = rect = c["rect"]
         w, h = x1 - x0, y1 - y0
         long_, short = max(w, h), min(w, h)
-        if long_ > _LAYOUT_MAX_RATIO * short:
+        if long_ > _LAYOUT_MAX_RATIO * short and not crop_is_full(c, lay["canvas"]):  # 전체 화면 크롭(D756)은 비율 제한이 없다
             rows.append({"code": "L-ratio", "level": "error", "msg": f"비 {long_ / short:.2f}:1 — 3:1 이하로 줄이세요"})
         if x0 < 0 or y0 < 0 or x1 > W or y1 > H:
             rows.append({"code": "L-outside", "level": "warn", "msg": f"캔버스 {W}×{H} 밖으로 나감"})
