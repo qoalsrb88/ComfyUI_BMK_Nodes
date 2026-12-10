@@ -61637,6 +61637,49 @@ await test("계획 질의: 고른 영역이 없으면 retry 를 싣지 않는다
   const s = studio(); await s.api.plan(root, "", "failed"); await s.api.plan(root, only, "failed"); await s.api.plan(root, only);
   eq(s.calls.map(c => c.query), [{ root }, { root, only, retry: "failed" }, { root, only }]);
 });
+// BL-55 ②: 재시도 계획이 싣는 대상 영역(retry_crops) — 승인 상자의 재시도 줄 바로 아래에 영역 이름을 알린다
+const retryHead = n => `이 가운데 재시도 ${n}건 — 앞서 실패한 요청을 다시 보냅니다`;
+const area = (name, n = 1, id = name) => ({ id, name, n });
+await test("재시도 영역 줄: 이름·건수 표기·접기·이름 줄임·잘못된 값", () => {
+  const s = studio();
+  const lines = (retries, retry_crops, need = 8) => s.api.approvalLines({ need, retries, retry_crops }, prepare);
+  eq(lines(1, [area("001_face")]).slice(1, 4), [retryHead(1), "재시도 영역: 001_face", "모델 " + s.api.modelText(prepare)]);
+  assert.equal(lines(3, [area("001_face", 2), area("002_hand")])[2], "재시도 영역: 001_face 2건 · 002_hand");
+  const many = Array.from({ length: 7 }, (_, i) => area(`00${i + 1}_p`));
+  assert.equal(lines(7, many)[2], "재시도 영역: 001_p · 002_p · 003_p · 004_p · 005_p 외 2곳");
+  assert.equal(lines(6, many.slice(0, 6))[2], "재시도 영역: " + many.slice(0, 6).map(r => r.name).join(" · "));
+  assert.equal(lines(1, [area(" " + "가".repeat(41) + " ")])[2], "재시도 영역: " + "가".repeat(39) + "…");
+  // 값을 싣지 않는 서버(재시도 건수만) — 영역 줄 없이 예전 그대로
+  assert.equal(lines(1, undefined)[2], "모델 " + s.api.modelText(prepare));
+  for (const bad of [[], "001_face", null, {}, [area("a", 2)], [area("a"), area("b")], [{ id: "a", n: 1 }], [area(" ")], [area("a", 0), area("b")],
+    [area("a", 1.5)], [null]]) assert.equal(lines(1, bad), null);
+  // 재시도가 없는 계획에 영역이 실려 있으면 계획을 읽지 못한 것으로 본다
+  assert.equal(lines(0, [area("a")]), null); assert.equal(s.api.approvalLines({ need: 2, retry_crops: [area("a")] }, prepare), null);
+  const group = (need, quality) => ({ model: model.name, quality, need, images: need, fan_out: true });
+  const rows = s.api.approvalLines({ need: 3, retries: 2, retry_crops: [area("001_face", 2)], groups: [group(1, "a"), group(2, "b")] });
+  eq(rows.slice(1, 3), [retryHead(2), "재시도 영역: 001_face 2건"]); assert.equal(rows.at(-1), "합계 잡 3건 · 그림 3장");
+});
+await test("재시도 제출: 승인 상자의 영역 줄 · 승인 사이 대상 영역이 바뀌면 stale · 읽지 못한 값 · mock", async () => {
+  const withAreas = { ...retryPlan, run: { ...retryPlan.run, retry_crops: [area("001_face", 1, "c1")] } };
+  const s = studio({ plans: [withAreas] }), result = retryPaid(s); await flush();
+  eq(s.elements("P").map(p => p.textContent).slice(0, 4), ["Forge 로 생성 2건을 요청합니다. 사내 사용량이 잡힙니다.", retryHead(1),
+    "재시도 영역: 001_face", "모델 " + s.api.modelText(prepare)]);
+  s.click(true); assert((await result).ok); assert.equal(s.calls.at(-1).body.retry, "failed");
+  // 건수·승인 해시가 같아도 대상 영역이 달라졌으면 다시 보이고 승인받는다
+  for (const second of [{ ...withAreas, run: { ...withAreas.run, retry_crops: [area("002_hand", 1, "c2")] } }, retryPlan]) {
+    const t = studio({ plans: [withAreas, second] }), again = retryPaid(t); await flush();
+    t.click(true); assert.equal((await again).reason, "stale"); assert(!t.actions.includes("run"));
+  }
+  const broken = studio({ plans: [{ ...withAreas, run: { ...withAreas.run, retry_crops: [area("001_face", 2, "c1")] } }] });
+  assert.equal((await retryPaid(broken)).reason, "plan_error"); assert(!broken.api.asking()); assert(!broken.calls.some(c => c.body));
+  const m = studio({ env: { backend: "mock" }, plans: [{ ...withAreas, run: { ...withAreas.run, backend: "mock" } }] }), mock = retryPaid(m);
+  await flush();
+  eq(m.elements("P").map(p => p.textContent), ["[MOCK] 과금 없음 — 생성 2건", retryHead(1), "재시도 영역: 001_face",
+    "mock 백엔드 — 승인 코드가 mock 에 묶여 있어 유료 실행을 승인하지 못합니다."]);
+  m.click(false); await mock;
+  const mockBad = studio({ env: { backend: "mock" }, plans: [{ ...withAreas, run: { ...withAreas.run, backend: "mock", retry_crops: "x" } }] });
+  assert.equal((await retryPaid(mockBad)).reason, "plan_error"); assert(!mockBad.api.asking());
+});
 console.log(JSON.stringify(results));
 '''
     script = out / "submit.mjs"
@@ -64764,6 +64807,11 @@ def bl45_bl46_unit():
                       and again["hash"] == node["pending_hash"] and (lone["need"], lone["hash"], lone["retries"]) == (0, "", 0)
                       and sum(g["need"] for g in again["groups"]) == 4,
                       f"BL46 재시도 건수 retries · 재시도 계획의 승인 해시는 평소와 다르고 Run 노드의 실행 전 해시와 같다 {plain} {again}")
+                crop_names = {c["id"]: c["name"] for c in m["crops"]}
+                check("retry_crops" not in plain and "retry_crops" not in lone and "retry_crops" not in local_sel
+                      and again["retry_crops"] == [{"id": ids[0], "name": crop_names[ids[0]], "n": 3}]
+                      and sum(r["n"] for r in again["retry_crops"]) == again["retries"],
+                      f"BL55 ② 재시도 계획의 대상 영역 retry_crops([{{id, name, n}}] — n 의 합 = retries) · 평소 계획·로컬판에는 키가 없다 {again.get('retry_crops')}")
                 check(board._retry_cfg(off, True) == on and off["retry_failed"] is False and board._retry_cfg(off, False) is off
                       and board._retry_cfg(on, True) == on,
                       "BL46 이 요청의 설정 사본만 켠다(넘긴 설정은 그대로)")
@@ -64781,6 +64829,11 @@ def bl45_bl46_unit():
                       and (retry["run"]["need"], retry["run"]["retries"]) == (4, 3)
                       and retry["run"]["by_crop"] == normal["run"]["by_crop"] and retry["draft"] == normal["draft"],
                       "BL46 재시도 계획 — run.retry·sig 꼬리·해시·건수 · by_crop·Draft 는 평소 계획 그대로")
+                check(retry["run"]["retry_crops"] == again["retry_crops"] and "retry_crops" not in normal["run"],
+                      "BL55 ② 계획 라우트 — 재시도 계획에만 retry_crops")
+                example = json.loads((PKG / "tools/fixtures/server_api.json").read_bytes())["plan_retry_crops"]["response"]["run"]
+                check(set(example) <= set(retry["run"]) and set(example["retry_crops"][0]) == set(retry["run"]["retry_crops"][0])
+                      and sum(r["n"] for r in example["retry_crops"]) == example["retries"], "BL55 ② 응답 예시(plan_retry_crops)의 키 구성")
                 check(retry2["run"] == retry["run"] and retry2["computed_at"] == retry["computed_at"] and normal2["run"] == normal["run"]
                       and normal2["sig"] == normal["sig"], "BL46 계획 기억은 재시도 유무로 따로 — 서로 덮지 않는다")
                 check(rejected(lambda: board.pipeline_plan(root, only_ids=[], style=False, retry=True)) == (400, None, None),
@@ -64803,6 +64856,8 @@ def bl45_bl46_unit():
                 # 내도 승인한 그 호출만 나간다), 실패뿐인 선택을 retry 없이 내면 승인할 것이 없다
                 new_plain, new_retry = board._run_sel(root, m, off, ids[1], mock=False), board._run_sel(root, m, on, ids[1], mock=False)
                 lone_retry = board._run_sel(root, m, on, ids[0], mock=False)
+                check("retry_crops" not in new_retry and lone_retry["retry_crops"] == again["retry_crops"],
+                      "BL55 ② 다시 보낼 실패가 없는 선택의 재시도 계획에는 retry_crops 가 없다 · 실패뿐인 선택은 그 영역만")
                 crossed = prompt(new_plain["hash"], "failed", sel=ids[1])
                 check(new_plain["hash"] == new_retry["hash"] != "" and (new_retry["need"], new_retry["retries"]) == (1, 0)
                       and run_inputs(crossed)["approve"] == new_plain["hash"] and (lone_retry["need"], lone_retry["retries"]) == (3, 3)

@@ -244,9 +244,31 @@ window.DPSubmit = (() => {
     return Number.isSafeInteger(run.retries) && run.retries >= 0 && run.retries <= run.need ? run.retries : null;
   }
 
+  // 서버가 재시도 계획에 실은 「다시 보낼 실패 요청이 있는 영역」([{ id, name, n }] — n 의 합 = retries, BL-55 ②). 값이 없으면(재시도가
+  // 없는 계획 · 이 값을 모르는 서버) "" — 줄을 싣지 않는다. 값이 실렸는데 꼴이 틀리거나 합이 재시도 건수와 다르면 null(읽지 못함).
+  // 영역이 많으면 앞의 다섯 곳만 적고 나머지는 「외 n곳」으로 접는다. 이름이 길면 줄인다.
+  function retryCropsLine(run, retries) {
+    const rows = run.retry_crops;
+    if (rows === undefined) return "";
+    if (!Array.isArray(rows) || !rows.length || rows.some(r => typeof r?.name !== "string" || !r.name.trim()
+        || !Number.isSafeInteger(r.n) || r.n < 1) || rows.reduce((total, r) => total + r.n, 0) !== retries) return null;
+    const shown = rows.length > 6 ? 5 : rows.length;
+    const clip = (name) => (name.trim().length > 40 ? name.trim().slice(0, 39) + "…" : name.trim());
+    return "재시도 영역: " + rows.slice(0, shown).map(r => clip(r.name) + (r.n > 1 ? ` ${r.n}건` : "")).join(" · ")
+      + (rows.length > shown ? ` 외 ${rows.length - shown}곳` : "");
+  }
+  // 승인 상자의 재시도 줄(건수 + 영역). 재시도가 없으면 [] · 건수나 영역을 읽지 못하면 null.
+  function retryLines(run) {
+    const retries = retryCount(run);
+    if (retries === null) return null;
+    if (!retries) return run.retry_crops === undefined ? [] : null;  // 재시도 0건인데 영역이 실림 — 계획을 믿을 수 없다
+    const crops = retryCropsLine(run, retries);
+    return crops === null ? null : [retryLine(retries), ...(crops ? [crops] : [])];
+  }
+
   function approvalLines(run, prepare) {
     if (!Number.isSafeInteger(run?.need) || run.need < 0) return null;
-    const retries = retryCount(run);
+    const retries = retryLines(run);
     if (retries === null) return null;
     let groups = run.groups;
     if (Array.isArray(groups)) {
@@ -258,7 +280,7 @@ window.DPSubmit = (() => {
       groups = [{ ...prepare, images: run.need * prepare.n, fan_out: modelInfo(prepare.model)?.fan_out }];
     }
     const lines = [`Forge 로 생성 ${run.need}건을 요청합니다. 사내 사용량이 잡힙니다.`];
-    if (retries) lines.push(retryLine(retries));
+    lines.push(...retries);
     if (groups.length === 1) {
       const g = groups[0];
       lines.push(`모델 ${modelText(g)}`, `잡 ${run.need}건 · 그림 ${g.images}장`);
@@ -470,9 +492,9 @@ window.DPSubmit = (() => {
       }
       if (run.backend && run.backend !== backend) return failed("no_backend", "생성 백엔드 설정이 바뀌었습니다 — 계획을 다시 확인해 주세요");
       if (backend === "mock") {
-        const retries = retryCount(run);
+        const retries = retryLines(run);
         if (retries === null) return { ...failed("plan_error", "계획의 재시도 건수를 읽지 못했습니다"), summary };
-        lines = [`[MOCK] 과금 없음 — 생성 ${run.need}건`, ...(retries ? [retryLine(retries)] : []),
+        lines = [`[MOCK] 과금 없음 — 생성 ${run.need}건`, ...retries,
           "mock 백엔드 — 승인 코드가 mock 에 묶여 있어 유료 실행을 승인하지 못합니다."];
       } else if (!grouped) {
         lines = approvalLines(run, run.prepare || current.prepare || pipe?.settings?.prepare);
@@ -490,6 +512,7 @@ window.DPSubmit = (() => {
       if (latest.run.hash !== hash || latest.apply_pending?.length || notes(latest).length || window.DPEnv.backend !== backend
           || (latest.run.backend && latest.run.backend !== backend) || latest.run.retry !== run.retry
           || latest.run.retries !== run.retries
+          || JSON.stringify(latest.run.retry_crops ?? null) !== JSON.stringify(run.retry_crops ?? null)
           || (latest.run.pre || 0) !== (run.pre || 0) || blockedNote(latest.run) !== skipped) {
         return { ...failed("stale", "계획이 바뀌었습니다 — 다시 눌러 주세요"), summary };
       }

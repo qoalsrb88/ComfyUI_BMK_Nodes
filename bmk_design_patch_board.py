@@ -6667,7 +6667,8 @@ def _run_sel(root: str, m: dict, run_cfg: dict, only: str, mock: bool | None = N
     """선택(only) Run 계획: hash(노드 Run 이 같은 only 로 대조할 실행 전 해시)·need·filtered·est_usd·credits·reasons. only 의 style
     토큰은 뺀다(Run 위젯과 같은 문자열 — pl.strip_style). groups=False 면 승인 상자용 묶음(서버 모드의 groups)을 만들지 않는다 —
     해시·건수만 다시 확인하는 제출 검증용. unread = _approval_groups 의 같은 인자. 서버 모드에는 retries(need 가운데 실패 재시도
-    건수 — run_cfg 의 retry_failed 가 켜져 있을 때만 0 보다 큼)도 싣는다."""
+    건수 — run_cfg 의 retry_failed 가 켜져 있을 때만 0 보다 큼)와, 그 건수가 0 보다 클 때 retry_crops([{id, name, n}] — 재시도
+    요청이 있는 영역과 영역마다 건수, n 의 합 = retries)도 싣는다."""
     try:
         runner, _backend, plan, ap = _run_plans(root, m, run_cfg, pl.strip_style(only), mock)
     except Exception as e:  # _run_free 와 같은 이유
@@ -6680,11 +6681,20 @@ def _run_sel(root: str, m: dict, run_cfg: dict, only: str, mock: bool | None = N
     blocked = ([{"reason": "blocked", "n": len(blocked_entries),
                  "msg": "발사 못 함 — " + "; ".join(dict.fromkeys(e["blocked"] for e in blocked_entries))}]
                if blocked_entries else [])
+    # BL-55 ②: 그 재시도 요청이 어느 영역의 것인지(승인 대상 순서 · 영역마다 건수) — 카드가 그린 실패 영역과 계획이 고른 대상이
+    # 다를 때 승인 상자의 건수만으로는 가려지지 않는다. 재시도가 없는 계획에는 키를 싣지 않는다(평소 계획 응답 그대로).
+    retry_crops: dict[str, int] = {}
+    for e in ap["needs_approval"]:
+        if e.get("kind") == "retry_failed":
+            retry_crops[e["crop_id"]] = retry_crops.get(e["crop_id"], 0) + 1
+    names = {c["id"]: c.get("name") for c in m.get("crops", [])}
     return {"hash": ap["pending_hash"], "need": len(ap["needs_approval"]), "filtered": plan["filtered"], "est_usd": [lo, hi],
             "credits": [round(lo * runner.CREDITS_PER_USD), round(hi * runner.CREDITS_PER_USD)],
             "reasons": [{"reason": r, "n": n} for r, n in reasons.items()] + blocked,
             # BL-46 D805: 승인 대상 가운데 앞서 실패한 요청을 다시 보내는 건수(서버 모드 — 승인 상자의 「재시도 n건」 줄)
-            **({"retries": sum(1 for e in ap["needs_approval"] if e.get("kind") == "retry_failed")} if server_mode() else {}),
+            **({"retries": sum(retry_crops.values())} if server_mode() else {}),
+            **({"retry_crops": [{"id": cid, "name": str(names.get(cid) or cid), "n": n} for cid, n in retry_crops.items()]}
+               if retry_crops and server_mode() else {}),
             **({"groups": _approval_groups(ap["needs_approval"], root, unread)} if groups and server_mode() else {})}
 
 

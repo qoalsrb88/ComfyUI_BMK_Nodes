@@ -1247,5 +1247,24 @@
         }
       ]
     }
+  },
+  "plan_retry_crops": {
+    "_comment": "BL-55 ② — 재시도 계획(GET pipeline/plan?…&retry=failed)의 run 가운데 관련 필드. retry_crops = 다시 보낼 실패 요청이 있는 영역(매니페스트 순서 · n 의 합 = retries). 다시 보낼 것이 없는 계획·평소 계획·로컬판에는 키가 없다.",
+    "method": "GET",
+    "path": "{API}/pipeline/plan?root=0123456789ab&only=001_e6d00c&retry=failed",
+    "response": {
+      "run": {
+        "need": 4,
+        "retries": 3,
+        "retry": "failed",
+        "retry_crops": [
+          {
+            "id": "001_e6d00c",
+            "name": "001_face",
+            "n": 3
+          }
+        ]
+      }
+    }
   }
 }
