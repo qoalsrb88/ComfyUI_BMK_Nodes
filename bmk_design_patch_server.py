@@ -115,6 +115,8 @@ def _validate_config(config):
         raise ValueError("project_home 은 true 또는 false 여야 합니다")
     if type(config.smart_refs) is not bool:  # 쓰기 op 판정(is True)과 env 의 값이 갈리지 않게
         raise ValueError("smart_refs 는 true 또는 false 여야 합니다")
+    if type(config.full_edit) is not bool:
+        raise ValueError("full_edit 는 true 또는 false 여야 합니다")
     origin = _origin(config.public_origin) if config.public_origin else None
     if config.cookie_samesite not in ("Lax", "Strict", "None"):
         raise ValueError("cookie_samesite 는 Lax·Strict·None 중 하나여야 합니다")
@@ -657,6 +659,7 @@ class ServerConfig:
     default_ui: str = "v1"                     # ui 쿼리가 없을 때 주는 화면("v1"·"v2"). v2 여도 화면 파일이 없으면 v1 을 준다.
     project_home: bool = False
     smart_refs: bool = False                   # 새 화면이 다중 레퍼런스·역할 계약(Wave 1 묶음 1-A)에 맞춘 뒤 켠다. 꺼도 저장된 값은 계속 쓰인다.
+    full_edit: bool = False                    # 전체 화면 크롭 추가 · 목적 extract_solo 전환(Wave 2 묶음 2-A·2-C). 꺼도 저장된 것은 계속 쓰인다.
 
 
 class DevVerifier:
@@ -864,6 +867,7 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
             result["caps"]["v2_postprocess"] = config.postprocess and result["backend"] == "forge"
             # 쓰기 op·GET /refs 의 판정(board._smart_refs_enabled)과 같은 값: 요청이 속한 앱의 설정
             result["caps"]["v2_smart_refs"] = board.app_setting(request, board.SMART_REFS_ENABLED, config.smart_refs) is True
+            result["caps"]["v2_full_edit"] = board.app_setting(request, board.FULL_EDIT_ENABLED, config.full_edit) is True
             if accounts is not None:
                 result["caps"]["v2_forge_prompt"] = result["backend"] == "forge"
                 result["caps"].update(forge_import=bool(forge_routes), forge_save=bool(forge_routes))
@@ -1056,7 +1060,7 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
             return web.FileResponse(path, headers={"Content-Type": "application/octet-stream", "Cache-Control": "no-store",
                                     "Content-Disposition": "attachment; filename*=UTF-8''" + quote(os.path.basename(path), safe="")})
 
-        app = web.Application(middlewares=[public_json, protect], client_max_size=8 * 1024 ** 2,
+        app = web.Application(middlewares=[public_json, protect], client_max_size=10 * 1024 ** 2,
                               handler_args={"access_log": None})
         app[_SESSION_KEY], app[_RUNNER_KEY] = sessions, runner
         app[_LOGIN_FAILURES_KEY] = login_failures
@@ -1088,6 +1092,7 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
         app[board.MASK_STACK_ENABLED] = config.mask_stack
         app[board.PROJECT_HOME_ENABLED] = config.project_home
         app[board.SMART_REFS_ENABLED] = config.smart_refs
+        app[board.FULL_EDIT_ENABLED] = config.full_edit
         home_routes = ()
         if config.project_home:
             try:
@@ -1227,6 +1232,7 @@ def main(argv=None) -> int:
     parser.add_argument("--crop-model", action="store_true")
     parser.add_argument("--project-home", action="store_true")
     parser.add_argument("--smart-refs", action="store_true")
+    parser.add_argument("--full-edit", action="store_true")
     parser.add_argument("--mask-stack", action="store_true")
     parser.add_argument("--postprocess", action="store_true")
     parser.add_argument("--default-ui", choices=("v1", "v2"), default="v1")
@@ -1266,7 +1272,7 @@ def main(argv=None) -> int:
                           dev_handoff=args.dev_handoff, dev_parent_port=args.dev_parent_port,
                           cookie_samesite=args.cookie_samesite, workers=args.workers, trusted_proxies=tuple(args.trusted_proxy),
                           forge=forge_config, assist_model=args.assist_model, crop_model=args.crop_model,
-                          project_home=args.project_home, smart_refs=args.smart_refs,
+                          project_home=args.project_home, smart_refs=args.smart_refs, full_edit=args.full_edit,
                           mask_stack=args.mask_stack, postprocess=args.postprocess, default_ui=args.default_ui)
     try:
         config = _validate_config(config)

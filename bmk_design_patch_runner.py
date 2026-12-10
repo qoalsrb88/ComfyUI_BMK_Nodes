@@ -1465,7 +1465,9 @@ def _add_candidates(m: dict, req: dict, done: dict, warns: list[str]) -> list[st
                                 "variant": req.get("variant"), "model": req.get("model"), "quality": req.get("quality"),
                                  **({"complexity": req["complexity"]} if req.get("complexity") is not None else {}),
                                  **({"opts": req["opts"]} if req.get("opts") else {}),
-                                "backend": req.get("backend"), "tids": tids},
+                                "backend": req.get("backend"), "tids": tids,
+                                # 단독 인물 추출 틀로 만든 후보만(D779) — 분석·합성 규칙의 판정 표지(스펙의 목적을 나중에 바꿔도 그대로)
+                                **({"body_template": store.SOLO_TEMPLATE} if req.get("template_version") == store.SOLO_TEMPLATE else {})},
                 "quad": _quad(crop["rect"]), "picked": False, "z": None, "hand_mask": None,
             })
             have.add(key)

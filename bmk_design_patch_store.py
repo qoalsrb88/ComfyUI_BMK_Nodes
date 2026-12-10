@@ -1261,6 +1261,12 @@ MASK_STACK_FEATHER_MAX = 32      # 전체 페더 σ(캔버스 px)
 MASK_STACK_FADE_MAX = 256        # 4면 페이드 폭(캔버스 px) — 그 변 길이의 절반을 넘으면 절반으로 낮춰 계산한다(합성 쪽)
 POST_TOOLS = ("upscale", "bg_removal")
 POST_MAX_SIDE = 4096             # 파생본 그림 한 변의 상한(마스크 창 상한 4096² 과 같은 수)
+# 마스크 편집 창의 화소 상한(Wave 2 묶음 2-A D760). 읽기·합성은 전체 화면 크롭(4000×6000·5000×6000)까지 받고, 4096² 를 넘는 창을
+# 새로 저장하는 것은 전체 화면(is_full) 크롭에만 허용한다 — 일반 크롭은 예전 상한 그대로.
+MASK_MAX_PIXELS = 32_000_000
+MASK_SAVE_PIXELS = 4096 * 4096
+# 단독 인물 추출(Wave 2 묶음 2-C D779)의 본문 틀 이름 — 이 틀로 만든 Run 후보의 origin_info["body_template"] 에 남는다(다른 후보는 키 없음).
+SOLO_TEMPLATE = "dp-body/solo-1"
 POST_TOOL_NAMES = {"upscale": "업스케일", "bg_removal": "배경 제거"}
 POST_MODEL_NAMES = {"pid_upscale": "PiD 1.5 업스케일", "magnific_v2": "Magnific Precision V2", "RMBG-2.0": "RMBG 2.0"}  # 화면 표시 이름
 RECORD_HIST_KEEP = 20
@@ -1402,6 +1408,23 @@ def post_label(rec: dict) -> str:
     return text + (f" ×{scale}" if type(scale) is int else "")
 
 
+def cand_solo(cand: dict) -> bool:
+    """단독 인물 추출 틀(SOLO_TEMPLATE)로 만든 후보인가 — 후보를 등록할 때 남긴 표지로만 판정한다(D779). 스펙의 목적을 나중에 바꿔도
+    이미 만든 후보의 분석·합성 규칙은 바뀌지 않는다."""
+    info = cand.get("origin_info")
+    return isinstance(info, dict) and info.get("body_template") == SOLO_TEMPLATE
+
+
+def solo_cutout(m: dict, cand: dict, root: str | None = None) -> bool:
+    """단독 인물 추출 후보(★)에 배경 제거 파생본이 켜져 있고 실제로 쓰인다 → 합성·마스크 편집의 기준에서 자동 마스크를 뺀다(D779).
+    배경 제거가 준 알파에 변화량 자동 마스크를 또 곱하면 원본과 색이 비슷한 곳(얼굴 안쪽 등)이 뚫린다. 파생본이 꺼졌거나 파일을 쓸 수
+    없으면(원본 그림으로 합성) 자동 마스크 그대로. 그 밖의 후보는 늘 False — 지금까지의 합성과 같다."""
+    if not cand_solo(cand):
+        return False
+    post = cand_effective(m, cand, root)["post"]
+    return post is not None and post["tool"] == "bg_removal"
+
+
 def cand_effective(m: dict, cand: dict, root: str | None = None) -> dict:
     """합성·Export 가 읽을 그림 {file, size, post} — cand 가 ★(picked)이고 파생본 기록이 유효하고 켜져 있으면 파생본, 아니면 원본
     (post None). root 를 주면 경로·그림·기록 크기를 확인한다. 사용할 수 없으면 원본 + "lost"(호출자가 경고한다).
@@ -1481,7 +1504,7 @@ def _edit_version_ok(v, keys) -> bool:
     if not (isinstance(rect, list) and len(rect) == 4 and all(_plain_int(x, 0, 1 << 62) for x in rect)):
         return False
     x0, y0, x1, y1 = rect
-    if x1 <= x0 or y1 <= y0 or (x1 - x0) * (y1 - y0) > 4096 * 4096:
+    if x1 <= x0 or y1 <= y0 or (x1 - x0) * (y1 - y0) > MASK_MAX_PIXELS:
         return False
     if not isinstance(base, dict) or set(base) != {"src", "file", "ph", "ms"}:
         return False
@@ -2217,8 +2240,36 @@ def layout_rect_problem(rect: Any, canvas: Any) -> str | None:
     return None
 
 
-def check_layout_rect(rect: Any, canvas: Any) -> list[int]:
-    """서버 add/update 의 rect 검사: layout_rect_problem 이 무엇이든 내면 ValueError(한국어). 맞으면 [x0, y0, x1, y1]."""
+FULL_NAME = "000_전체화면"       # 전체 화면 크롭의 기본 이름(이미 있으면 000_전체화면-2 …)
+FULL_TARGET = "full canvas"       # 전체 화면 크롭의 타깃 A 문구(영문 — 한글 이름이 작성기의 타깃 이름으로 가지 않게)
+
+
+def crop_is_full(crop: Any, canvas: Any) -> bool:
+    """전체 화면 크롭인가(Wave 2 묶음 2-A D756) — is_full 이 true 이고 rect 가 캔버스 전체([0, 0, W, H])일 때만. 캔버스가 바뀌어
+    rect 가 어긋난 크롭은 일반 크롭으로 다룬다(validate_layout 이 경고한다)."""
+    return (isinstance(crop, dict) and crop.get("is_full") is True and isinstance(canvas, (list, tuple)) and len(canvas) == 2
+            and list(crop.get("rect") or ()) == [0, 0, canvas[0], canvas[1]])
+
+
+def full_crop_name(taken: Iterable[str]) -> str:
+    """전체 화면 크롭의 기본 이름 — FULL_NAME, 같은 이름(NFC·대소문자 무시)이 있으면 -2, -3 … 중 처음 비는 것."""
+    used = {_nfc(t).casefold() for t in taken}
+    name, k = FULL_NAME, 1
+    while name.casefold() in used:
+        k += 1
+        name = f"{FULL_NAME}-{k}"
+    return name
+
+
+def check_layout_rect(rect: Any, canvas: Any, *, is_full: bool = False) -> list[int]:
+    """서버 add/update 의 rect 검사: layout_rect_problem 이 무엇이든 내면 ValueError(한국어). 맞으면 [x0, y0, x1, y1].
+    is_full(전체 화면 크롭 — D758·D763): rect 는 캔버스 전체여야 하고, 긴 변·짧은 변 3:1 제한은 보지 않는다(생성할 수 있는지는
+    모델의 크기 판정이 본다)."""
+    if is_full:
+        x0, y0, x1, y1 = _rect_ints(rect, "rect")
+        if [x0, y0, x1, y1] != [0, 0, canvas[0], canvas[1]]:
+            raise ValueError(f"전체 화면 크롭의 사각형은 캔버스 전체 [0, 0, {canvas[0]}, {canvas[1]}] 여야 합니다: {list(rect)}")
+        return [x0, y0, x1, y1]
     problem = layout_rect_problem(rect, canvas)
     if problem == "outside":
         raise ValueError(f"사각형이 캔버스 {canvas[0]}x{canvas[1]} 밖으로 나갑니다: {list(rect)}")
@@ -2262,6 +2313,9 @@ def layout_sig(lay: dict) -> str:
     """Import 가 읽는 크롭 정의의 지문(sha256 앞 16자): 순서대로 id·name·rect·합성 레이어명(대상 문구)·psd_name(없으면 name).
     box·note·locked·psd 기준점·rev 는 넣지 않는다 — Import 캐시와 '반영됨' 표시용(매니페스트 source.layout.sig)."""
     rows = [[c["id"], c["name"], list(c["rect"]), layout_layer_name(c), c.get("psd_name") or c["name"]] for c in lay["crops"]]
+    for row, c in zip(rows, lay["crops"]):
+        if c.get("is_full") is True:  # 전체 화면 크롭(D756)만 한 칸 더 — 그 표지가 없는 레이아웃의 지문은 그대로다
+            row.append(True)
     return hashlib.sha256(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
 
 
@@ -2297,6 +2351,7 @@ def validate_layout(lay: Any) -> list[str]:
     warns: list[str] = []
     ids: set[str] = set()
     names: dict[str, str] = {}
+    full: str | None = None  # 전체 화면 크롭의 id
     for c in crops:
         if not isinstance(c, dict):
             raise ValueError(f"레이아웃 크롭이 객체가 아닙니다: {c!r}")
@@ -2330,12 +2385,24 @@ def validate_layout(lay: Any) -> list[str]:
             raise ValueError(f"크롭 {cid} note 는 {_LAYOUT_NOTE_MAX}자 이하 문자열이어야 합니다.")
         if not isinstance(c.get("locked", False), bool):
             raise ValueError(f"크롭 {cid} locked 는 true·false 여야 합니다: {c['locked']!r}")
+        if "is_full" in c:  # 전체 화면 크롭(D756) — 일반 크롭에는 이 키가 없다
+            if c["is_full"] is not True:
+                raise ValueError(f"크롭 {cid} is_full 은 true 만 씁니다(일반 크롭은 키를 뺌): {c['is_full']!r}")
+            if full is not None:
+                raise ValueError(f"전체 화면 크롭(is_full)은 하나만 둘 수 있습니다: {full}, {cid}")
+            full = cid
         want = [{"tid": t["tid"], "text": t["text"]} for t in targets] or [{"tid": "A", "text": ""}]
         if layout_parsed(c)["targets"] != want:
             raise ValueError(f"크롭 {cid} 대상 문구를 레이어명으로 합치면 다르게 읽힙니다: {layout_layer_name(c)!r}")
 
         problem = layout_rect_problem(rect, canvas)
-        if problem:
+        if cid == full:
+            # 캔버스 전체면 비 3:1 은 보지 않는다(D758). 캔버스가 바뀌어 어긋난 것은 구조 오류가 아니라 경고 — 일반 크롭으로 다뤄진다
+            problem = None if rect == [0, 0, canvas[0], canvas[1]] else "full"
+        if problem == "full":
+            warns.append(f"{name}: 전체 화면 크롭의 사각형 {rect} 이 캔버스 {canvas[0]}x{canvas[1]} 전체가 아님 — 일반 크롭으로 다룸"
+                         "(지우고 [전체 편집] 을 다시 추가)")
+        elif problem:
             warns.append(f"{name}: 사각형이 {'캔버스 밖' if problem == 'outside' else '비 3:1 초과'} {rect}")
         problem = _name_problem(name)
         if problem:
@@ -2478,6 +2545,8 @@ def layout_from_manifest(m: dict, snapshot: dict | None = None) -> dict:
         crops.append({"id": c["id"], "name": c["name"], "rect": [int(v) for v in c["rect"]],
                       "targets": [{"tid": t["tid"], "text": t["text"], "box": None} for t in targets],
                       "psd_name": c.get("psd_name") or c["name"], "note": ""})
+        if crop_is_full(c, m["canvas"]) and not any(o.get("is_full") for o in crops[:-1]):
+            crops[-1]["is_full"] = True  # 전체 화면 크롭(D756)은 레이아웃을 다시 시작해도 이어진다
     origin, at, shapes = src, time.strftime("%Y-%m-%d %H:%M:%S"), m["crops"]
     if src.get("layout"):
         if snapshot is None:
@@ -2519,7 +2588,7 @@ def layout_geom_checks(lay: dict) -> dict[str, list[dict]]:
         x0, y0, x1, y1 = rect = c["rect"]
         w, h = x1 - x0, y1 - y0
         long_, short = max(w, h), min(w, h)
-        if long_ > _LAYOUT_MAX_RATIO * short:
+        if long_ > _LAYOUT_MAX_RATIO * short and not crop_is_full(c, lay["canvas"]):  # 전체 화면 크롭(D756)은 비율 제한이 없다
             rows.append({"code": "L-ratio", "level": "error", "msg": f"비 {long_ / short:.2f}:1 — 3:1 이하로 줄이세요"})
         if x0 < 0 or y0 < 0 or x1 > W or y1 > H:
             rows.append({"code": "L-outside", "level": "warn", "msg": f"캔버스 {W}×{H} 밖으로 나감"})

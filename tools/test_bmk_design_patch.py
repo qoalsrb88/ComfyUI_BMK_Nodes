@@ -40362,12 +40362,13 @@ def mask_unit():
         check(dm.check_record(copy.deepcopy(rec)) == rec
               and dm.check_record(dict(rec, ops="가" * 200, hist=[h1] * 20))
               and dm.check_record(dict(rec, base={"src": "none", "file": None, "ph": None, "ms": "hand"}))
-              and dm.check_record(dict(rec, rect=[0, 0, 4096, 4096])),
-              "정상 기록 통과(경계: ops 200자·hist 20·기준 none·rect 정확히 4096²)")
+              and dm.check_record(dict(rec, rect=[0, 0, 4096, 4096]))
+              and dm.check_record(dict(rec, rect=[0, 0, 5000, 6000])) and dm.check_record(dict(rec, rect=[0, 0, 8000, 4000])),
+              "정상 기록 통과(경계: ops 200자·hist 20·기준 none·rect 4096² · 전체 화면 크롭의 30MP · 정확히 32,000,000 화소 — D760)")
         for label, r in (("모르는 키", dict(rec, extra=1)), ("빠진 키", {k: v for k, v in rec.items() if k != "at"}), ("목록", [rec]),
                          ("rect 실수", dict(rec, rect=[10.0, 20, 74, 68])), ("rect bool", dict(rec, rect=[True, 20, 74, 68])),
                          ("rect 음수", dict(rec, rect=[-1, 20, 74, 68])), ("rect 빈 창", dict(rec, rect=[10, 20, 10, 68])),
-                         ("rect 3개", dict(rec, rect=[10, 20, 74])), ("rect 4096² 초과", dict(rec, rect=[0, 0, 4097, 4096])),
+                         ("rect 3개", dict(rec, rect=[10, 20, 74])), ("rect 32,000,000 화소 초과", dict(rec, rect=[0, 0, 8001, 4000])),
                          ("file masks 밖", dict(rec, file="derived/k.png")), ("file ..", dict(rec, file="masks/../design_patch.json")),
                          ("file 하위 폴더", dict(rec, file="masks/a/b.png")), ("file 절대", dict(rec, file="C:/x/masks/k.png")),
                          ("file png 아님", dict(rec, file="masks/k.jpg")), ("file 이름 뒤 경로", dict(rec, file="masks/k_e_0123456789ab.png/../x.png")),
@@ -40575,9 +40576,9 @@ def mask_unit():
         rootr = project("k2race", [kr])
         bar, orig, res = threading.Barrier(2), dm.validate_png, {}
 
-        def gated(data_, rect_):
+        def gated(data_, rect_, **kw):
             bar.wait(timeout=10)
-            return orig(data_, rect_)
+            return orig(data_, rect_, **kw)
 
         def racer(i):
             try:
@@ -41624,19 +41625,19 @@ def mask_board_unit():
         st.update_manifest(root, lambda mm: cand(mm, kC).update(quad=quad_c))
         check(so == 422 and err_ok("GET /mask", 422, do_) and "캔버스 밖" in do_["error"],
               f"패치가 캔버스 밖(편집 창 없음) → 422 {{error}}(다시 받아도 그대로 — 409 는 늘 reason) {so} {do_}")
-        rb, keep_max = dB["rect"], bd.dmask.MAX_PIXELS
+        rb, keep_max = dB["rect"], bd.dmask.SAVE_MAX_PIXELS
         area = (rb[2] - rb[0]) * (rb[3] - rb[1])
-        try:  # 시험 캔버스는 4096² 보다 작아 상한을 이 창 넓이로 낮춰 경계를 본다(저장 validate_png 와 같은 값)
-            bd.dmask.MAX_PIXELS = area
+        try:  # 시험 캔버스는 4096² 보다 작아 상한을 이 창 넓이로 낮춰 경계를 본다(저장 validate_png 와 같은 값 — 일반 크롭의 저장 상한, D760)
+            bd.dmask.SAVE_MAX_PIXELS = area
             s_eq, _d = await h.jget(f"{API}/mask", root=key, key=kB)
-            bd.dmask.MAX_PIXELS = area - 1
+            bd.dmask.SAVE_MAX_PIXELS = area - 1
             s_big, d_big = await h.jget(f"{API}/mask", root=key, key=kB)
             s_bimg, _hd, b_bimg = await h.get(f"{API}/mask/img", **q_of(dB["base"]["url"]))
         finally:
-            bd.dmask.MAX_PIXELS = keep_max
+            bd.dmask.SAVE_MAX_PIXELS = keep_max
         check(s_eq == 200 and s_big == s_bimg == 422 and err_ok("GET /mask", 422, d_big) and "4096²" in d_big["error"]
               and err_ok("GET /mask/img", 422, json.loads(b_bimg.decode("utf-8"))),
-              f"편집 창 넓이 > 저장 상한(MAX_PIXELS) → GET /mask·/mask/img 422 {{error}}(칠한 뒤 [적용]마다 400 대신 열 때 알림 — 같으면 200) "
+              f"편집 창 넓이 > 저장 상한(SAVE_MAX_PIXELS) → GET /mask·/mask/img 422 {{error}}(칠한 뒤 [적용]마다 400 대신 열 때 알림 — 같으면 200) "
               f"{s_eq} {s_big} {s_bimg} {d_big}")
         s0 = csig()
         sts, seams = await h.jget(f"{API}/seams", root=key, v=s0)
@@ -41726,12 +41727,12 @@ def mask_board_unit():
         rev0, sig0 = st.load_manifest(root)["rev"], csig()
 
         async def chunks():
-            for _i in range(5):
+            for _i in range(9):  # 8 MiB(_MAX_PNG_BODY) 초과 — 길이 없이 보낸 본문
                 yield b"\0" * (1024 * 1024)
 
         rej = [("415", await h.save(kB, good, ctype="application/json"), 415, None),
-               ("413 content_length", await h.save(kB, good + b"\0" * (bd._MAX_PNG_BODY + 1 - len(good))), 413, None),
-               ("413 실제(chunked)", await h.save(kB, chunks()), 413, None),
+               ("413 content_length", await h.save(kB, good + b"\0" * (bd._MAX_PNG_BODY + 1 - len(good))), 413, "too_large"),
+               ("413 실제(chunked)", await h.save(kB, chunks()), 413, "too_large"),
                ("PNG 아님", await h.save(kB, b"not a png"), 400, None),
                ("RGBA", await h.save(kB, png(np.dstack([arr, arr, arr, arr]))), 400, None),
                ("4096² 초과", await h.save(kB, big.getvalue()), 400, None),
@@ -62460,8 +62461,9 @@ def ux_v2a_body_unit():
     # ── 판·이름(생성 조건 키의 재료 — 바꾸면 같은 글이 다시 과금 대상이 된다)
     check((dp.TEMPLATE_VERSION, dp.BODY_TEMPLATE, dp.BODY_VARIANT, dp.BODY_HEAD, dp.ASSIST_VERSION, dp.V2_KEY)
           == ("dp-prompt/1", "dp-body/1", "B1_body", "Request:", "dp-assist/1", "_v2"), "V2B 판·이름 고정")
-    check(dp.PURPOSES == ("correct", "add", "remove", "vary", "detail") and dp.BODY_ONLY_PURPOSES == ("remove", "vary", "detail"),
-          "V2B 목적 5종·본문 전용 3종")
+    check(dp.PURPOSES[:5] == ("correct", "add", "remove", "vary", "detail") and dp.BODY_ONLY_PURPOSES[:3] == ("remove", "vary", "detail")
+          and dp.PURPOSES[5:] == dp.BODY_ONLY_PURPOSES[3:] == ("extract_solo",),
+          "V2B 목적 5종·본문 전용 3종(+ Wave 2 묶음 2-C 의 extract_solo 가 맨 뒤에)")
 
     # ── 본문 경로 조립: 틀은 render 의 것, Target…Integration 만 바뀜
     for label, spec in (("단일", single), ("다중·가이드", multi), ("레퍼런스 없음", lone)):
@@ -67255,7 +67257,7 @@ def ux_v2c_core_unit():
                dict(edit_rec, rect=[0, 0, 4096, 4096]), dict(edit_rec, hist=[old_version] * 20),
                {}, dict(edit_rec, extra=1), {k: v for k, v in edit_rec.items() if k != "ops"}, dict(edit_rec, file="masks/../x.png"),
                dict(edit_rec, file="x.png"), dict(edit_rec, file=3), dict(edit_rec, rect=[0, 0, 8]), dict(edit_rec, rect=[0, 0, 8, True]),
-               dict(edit_rec, rect=[-1, 0, 8, 8]), dict(edit_rec, rect=[0, 0, 0, 8]), dict(edit_rec, rect=[0, 0, 4097, 4096]),
+               dict(edit_rec, rect=[-1, 0, 8, 8]), dict(edit_rec, rect=[0, 0, 0, 8]), dict(edit_rec, rect=[0, 0, 8001, 4000]),
                dict(edit_rec, rect=[0.0, 0, 8, 8]), dict(edit_rec, rect="0,0,8,8"), dict(edit_rec, base=None),
                dict(edit_rec, base=dict(hand_base, src="none")), dict(edit_rec, base=dict(hand_base, file=None)),
                dict(edit_rec, base=dict(hand_base, ms="edit")), dict(edit_rec, base=dict(hand_base, ph=3)),
@@ -67275,6 +67277,9 @@ def ux_v2c_core_unit():
     verdicts = [(st._mask_edit_valid({"mask_edits": {K: rec}}, K), dmask_ok(rec)) for rec in battery]
     check(all(a == b for a, b in verdicts) and [a for a, _ in verdicts[:6]] == [True] * 6 and not any(a for a, _ in verdicts[6:]),
           f"V2CC4 store 의 마스크 편집 형식 판정 = 마스크 모듈 check_record({sum(a == b for a, b in verdicts)}/{len(battery)})")
+    big_ok = dict(edit_rec, rect=[0, 0, 8000, 4000])
+    check(st._mask_edit_valid({"mask_edits": {K: big_ok}}, K) and dmask_ok(big_ok),
+          "V2CC4 32,000,000 화소 창의 기록은 두 판정 모두 유효(Wave 2 묶음 2-A D760 — 읽기 한도)")
     flipped = dict(m, cand_adjust={keys[5]: dict(xf, flip_v=True)})
     check(st.picked_stacks(flipped).get(keys[5]) == {"off": ["transform"]}, "V2CC4 뒤집기만 있어도 transform 끔은 효과")
 
@@ -70432,7 +70437,7 @@ def wave1a_core_unit():
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     out = Path(mkdtemp(prefix="wave1a_core_", dir=OUT_ROOT.resolve()))
 
-    check(bd.V2_CAPS[-1] == "v2_smart_refs" and bd.LOCAL_CAPS["v2_smart_refs"] is False, "W1C1 플래그는 V2_CAPS 맨 뒤 · 로컬판 false")
+    check("v2_smart_refs" in bd.V2_CAPS and bd.LOCAL_CAPS["v2_smart_refs"] is False, "W1C1 플래그는 V2_CAPS 에 있고 로컬판 false")
     check(srv.ServerConfig(str(out / "d0")).smart_refs is False, "W1C1 설정 기본값 꺼짐")
     for invalid in (1, 0, None, "true", "1"):
         expect_raises(lambda: srv.make_app(srv.ServerConfig(str(out / "bad"), dev_handoff=True, smart_refs=invalid)),
@@ -74131,6 +74136,1382 @@ def wave1c_invariant_unit():
 
 
 # ── Wave 1 묶음 1-C 끝 ────────────────────────────────────────────────
+
+
+# ── Wave 2 묶음 2-A·2-C 시작 ────────────────────────────────────────────
+# 전체 화면 편집(is_full — 명세 STUDIO_UX_V2_HYBRID_ROUND_SPEC D756–D765·D787) · 단독 인물 추출(extract_solo — D777–D779·D790) ·
+# 가짜 Forge 의 화풍 추출 모의 응답(백로그 BL-61 ④).
+#   wave2a_core_unit      store·mask·prompt·models·analysis 의 순수 함수(공용 자리)
+#   wave2a_layout_unit    레이아웃 쓰기(add·409 full_exists·400·되살리기) · Import 의 소스 · 분석·합성 계획 · 마스크 저장 한도
+#   wave2a_flow_unit      서버 모드: 플래그 · 스펙 응답 · 반영(Prepare) · AI 작성 · 패치별 모델 · 단독 인물 추출 · BL-61 ④
+#   wave2a_big_unit       24MP 캔버스(4000×6000): 분석 · GET /mask · POST /mask/save · 스택 · Export PSD (--quick 생략)
+#   wave2_invariant_unit  전체 화면 크롭·extract_solo 를 쓰지 않는 프로젝트의 바이트 불변(구현 전 판에서 뽑은 고정값)
+# render() 의 AST 지문(구현 전 판 ec504d9 — D762: render 는 0줄 수정, 전용 틀은 render_body 가 줄을 바꿔 조립한다)
+W2_RENDER_AST = "5abd9f07b5886c09fec5aced8fe00eece2ee66845dd5d1d8f272bd852aa519a9"
+W2_FULL_LINES = (
+    "- @image1: the full-canvas illustration to edit globally. This is the image to edit.",
+    "Canvas: Edit the entire @image1 canvas and output the finished full-frame image. Keep @image1's exact framing, composition,"
+    " camera perspective, aspect ratio, and subjects' alignment so the output registers cleanly onto @image1.",
+    "Preserve: Preserve all subjects' anatomy, faces, costumes, poses, and overall layout unless explicitly requested otherwise."
+    " Apply the requested global lighting, atmosphere, color grading, and contact shadows coherently across the whole image;"
+    " add no unrelated objects.")
+W2_SOLO_LINES = (
+    "- @image1: the source composition (rough sketch, 3D blocking, or multi-character canvas) containing the character to extract.",
+    "Canvas: Extract ONLY the requested solo character from @image1, keeping their exact framing, scale, pose, camera perspective,"
+    " and pixel position within the canvas so the isolated asset aligns back onto @image1.",
+    "Preserve: Remove all other characters, scenery, props not belonging to the target character, and ground shadows. Place the"
+    " isolated character alone on a clean, uniform, flat solid neutral background (no checkerboard, no gradients, no drop"
+    " shadows) ready for clean alpha cutout.")
+W2_OTHERS = " Use the other images only as described here; never take their framing, backgrounds, or unrelated content."
+
+
+def _w2_project(dp, out, name, size=(96, 144), rects=(("001_face", [8, 8, 40, 40]), ("002_hand", [48, 64, 88, 104])), seed=7, base=None):
+    """합성 프로젝트(캔버스 w×h · 일반 크롭들) — PSD 를 다시 읽지 않는 Import(_w1c_project 와 같은 틀: 지문이 같은 가짜 PSD)로 레이아웃을
+    반영한다. → (handle, root, base, apply() = 반영하고 매니페스트를 돌려줌)."""
+    w, h = size
+    base = texture(h, w, seed) if base is None else base
+    handle, root = _fx_project(dp, out, name, list(rects), base)
+    psd = Path(root, "cached.psd")
+    psd.write_bytes(b"cached")
+    os.utime(psd, (1700000000, 1700000000))
+    args = dict(psd_path=str(psd), crop_group="auto", clean_plate_layer="auto", base_layer="auto", crop_pixels_group="auto",
+                refs_dir="", glossary_path="")
+    m = store.load_manifest(root)
+    m["source"].update({k: args[k] for k in ("crop_group", "clean_plate_layer", "base_layer", "crop_pixels_group")})
+    m["source"].update(psd=psd.as_posix(), fingerprint=store.file_fingerprint(psd))
+    store.save_manifest(root, m)
+
+    def apply():
+        dp.BMKDesignPatchImportPSD().run(handle, **args)
+        return store.load_manifest(root)
+
+    return handle, root, base, apply
+
+
+def _w2_png(arr):
+    buf = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(arr)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _w2_refused(bd, call, label, status=None, reason=None, contains=None):
+    """보드 함수의 거절 — _Reject(상태·reason) 또는 ValueError(라우트에서는 400). 쓰지 않고 거절했는지는 호출자가 따로 본다."""
+    try:
+        call()
+    except bd._Reject as e:
+        check((status is None or e.status == status) and (reason is None or e.extra.get("reason") == reason)
+              and (contains is None or contains in e.message), f"{label} → {e.status} {e.extra.get('reason') or ''} {e.message}")
+    except ValueError as e:
+        check(status in (None, 400) and reason is None and (contains is None or contains in str(e)), f"{label} → 400 {e}")
+    else:
+        check(False, f"{label} — 거절 누락")
+
+
+def wave2a_core_unit():
+    """Wave 2 묶음 2-A·2-C 공용 자리 — 전체 화면 크롭 판정·이름·rect 검사 · 마스크 한도와 apply_stack 의 단축·float32 경로(D760) ·
+    목적 extract_solo 와 전용 틀(D762·D779) · 요청 크기와 저해상도 경고(D758) · gates_full(D759). --quick 포함."""
+    section("Wave 2 묶음 2-A·2-C — 공용 자리·순수 함수 (wave2a_core_unit)")
+    from tempfile import mkdtemp
+    from unittest.mock import patch
+    import bmk_design_patch_mask as dm
+    import bmk_design_patch_models as dpm
+
+    # ── store: 전체 화면 크롭 판정 · 기본 이름 · rect 검사
+    canvas = [400, 600]
+    full = {"id": "000_aaaaaa", "name": store.FULL_NAME, "rect": [0, 0, 400, 600], "is_full": True}
+    check(store.crop_is_full(full, canvas) and not store.crop_is_full(dict(full, rect=[0, 0, 400, 599]), canvas)
+          and not store.crop_is_full({k: v for k, v in full.items() if k != "is_full"}, canvas)
+          and not store.crop_is_full(dict(full, is_full=1), canvas) and not store.crop_is_full(full, None)
+          and not store.crop_is_full(full, [600, 400]) and not store.crop_is_full(None, canvas),
+          "W2C1 crop_is_full = is_full true 이고 rect 가 캔버스 전체일 때만")
+    check(store.FULL_NAME == "000_전체화면" and store.FULL_TARGET == "full canvas" and store.full_crop_name([]) == store.FULL_NAME
+          and store.full_crop_name(["001_a", "000_전체화면"]) == "000_전체화면-2"
+          and store.full_crop_name(["000_전체화면", "000_전체화면-2", "000_전체화면-3"]) == "000_전체화면-4"
+          and store.full_crop_name(["000_전체화면-2"]) == store.FULL_NAME
+          and all(store.check_crop_name(n, [])["name"] == n for n in ("000_전체화면", "000_전체화면-2")),
+          "W2C1 기본 이름 000_전체화면(겹치면 -2, -3 …) — 크롭 이름 규칙을 지킨다")
+    pano = [9000, 2000]
+    check(store.check_layout_rect([0, 0, 9000, 2000], pano, is_full=True) == [0, 0, 9000, 2000]
+          and store.check_layout_rect([0, 0, 400, 600], canvas, is_full=True) == [0, 0, 400, 600], "W2C1 전체 화면 rect 는 3:1 제한 면제(D758)")
+    expect_raises(lambda: store.check_layout_rect([0, 0, 9000, 2000], pano), "W2C1 일반 크롭의 3:1 제한은 그대로")
+    expect_raises(lambda: store.check_layout_rect([0, 0, 8999, 2000], pano, is_full=True), "W2C1 전체 화면 rect ≠ 캔버스 전체 거절",
+                  contains="캔버스 전체")
+    expect_raises(lambda: store.check_layout_rect([8, 8, 40, 40], canvas, is_full=True), "W2C1 전체 화면 rect 가 일부면 거절", contains="캔버스 전체")
+    check((store.MASK_MAX_PIXELS, store.MASK_SAVE_PIXELS, store.SOLO_TEMPLATE, store.POST_MAX_SIDE)
+          == (32_000_000, 4096 * 4096, "dp-body/solo-1", 4096), "W2C1 상수(D760 한도 · D779 틀 이름 · D764 후보정 변 상한 그대로)")
+    solo = {"origin_info": {"body_template": "dp-body/solo-1"}}
+    check(store.cand_solo(solo) and not any(store.cand_solo(c) for c in ({}, {"origin_info": None}, {"origin_info": {}},
+                                                                         {"origin_info": {"body_template": "dp-body/1"}},
+                                                                         {"origin_info": {"body_template": "dp-body/full-1"}})),
+          "W2C1 cand_solo = origin_info.body_template 이 단독 인물 틀일 때만")
+
+    # ── mask: 한도 · 저장 검사 · apply_stack
+    check((dm.MAX_PIXELS, dm.SAVE_MAX_PIXELS) == (32_000_000, 4096 * 4096) and dm.save_limit() == dm.save_limit(False) == 4096 * 4096
+          and dm.save_limit(True) == 32_000_000 and dm.limit_text() == "4096² 픽셀" and dm.limit_text(True) == "32,000,000 픽셀",
+          "W2C2 읽기·합성 한도 32MP · 저장 한도는 전체 화면 크롭만 32MP(그 밖은 4096²)")
+    msgs = []
+    for lim in (dm.save_limit(), dm.save_limit(True)):
+        try:
+            dm._check_rect([0, 0, 8000, 4001], limit=lim)
+            msgs.append(None)
+        except ValueError as e:
+            msgs.append(str(e))
+    check(msgs == ["rect 가 잘못되었습니다(음수·빈 창·4096² 초과): [0, 0, 8000, 4001]",
+                   "rect 가 잘못되었습니다(음수·빈 창·32,000,000 화소 초과): [0, 0, 8000, 4001]"],
+          f"W2C2 창 검사의 거절 문구 — 일반 한도는 지금까지의 문구 그대로 {msgs}")
+    buf = io.BytesIO()
+    Image.new("L", (4097, 4096)).save(buf, "PNG")
+    over = buf.getvalue()
+    expect_raises(lambda: dm.validate_png(over), "W2C2 일반 저장: 4096² 초과 PNG 거절", contains="4096² 픽셀")
+    check(dm.validate_png(over, big=True).shape == (4096, 4097), "W2C2 전체 화면 크롭의 저장: 4096² 초과 PNG 통과")
+    rect = [3, 5, 43, 29]
+    ones = {"arr": np.full((24, 40), 255, np.uint8), "left": 3, "top": 5, "bg": 255}
+    zero_edge = {"feather": 0, "fade": {"top": 0, "bottom": 0, "left": 0, "right": 0}}
+    effects = [{}] + [{"opacity": o} for o in range(101)] + [{"edge": zero_edge}, {"edge": zero_edge, "opacity": 33}]
+    bad = []
+    for effect in effects:
+        fast, slow = dm.apply_stack(None, rect, effect), dm.apply_stack(ones, rect, effect)
+        if (not np.array_equal(fast["arr"], slow["arr"]) or fast["arr"].dtype != np.uint8 or fast["arr"].shape != (24, 40)
+                or (fast["left"], fast["top"], fast["bg"]) != (3, 5, 0)):
+            bad.append(effect)
+    check(not bad, f"W2C2 기준 마스크 없음 + 불투명도만 = 단축 경로(상수 배열) — 전부 255 인 마스크의 일반 경로와 같은 값(0–100 전부) {bad[:3]}")
+    rng = np.random.default_rng(5)
+    painted = {"arr": rng.integers(0, 256, (24, 40), dtype=np.uint8), "left": 3, "top": 5, "bg": 0}
+    fx = [{"edge": {"feather": 2.5, "fade": {"top": 4, "bottom": 0, "left": 7, "right": 2}}, "opacity": 61}, {"opacity": 50},
+          {"edge": {"feather": 0, "fade": {"top": 3, "bottom": 3, "left": 0, "right": 0}}}]
+    want64 = [dm.apply_stack(painted, rect, e)["arr"] for e in fx] + [dm.apply_stack(None, rect, fx[0])["arr"]]
+    calls = []
+    real_full = np.full
+    with patch.object(store, "MASK_SAVE_PIXELS", 10), patch.object(np, "full", side_effect=lambda *a, **k: (calls.append(a[2:]), real_full(*a, **k))[1]):
+        got32 = [dm.apply_stack(painted, rect, e, big=True)["arr"] for e in fx] + [dm.apply_stack(None, rect, fx[0], big=True)["arr"]]
+    check(all(a.dtype == np.uint8 and np.abs(a.astype(int) - b.astype(int)).max() <= 1 for a, b in zip(want64, got32))
+          and calls and all(c == (np.float32,) for c in calls),
+          "W2C2 전체 화면 크롭(big)의 4096² 를 넘는 창은 float32 로 계산(값 차이 ≤ 1)")
+    calls.clear()
+    with patch.object(store, "MASK_SAVE_PIXELS", 10), patch.object(np, "full", side_effect=lambda *a, **k: (calls.append(a[2:]), real_full(*a, **k))[1]):
+        plain_big = [dm.apply_stack(painted, rect, e)["arr"] for e in fx] + [dm.apply_stack(None, rect, fx[0])["arr"]]
+    check(all(np.array_equal(a, b) for a, b in zip(want64, plain_big)) and calls and all(c == (np.float64,) for c in calls),
+          "W2C2 일반 크롭의 큰 창은 지금까지의 float64 그대로(비트 동일) — float32 는 전체 화면 크롭에만")
+    calls.clear()
+    with patch.object(np, "full", side_effect=lambda *a, **k: (calls.append(a[2:]), real_full(*a, **k))[1]):
+        again = [dm.apply_stack(painted, rect, e, big=True)["arr"] for e in fx]
+    check(all(np.array_equal(a, b) for a, b in zip(want64, again)) and all(c == (np.float64,) for c in calls),
+          "W2C2 4096² 이하의 창은 전체 화면 크롭이어도 float64(비트 그대로)")
+    base_fp = {"src": "auto", "file": "derived/a.png", "ph": "p", "ms": "hand_else_auto"}
+    cand, entry = {"hand_mask": None}, {"automask": "derived/a.png", "params_hash": "p"}
+    hand = {"hand_mask": {"file": "masks/h.png"}}
+    check(dm.base_fp(cand, entry, "hand_else_auto") == dm.base_fp(cand, entry, "hand_else_auto", no_auto=False) == base_fp
+          and dm.base_fp(cand, entry, "hand_else_auto", no_auto=True) == dict(base_fp, src="none", file=None)
+          and dm.base_source(hand, entry, "auto", no_auto=True) == ("hand", "masks/h.png")
+          and dm.base_source(hand, entry, "auto") == ("auto", "derived/a.png"),
+          "W2C2 기준 지문: no_auto(배경 제거한 단독 인물 ★)면 자동 마스크 자리에 손 마스크(없으면 none) — 그 밖은 그대로")
+
+    # ── prompt: 목적 · 틀 이름 · 기본 지시 · 지문 · 상태
+    check(P.PURPOSES == ("correct", "add", "remove", "vary", "detail", "extract_solo") and P.SOLO_PURPOSE == "extract_solo"
+          and P.BODY_ONLY_PURPOSES == ("remove", "vary", "detail", "extract_solo"), "W2C3 여섯째 목적 extract_solo(앞의 다섯은 그대로)")
+    tree = ast.parse(Path(P.__file__).read_text(encoding="utf-8"))
+    render_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "render")
+    check(hashlib.sha256(ast.dump(render_fn).encode()).hexdigest() == W2_RENDER_AST, "W2C3 render() 는 구현 전 판과 AST 가 같다(D762)")
+    check(P.BODY_TEMPLATE == "dp-body/1" == P.body_template(None) == P.body_template({"purpose": "correct"}) == P.body_template({"purpose": "vary"}, False)
+          and P.BODY_TEMPLATE_FULL == "dp-body/full-1" == P.body_template(None, True) == P.body_template({"purpose": "vary"}, True)
+          and P.BODY_TEMPLATE_SOLO == "dp-body/solo-1" == P.body_template({"purpose": "extract_solo"})
+          == P.body_template({"purpose": "extract_solo"}, True), "W2C3 틀 이름: 일반 dp-body/1 · 전체 화면 full-1 · 단독 인물 solo-1(전체 화면에서도 먼저)")
+    default = {"purpose": "correct", "user_instruction_ko": "", "ai_auto": True, "prompt": None}
+    given = {"purpose": "vary", "user_instruction_ko": "x", "ai_auto": False, "prompt": None}
+    eff = P.v2_effective(None, True)
+    eff["purpose"] = "changed"
+    check(P.v2_effective(None) is None and P.v2_effective(None, False) is None and P.v2_effective(None, True) == default == P.V2_DEFAULT
+          and P.v2_effective(given, True) is given and P.v2_effective(given) is given, "W2C3 전체 화면 크롭은 _v2 가 없어도 기본 지시(사본)")
+    model = "gpt-image-2.6-sunburst"
+    v2 = P.v2_of(P.v2_update({}, purpose="vary", user_instruction_ko="노을빛으로"))
+    plain_hash, manual_hash = P.v2_input_hash(v2, model, []), P.v2_input_hash(v2, model, [], manual=True)
+    check(P.v2_input_hash(v2, model, [], is_full=False) == plain_hash != P.v2_input_hash(v2, model, [], is_full=True)
+          and P.v2_input_hash(v2, model, [], manual=True, is_full=False) == manual_hash != P.v2_input_hash(v2, model, [], manual=True, is_full=True)
+          and P.v2_input_hash(v2, model, [], style_note="Ink.", is_full=True) != P.v2_input_hash(v2, model, [], is_full=True),
+          "W2C3 작성 지문: 전체 화면 크롭만 재료 한 칸이 더 든다(AI·직접 입력 모두)")
+    none_state, full_state = P.v2_state(None, model, []), P.v2_state(None, model, [], is_full=True)
+    check(none_state == P.v2_state(None, model, [], is_full=False) and none_state["state"] == "template"
+          and full_state["state"] == "blocked" and "프롬프트가 없습니다" in full_state["why"]
+          and full_state["input_hash"] == P.v2_input_hash(default, model, [], is_full=True),
+          "W2C3 _v2 없는 전체 화면 크롭 = 템플릿 경로가 아니라 「쓸 글 없음」(작업 없음 — D762)")
+    solo_v2 = P.v2_of(P.v2_update({}, purpose="extract_solo"))
+    check(P.v2_state(solo_v2, model, [])["state"] == "blocked" and P.v2_state(P.v2_of(P.v2_update({}, purpose="correct")), model, [])["state"] == "template",
+          "W2C3 extract_solo 는 본문이 있어야 생성(지시문이 없어도) — correct 는 지금처럼 템플릿")
+    body = "Relight the whole scene at dusk in @image1."
+    written = P.v2_of(P.v2_update(P.v2_update({}, purpose="vary", user_instruction_ko="노을빛으로"), prompt={
+        "source": "manual", "body_en": body, "summary_ko": "", "input_hash": P.v2_input_hash(v2, model, [], manual=True, is_full=True),
+        "written_at": "2026-12-10T00:00:00+00:00"}))
+    check(P.v2_state(written, model, [], 1, is_full=True)["state"] == "body" and P.v2_state(written, model, [], 1)["state"] == "blocked",
+          "W2C3 전체 화면 크롭의 직접 입력 글은 그 크롭의 지문으로만 통한다")
+
+    # ── prompt: 전용 틀의 조립(render_body)
+    dp = _dp_package()
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="w2a_core_", dir=OUT_ROOT.resolve()))
+    _h, root = _fx_project(dp, out, "core", [("001_face", [8, 8, 40, 40])], texture(64, 96, 3))
+    crop = store.load_manifest(root)["crops"][0]
+    spec = P.spec_from_manifest(crop, None, "", {}, {})
+    spec = dict(spec, preserve=["the face"], notes="Keep it soft.")
+    plain, full_r, solo_r = (P.render_body(spec, body, template=t) for t in (P.BODY_TEMPLATE, P.BODY_TEMPLATE_FULL, P.BODY_TEMPLATE_SOLO))
+    check(plain == P.render_body(spec, body) and set(plain) == set(full_r) == set(solo_r) == {"prompt", "images", "legend"}
+          and plain["images"] == full_r["images"] == solo_r["images"], "W2C4 틀 인자를 안 주면 지금까지의 본문 틀 · 반환 키·그림 순서는 같다")
+    for label, got, lines_want in (("전체 화면", full_r, W2_FULL_LINES), ("단독 인물", solo_r, W2_SOLO_LINES)):
+        a, b = plain["prompt"].split("\n"), got["prompt"].split("\n")
+        diff = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        check(len(a) == len(b) and [b[i] for i in diff] == list(lines_want) and a[diff[0]].startswith("- @image1: the canvas: a crop")
+              and a[diff[1]].startswith("Canvas: Edit @image1") and a[diff[2]].startswith("Preserve: Leave everything outside")
+              and "especially the face" in a[diff[2]] and got["legend"] == [lines_want[0], *plain["legend"][1:]]
+              and b[-1] == "Notes: Keep it soft." and P.BODY_HEAD in b and body in b,
+              f"W2C4 {label} 틀 = 본문 틀에서 @image1 범례·Canvas·Preserve 세 줄만 바뀜(명세 문구 그대로 · Request·Notes 는 그대로)")
+    expect_raises(lambda: P.render_body(spec, body, template="dp-body/none"), "W2C4 모르는 틀 이름 거절", contains="모르는 본문 틀")
+    ref = out / "ref.png"
+    Image.fromarray(texture(32, 32, 9)).save(ref)
+    with_ref = copy.deepcopy(spec)
+    with_ref["targets"][0]["refs"] = [str(ref)]
+    try:
+        plain_ref = P.render_body(with_ref, body)
+        full_ref = P.render_body(with_ref, body, template=P.BODY_TEMPLATE_FULL)
+        canvas_line = next(line for line in full_ref["prompt"].split("\n") if line.startswith("Canvas: "))
+        check(len(plain_ref["images"]) == 2 and canvas_line == W2_FULL_LINES[1] + W2_OTHERS and full_ref["legend"][1:] == plain_ref["legend"][1:],
+              "W2C4 레퍼런스가 있으면 Canvas 줄 끝의 「다른 그림은 여기 적힌 대로만」 문장과 레퍼런스 범례는 남는다")
+    except ValueError as e:
+        check(False, f"W2C4 레퍼런스가 있는 스펙의 전용 틀 조립 실패: {e}")
+
+    # ── models: 요청 크기 · 저해상도 경고(D758)
+    gpt = store.gpt_output_size
+    rows = {n: dpm.full_request(n, 4000, 6000, "user_k", dpm.job_opts(n), gpt_size=gpt) for n in dpm.names(True)}
+    check(dpm.FULL_4K_PIXELS == 8_000_000 and rows["seedream-5.5-4k"] == {"request_size": [2350, 3526], "low_res_warn": False}
+          and rows["ideogram-4.6"] == {"request_size": [3328, 4992], "low_res_warn": False},
+          f"W2C5 4000×6000: Seedream 5.5 4K(8.29MP)·Ideogram 4.6(16.6MP)은 경고 없음 {rows['seedream-5.5-4k']} {rows['ideogram-4.6']}")
+    low = ("seedream-5.5", "ideogram-4.5", "nano-banana-2.1", "nano-banana-2", "nano-banana-pro")
+    check(all(rows[n]["low_res_warn"] is True and rows[n]["request_size"][0] * rows[n]["request_size"][1] * 2 < 24_000_000 for n in low)
+          and rows["seedream-5.5"]["request_size"] == [1754, 2632],
+          f"W2C5 4000×6000: 2K 모델은 경고(요청 화소 < 원화의 절반 · 4K급 미만 · 목록에 더 큰 모델) {[rows[n] for n in low]}")
+    gpts = [n for n in dpm.names(True) if not dpm.is_forge_only(n)]
+    check(gpts and all(rows[n] == {"request_size": [2336, 3520], "low_res_warn": False} for n in gpts),
+          "W2C5 4000×6000: GPT 계열(8.2MP = 4K급)은 경고 없음")
+    nb4k = dpm.full_request("nano-banana-2.1", 4000, 6000, "user_k", dpm.job_opts("nano-banana-2.1", {"image_size": "4K"}), gpt_size=gpt)
+    nb1k = dpm.full_request("nano-banana-2.1", 4000, 6000, "user_k", dpm.job_opts("nano-banana-2.1", {"image_size": "1K"}), gpt_size=gpt)
+    check(nb4k == {"request_size": [3392, 5056], "low_res_warn": False} and nb1k == {"request_size": [848, 1264], "low_res_warn": True},
+          "W2C5 같은 모델도 옵션(4K·1K)에 따라 판정이 갈린다 — 크롭의 효과 옵션으로 잰다")
+    small = dpm.full_request("seedream-5.5", 1024, 1536, "user_k", dpm.job_opts("seedream-5.5"), gpt_size=gpt)
+    check(small["low_res_warn"] is False and small["request_size"][0] * small["request_size"][1] * 2 >= 1024 * 1536,
+          f"W2C5 원화의 절반 이상을 요청하면 경고 없음 {small}")
+    with patch.object(dpm, "names", return_value=("seedream-5.5", "ideogram-4.5")):
+        alone = dpm.full_request("seedream-5.5", 4000, 6000, "user_k", dpm.job_opts("seedream-5.5"), gpt_size=gpt)
+    check(alone == {"request_size": [1754, 2632], "low_res_warn": False}, "W2C5 목록에 더 큰 화소를 요청하는 모델이 없으면 경고 없음")
+    wide = dpm.full_request("nano-banana-2.1", 9000, 2000, "user_k", dpm.job_opts("nano-banana-2.1"), gpt_size=gpt)
+    check(isinstance(wide.get("request_problem"), str) and wide["request_problem"] and "request_problem" not in rows["seedream-5.5"],
+          "W2C5 크기 판정의 문제 글은 있을 때만 request_problem 으로")
+    for n in ("seedream-5.5", "gpt-image-2.6-sunburst"):
+        opts = dpm.job_opts(n)
+        want = (dpm.output_size(n, 4000, 6000, "user_k", opts=opts) if dpm.is_forge_only(n) else gpt(4000, 6000, "user_k"))[:2]
+        check(dpm.request_size(n, 4000, 6000, "user_k", opts, gpt_size=gpt)[:2] == tuple(want), f"W2C5 요청 크기 = Prepare 의 크기 계산과 같은 함수 {n}")
+
+    # ── analysis: 전체 화면 크롭의 게이트 = 마스크가 전부 1 인 gates
+    rng = np.random.default_rng(11)
+    b0 = rng.integers(40, 256, (37, 29, 3), dtype=np.uint8)
+    c0 = np.clip(b0.astype(np.int16) + rng.integers(-60, 60, b0.shape), 9, 255).astype(np.uint8)
+    banded = c0.copy()
+    banded[:3] = 0
+    banded[:, -2:] = 2
+    dark_base = b0.copy()
+    dark_base[:3] = 1  # 원본도 근흑인 줄은 검은 띠가 아니다
+    rgba = np.dstack([b0, np.full(b0.shape[:2], 255, np.uint8)])
+    rgba[:5, :, 3] = 0  # 무효(알파 0) 줄이 후보에서 근흑이면 검은 띠다
+    cases = (("그대로", b0, c0), ("검은 띠", b0, banded), ("원본도 근흑", dark_base, banded), ("RGBA 무효 줄", rgba, banded),
+             ("float", b0.astype(np.float32) / 255.0, banded.astype(np.float32) / 255.0))
+    bad = []
+    for label, base_img, cand_img in cases:
+        ones_mask = np.ones(base_img.shape[:2], np.float32)
+        for reg in (None, {"applied": True}, {"applied": False}):
+            for step in (1, 7, 512):
+                if an.gates_full(base_img, cand_img, reg, rows=step) != an.gates(base_img, cand_img, ones_mask, reg):
+                    bad.append((label, reg, step))
+    check(not bad and an.gates_full(b0, banded, None)["fails"] == ["black_band"] and an.gates_full(b0, c0, None)["fails"] == [],
+          f"W2C6 gates_full = gates(전부 1 인 마스크) — 줄 묶음 크기와 무관 {bad[:3]}")
+
+
+def _w2_layout_writes(dp, out):
+    """레이아웃 쓰기의 계약(D756·D763·D765) — 프로젝트 하나로. → (handle, root, base, apply, 전체 화면 크롭 id)."""
+    bd, st = dp.board, dp.store
+    W, H = 96, 144
+    handle, root, base, apply = _w2_project(dp, out, "layout")
+    m0 = st.load_manifest(root)
+    rev = bd.layout_start(root)["rev"]
+    lay0 = st.load_layout(root)
+    sig0, state0 = st.layout_sig(lay0), json.dumps(bd.layout_state(root)["crops"], ensure_ascii=False, sort_keys=True)
+    check(not any("is_full" in c for c in lay0["crops"]) and '"is_full"' not in state0, "W2L1 일반 크롭에는 is_full 키가 없다(파일·GET /layout)")
+    normal = lay0["crops"][0]["id"]
+    _w2_refused(bd, lambda: bd.layout_crop(root, rev, "add", {"is_full": True}), "W2L1 플래그 꺼짐: 전체 화면 크롭 추가", 400, contains="꺼져")
+    _w2_refused(bd, lambda: bd.layout_crop(root, rev, "add", {"is_full": "true"}, full_edit=True), "W2L1 is_full 형식(문자열)", 400)
+    _w2_refused(bd, lambda: bd.layout_crop(root, rev, "add", {"is_full": 1}, full_edit=True), "W2L1 is_full 형식(숫자)", 400)
+    _w2_refused(bd, lambda: bd.layout_crop(root, rev, "delete", {"id": normal, "is_full": True}, full_edit=True), "W2L1 delete 에 is_full", 400)
+    _w2_refused(bd, lambda: bd.layout_crop(root, rev, "add", {"is_full": False}, full_edit=True), "W2L1 is_full false 의 add 는 name·rect 필수", 400)
+    _w2_refused(bd, lambda: bd.layout_crop(root, rev, "add", {"is_full": True, "rect": [0, 0, W, H - 1]}, full_edit=True),
+                "W2L1 전체 화면 add 에 캔버스 전체가 아닌 rect", 400, contains="캔버스 전체")
+    check(st.load_layout(root) == lay0, "W2L1 거절은 레이아웃을 쓰지 않는다")
+
+    added = bd.layout_crop(root, rev, "add", {"is_full": True}, full_edit=True)
+    lay = st.load_layout(root)
+    fc = lay["crops"][-1]
+    check(added["ok"] and added["rev"] == lay["rev"] == rev + 1 and added["crop"]["id"] == fc["id"] and added["crop"]["is_full"] is True
+          and added["crop"]["rect"] == fc["rect"] == [0, 0, W, H] and fc["name"] == "000_전체화면" and fc["is_full"] is True
+          and fc["targets"] == [{"tid": "A", "text": "full canvas", "box": None}] and lay["crops"][:2] == lay0["crops"]
+          and st.validate_layout(lay) == st.validate_layout(lay0),
+          f"W2L2 add {{is_full: true}}: rect·이름·대상 기본값 · 기존 크롭 줄 그대로 {added['crop']}")
+    check(st.layout_sig(lay) != sig0 and st.layout_sig(dict(lay, crops=lay["crops"][:2])) == sig0
+          and st.layout_sig(dict(lay, crops=[*lay["crops"][:2], {k: v for k, v in fc.items() if k != "is_full"}])) != st.layout_sig(lay),
+          "W2L2 layout_sig: 전체 화면 크롭의 줄에만 한 칸이 더 든다 — 그 표지가 없는 레이아웃의 지문은 그대로")
+    rows = bd.layout_state(root)["crops"]
+    check([r.get("is_full") for r in rows] == [None, None, True]
+          and json.dumps(rows[:2], ensure_ascii=False, sort_keys=True) == json.dumps(json.loads(state0), ensure_ascii=False, sort_keys=True)
+          or [("is_full" in r) for r in rows] == [False, False, True],
+          "W2L2 GET /layout: 전체 화면 크롭의 줄에만 is_full true")
+    rev = lay["rev"]
+    _w2_refused(bd, lambda: bd.layout_crop(root, rev, "add", {"is_full": True}, full_edit=True), "W2L3 둘째 전체 화면 크롭", 409, "full_exists")
+    _w2_refused(bd, lambda: bd.layout_crop(root, rev, "add", {"is_full": True, "name": "009_또전체"}, full_edit=True),
+                "W2L3 이름을 바꿔도 둘째는 거절", 409, "full_exists")
+    _w2_refused(bd, lambda: bd.layout_crop(root, rev, "update", {"id": fc["id"], "rect": [0, 0, W, H - 8]}), "W2L3 전체 화면 크롭의 rect 변경", 400,
+                contains="바꿀 수 없습니다")
+    _w2_refused(bd, lambda: bd.layout_crop(root, rev, "update", {"id": fc["id"], "is_full": False}), "W2L3 is_full 끄기(update)", 400,
+                contains="바꿀 수 없습니다")
+    _w2_refused(bd, lambda: bd.layout_crop(root, rev, "update", {"id": normal, "is_full": True}, full_edit=True), "W2L3 일반 크롭을 전체 화면으로(update)", 400,
+                contains="바꿀 수 없습니다")
+    check(st.load_layout(root) == lay, "W2L3 거절은 레이아웃을 쓰지 않는다")
+    noted = bd.layout_crop(root, rev, "update", {"id": fc["id"], "note": "조명 전체", "rect": [0, 0, W, H], "is_full": True,
+                                                  "targets": [{"tid": "A", "text": "whole scene", "box": None}]})
+    lay = st.load_layout(root)
+    check(noted["crop"]["is_full"] is True and lay["crops"][-1]["note"] == "조명 전체" and lay["crops"][-1]["is_full"] is True
+          and lay["crops"][-1]["rect"] == [0, 0, W, H] and lay["crops"][-1]["targets"][0]["text"] == "whole scene",
+          "W2L3 전체 화면 크롭의 메모·대상은 일반 크롭처럼 고친다(같은 rect·is_full 을 다시 보내는 것은 받는다)")
+    moved = bd.layout_crop(root, lay["rev"], "update", {"id": normal, "rect": [8, 8, 44, 40]})
+    check("is_full" not in moved["crop"] and "is_full" not in st.load_layout(root)["crops"][0], "W2L3 일반 크롭의 update 는 그대로(is_full 키 없음)")
+    bd.layout_crop(root, moved["rev"], "update", {"id": normal, "rect": [8, 8, 40, 40]})
+
+    # 검증: 손으로 고친 파일
+    lay = st.load_layout(root)
+    two = copy.deepcopy(lay)
+    two["crops"][0]["is_full"] = True
+    expect_raises(lambda: st.validate_layout(two), "W2L4 전체 화면 크롭 둘 — 검증 거절", contains="하나만")
+    off = copy.deepcopy(lay)
+    off["crops"][-1]["is_full"] = False
+    expect_raises(lambda: st.validate_layout(off), "W2L4 is_full false 는 쓰지 않는다(키를 뺌) — 검증 거절", contains="true 만")
+    grown = copy.deepcopy(lay)
+    grown["canvas"] = [W + 16, H]
+    warns = st.validate_layout(grown)
+    check(any("전체가 아님" in w for w in warns) and not st.crop_is_full(grown["crops"][-1], grown["canvas"]),
+          f"W2L4 캔버스가 바뀌어 rect 가 어긋난 전체 화면 크롭 = 경고 + 일반 크롭으로 다룸 {warns}")
+
+    # 지우고 되살리기(실행 취소) — 플래그가 꺼져 있어도 전체 화면으로 되살아난다
+    rev = lay["rev"]
+    gone = bd.layout_crop(root, rev, "delete", {"id": fc["id"]})
+    check(not any(c.get("is_full") for c in st.load_layout(root)["crops"]), "W2L5 전체 화면 크롭 지우기")
+    back = bd.layout_crop(root, gone["rev"], "add", {"id": fc["id"], "name": lay["crops"][-1]["name"], "rect": [0, 0, W, H], "restore_rev": rev,
+                                                     "note": "조명 전체", "targets": [{"tid": "A", "text": "whole scene", "box": None}]})
+    restored = st.load_layout(root)["crops"]
+    check(back["crop"]["is_full"] is True and restored[-1] == lay["crops"][-1] and gone["index"] == 2,
+          f"W2L5 실행 취소의 되살리기는 플래그와 무관하게 전체 화면으로(같은 id·자리) {restored[-1]}")
+    again = bd.layout_crop(root, back["rev"], "delete", {"id": fc["id"]})
+    _w2_refused(bd, lambda: bd.layout_crop(root, again["rev"], "add", {"id": fc["id"], "name": "000_전체화면", "rect": [0, 0, W, H]}),
+                "W2L5 되살릴 판 없이 캔버스 전체 사각형을 일반 크롭으로 넣기는 일반 규칙대로", None) if H > 3 * W or W > 3 * H else None
+    plain = bd.layout_crop(root, again["rev"], "add", {"id": fc["id"], "name": "000_전체화면", "rect": [0, 0, W, H]})
+    check("is_full" not in plain["crop"] and "is_full" not in st.load_layout(root)["crops"][-1],
+          "W2L5 is_full 도 되살릴 판도 없는 add 는 캔버스 전체 사각형이어도 일반 크롭")
+    bd.layout_crop(root, plain["rev"], "delete", {"id": plain["crop"]["id"]})
+    back = bd.layout_crop(root, plain["rev"] + 1, "add", {"id": fc["id"], "name": lay["crops"][-1]["name"], "rect": [0, 0, W, H], "restore_rev": rev,
+                                                         "note": "조명 전체", "targets": [{"tid": "A", "text": "whole scene", "box": None}]})
+    check(back["crop"]["is_full"] is True, "W2L5 다시 되살리기")
+    return handle, root, base, apply, fc["id"], m0
+
+
+def _w2_real_psd(dp, out):
+    """실제 PSD 를 읽는 Import(D757): 작업 영역(I2I_base 레이어)이 캔버스보다 작고, 전체 화면 크롭과 같은 이름의 사전 편집 레이어가
+    있어도 그 크롭의 소스는 원화(베이스) 전체다 — 같은 실행에서 일반 크롭은 지금처럼 PSD 의 사전 편집 픽셀을 읽는다."""
+    from unittest.mock import patch
+    bd, st = dp.board, dp.store
+    W, H = 256, 384
+    art = texture(336, 224, 61)  # I2I_base 레이어 — 캔버스보다 작다(작업 영역 [16, 24, 240, 360])
+    pre_full, pre_b = texture(H, W, 62), texture(64, 64, 63)
+    psd = out / "real.psd"
+    wr = dpsd.PSDWriter((W, H))
+    wr.add_pixel(None, "I2I_base", art, 16, 24)
+    wr.add_group(None, "02.크롭영역")
+    group = wr.add_group(None, "크롭이미지")
+    wr.add_pixel(group, "000_전체화면", pre_full, 0, 0)
+    wr.add_pixel(group, "002_b", pre_b, 128, 128)
+    wr.save(str(psd))
+    real = dp.dpsd.read_crop_rects
+
+    def rects(doc, group="auto"):  # PSDWriter 는 shape 레이어를 못 쓴다 — 크롭 사각형만 대역으로(S1-N 과 같음)
+        if dp.dpsd.find_crop_group(doc, group) is None:
+            return real(doc, group)
+        return [{"name": "001_a", "rect": [32, 32, 96, 96], "rect_source": "vector", "layer_index": 0, "visible": True, "warnings": []}]
+
+    with patch.object(dp.dpsd, "read_crop_rects", side_effect=rects):
+        h, _s = dp.BMKDesignPatchProject().open("real", str(out))
+        root = h["root"]
+        node = dp.BMKDesignPatchImportPSD()
+        node.run(h, str(psd), "auto", "auto", "auto", "auto", "", "")
+        m0 = st.load_manifest(root)
+        rev = bd.layout_start(root)["rev"]
+        added = bd.layout_crop(root, rev, "add", {"is_full": True}, full_edit=True)
+        bd.layout_crop(root, added["rev"], "add", {"name": "002_b", "rect": [128, 128, 192, 192]})
+        node.run(h, str(psd), "auto", "auto", "auto", "auto", "", "")
+    m = st.load_manifest(root)
+    crops = {c["name"]: c for c in m["crops"]}
+    full, b = crops["000_전체화면"], crops["002_b"]
+    base = dp._load_rgb(root, m["base"])
+    src, src_b = dp._load_rgba(root, full["source"]), dp._load_rgba(root, b["source"])
+    check(m["canvas"] == [W, H] and m["work_rect"] == [16, 24, 240, 360] and m["base"] == m0["base"] and base.shape == (H, W, 3)
+          and np.array_equal(base[24:360, 16:240], art), f"W2L11 실제 PSD: 작업 영역이 캔버스보다 작다 {m['work_rect']}")
+    check(full["is_full"] is True and full["rect"] == [0, 0, W, H] and full["source_kind"] == "full_canvas" and src.shape == (H, W, 4)
+          and np.array_equal(src[..., :3], base) and bool((src[..., 3] == 255).all()) and not np.array_equal(src[..., :3], pre_full),
+          f"W2L11 전체 화면 크롭의 소스 = 원화(베이스) 전체 · 알파 255 — 같은 이름의 사전 편집 레이어·작업 영역 절단을 쓰지 않는다 {full['source_kind']}")
+    check("is_full" not in b and b["source_kind"] != "full_canvas" and np.array_equal(src_b[..., :3], pre_b),
+          f"W2L11 같은 실행의 일반 크롭은 지금처럼 사전 편집 픽셀을 읽는다 {b['source_kind']}")
+
+
+def wave2a_layout_unit():
+    """Wave 2 묶음 2-A — 레이아웃 쓰기(D756·D763·D765) · Import 의 입력 원천(D757) · 분석(D759) · 합성 계획·경고 억제(D759·D761) ·
+    마스크 저장 한도의 크롭별 판정(D760) · 상태 응답. --quick 포함."""
+    section("Wave 2 묶음 2-A — 레이아웃·Import·분석·합성 (wave2a_layout_unit)")
+    from tempfile import mkdtemp
+    from unittest.mock import patch
+
+    dp = _dp_package()
+    bd, st = dp.board, dp.store
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="w2a_layout_", dir=OUT_ROOT.resolve()))
+    W, H = 96, 144
+    handle, root, base, apply, full_id, m0 = _w2_layout_writes(dp, out)
+
+    # ── 3:1 을 넘는 파노라마 캔버스(D758 면제)
+    _hp, rootp, _bp, _ap = _w2_project(dp, out, "pano", size=(360, 40), rects=(("001_a", [0, 0, 40, 40]),))
+    revp = bd.layout_start(rootp)["rev"]
+    _w2_refused(bd, lambda: bd.layout_crop(rootp, revp, "add", {"name": "002_wide", "rect": [0, 0, 360, 40]}), "W2L6 일반 크롭의 9:1 사각형", 400)
+    pano = bd.layout_crop(rootp, revp, "add", {"is_full": True, "name": "000_파노라마"}, full_edit=True)
+    check(pano["crop"]["rect"] == [0, 0, 360, 40] and pano["crop"]["name"] == "000_파노라마" and pano["crop"]["is_full"] is True
+          and not any("3:1" in w for w in st.validate_layout(st.load_layout(rootp))), "W2L6 전체 화면 크롭은 3:1 을 넘는 캔버스에도 추가된다")
+    renamed = bd.layout_crop(rootp, pano["rev"], "update", {"id": pano["crop"]["id"], "name": "000_전경"})
+    check(renamed["crop"]["name"] == "000_전경" and renamed["crop"]["is_full"] is True, "W2L6 전체 화면 크롭의 이름 바꾸기")
+    lay_p = st.load_layout(rootp)
+    pano_id = pano["crop"]["id"]
+    wide = dict(lay_p, crops=[*lay_p["crops"], dict(lay_p["crops"][0], id="zz-wide", name="009_wide", rect=[0, 0, 200, 40])])
+
+    def codes(lay, cid):
+        return [r["code"] for r in st.layout_geom_checks(lay)[cid]]
+
+    check("L-ratio" not in codes(lay_p, pano_id) and "L-ratio" in codes(wide, "zz-wide") and "L-ratio" not in codes(wide, pano_id)
+          and "L-ratio" in codes(dict(lay_p, canvas=[400, 40]), pano_id) and not any(r["code"] == "L-ratio" for c in bd.layout_state(rootp)["crops"] if c["id"] == pano_id for r in c["checks"]),
+          "W2L6 레이아웃 검사(GET /layout 의 checks): 전체 화면 크롭에는 3:1 오류가 없다 — 일반 크롭·캔버스와 어긋난 is_full 에는 그대로")
+
+    # ── Import: 소스 = 원화(베이스) 전체 · 알파 255
+    m1 = apply()
+    by_id = {c["id"]: c for c in m1["crops"]}
+    mc = by_id[full_id]
+    src = dp._load_rgba(root, mc["source"])
+    check(mc["is_full"] is True and mc["rect"] == [0, 0, W, H] and mc["source_kind"] == "full_canvas" and mc["alpha_frac"] == 0.0
+          and np.array_equal(src[..., :3], base) and bool((src[..., 3] == 255).all()) and np.array_equal(dp._load_rgb(root, m1["base"]), base)
+          and m1["base"] == m0["base"], "W2L7 반영: 전체 화면 크롭의 소스 = 베이스 전체(불투명) · 베이스는 그대로(D757)")
+    check(all("is_full" not in c and (c["rect"], c["source"]) == (o["rect"], o["source"]) for c, o in zip(m1["crops"], m0["crops"]))
+          and len(m1["crops"]) == 3 and m1["source"]["layout"]["sig"] == st.layout_sig(st.load_layout(root)),
+          "W2L7 반영: 일반 크롭의 rect·소스 파일은 그대로 · 매니페스트에도 그 크롭에만 is_full")
+    m_again = apply()
+    check(m_again["crops"] == m1["crops"], "W2L7 다시 반영해도 같은 크롭(캐시 적중)")
+    carried = st.layout_from_manifest({**m1, "source": {k: v for k, v in m1["source"].items() if k != "layout"}})
+    check([c.get("is_full") for c in carried["crops"]] == [None, None, True], "W2L7 레이아웃을 다시 시작해도 전체 화면 표지가 이어진다")
+    state = bd.build_state(root)
+    summary = {c["id"]: c for c in state["crops"]}
+    check(summary[full_id].get("is_full") is True and all("is_full" not in c for cid, c in summary.items() if cid != full_id),
+          "W2L7 GET /state: 전체 화면 크롭의 줄에만 is_full true")
+
+    # ── 후보 · 분석(D759): 정합만 — 자동 마스크·톤 보정 없음
+    folder = out / "cands"
+    folder.mkdir()
+    relit = np.clip(np.asarray(Image.fromarray(base).resize((64, 96), Image.LANCZOS)).astype(np.int16) + 34, 0, 255).astype(np.uint8)
+    Image.fromarray(relit).save(folder / f"{mc['name']}_a.png")
+    n_rect = by_id[m1["crops"][0]["id"]]["rect"]
+    Image.fromarray(_fx_cand(base, n_rect)).save(folder / f"{m1['crops'][0]['name']}_a.png")
+    h, _rep = dp.BMKDesignPatchCandidateIn().run(handle, "folder", str(folder), "", "", True, True)
+    prm = dict(dp._ANALYZE_DEFAULTS)
+    ana_args = [prm[k] for k in ("register", "tone", "tone_sigma", "dE", "grow", "feather_sigma", "roi_prior")] + [False]
+    calls = {"auto": [], "tone": [], "reg": []}  # 호출마다 첫 인자(기준 그림)의 크기. auto 는 분석이 직접 부른 것만(정합도 안에서 부른다)
+    real_auto, real_reg, real_tone = dp.an.auto_mask, dp.an.register, dp.an.tone_field
+
+    def counted(name, fn):
+        def run(*a, **k):
+            if name != "auto" or "blur" not in k:
+                calls[name].append(tuple(np.asarray(a[0]).shape[:2]))
+            return fn(*a, **k)
+        return run
+
+    with (patch.object(dp.an, "auto_mask", side_effect=counted("auto", real_auto)),
+          patch.object(dp.an, "register", side_effect=counted("reg", real_reg)),
+          patch.object(dp.an, "tone_field", side_effect=counted("tone", real_tone))):
+        h, _cs, _rep = dp.BMKDesignPatchAnalyze().run(h, *ana_args)
+    m2 = st.load_manifest(root)
+    cands = {c["crop_id"]: c for c in m2["candidates"]}
+    cf, cn = cands[full_id], cands[m1["crops"][0]["id"]]
+    ef, en = (next(iter(m2["analysis"][c["key"]].values())) for c in (cf, cn))
+    check(ef.get("full_canvas") is True and ef["automask"] is None and ef["tone"] == {"mode": "off", "delta": None} and ef["components"] == []
+          and ef["mask_area"] == float(W * H) and ef["rect"] == [0, 0, W, H] and len(ef["reg"]["matrix"]) == 2 and ef["quad_reg"]
+          and ef["gates"]["outside_mad"] == 0.0 and ef["gates"]["fails"] == [] and ef["thumb"],
+          f"W2L8 전체 화면 크롭의 분석 항목: full_canvas · automask null · tone off · 정합 기록은 그대로 {ef.get('tone')} {ef.get('gates')}")
+    check(calls["auto"] == [(32, 32)] and calls["tone"] == [(32, 32)] and sorted(calls["reg"]) == [(32, 32), (H, W)]
+          and "full_canvas" not in en and en["automask"] and en["tone"]["mode"] == prm["tone"],
+          f"W2L8 자동 마스크·톤 보정은 일반 크롭에만 · 정합은 둘 다 · 일반 크롭의 항목은 그대로 {calls}")
+    frame_f, frame_n = dp._gen_frame(root, m2, mc, cf), dp._gen_frame(root, m2, m2["crops"][0], cn)
+    check(dp._params_hash(cf, frame_f, prm, mc) == ef["params_hash"] != dp._params_hash(cf, frame_f, prm)
+          and dp._params_hash(cn, frame_n, prm, m2["crops"][0]) == dp._params_hash(cn, frame_n, prm) == en["params_hash"]
+          and dp._params_hash(cf, frame_f, prm, {k: v for k, v in mc.items() if k != "is_full"}) == dp._params_hash(cf, frame_f, prm),
+          "W2L8 분석 해시: 전체 화면 크롭의 기준일 때만 재료 한 칸이 더 든다(일반 크롭의 해시는 그대로)")
+
+    # ── 합성 계획(D759·D761): 마스크 없음 경고 억제 · 자동 순서에서는 맨 아래 · 전체가 보인다
+    bd.apply_pick(root, full_id, "A", cf["key"], "set")
+    bd.apply_pick(root, cn["crop_id"], "A", cn["key"], "set")
+    m3 = st.load_manifest(root)
+    plan, _picks, _entries, _cs, warns = bd._star_plan(root, m3, None)
+    order = [it["cand"]["key"] for _c, _t, it in dp._slices_in_order(plan)]
+    items = {it["cand"]["key"]: it for _c, _t, it in dp._slices_in_order(plan)}
+    check(not any("마스크도" in w for w in warns) and items[cf["key"]]["mask"] is None and items[cn["key"]]["mask"] is not None,
+          f"W2L9 전체 화면 ★ 는 마스크 없이 전체가 보이고 「마스크 없음」 경고가 없다 {warns}")
+    check(order == [cf["key"], cn["key"]], f"W2L9 자동 순서(작은 것이 위): 전체 화면 크롭이 맨 아래 {order}")
+    plain = dict(m3, crops=[{k: v for k, v in c.items() if k != "is_full"} for c in m3["crops"]])
+    warns_plain = bd._star_plan(root, plain, None)[4]
+    check(any("마스크도" in w and cf["key"] in w for w in warns_plain), "W2L9 같은 후보가 일반 크롭의 것이면 경고는 지금처럼 난다(억제는 전체 화면만)")
+    out_px = bd._compose_full(root, m3, None)[0]
+    outside = np.ones((H, W), bool)
+    outside[n_rect[1]:n_rect[3], n_rect[0]:n_rect[2]] = False
+    lift = float((out_px.astype(np.int16) - base.astype(np.int16))[outside].mean())
+    check(out_px.shape == (H, W, 3) and 24 < lift < 40, f"W2L9 합성: 전체 화면 ★ 가 캔버스 전체에 100% 로 깔린다(밝기 차 {lift:.1f})")
+    no_edge = {"feather": 0, "fade": {"top": 0, "bottom": 0, "left": 0, "right": 0}}
+    with_stack = dict(m3, mask_stack={cf["key"]: {"off": [], "edge": no_edge, "opacity": 50, "at": "2026-12-10 00:00:00", "hist": []}})
+    if st.mask_stack_effect(st.mask_stack_record(with_stack, cf["key"])) is not None:
+        half = bd._compose_full(root, with_stack, None)[0]
+        lift_half = float((half.astype(np.int16) - base.astype(np.int16))[outside].mean())
+        check(abs(lift_half - lift / 2) < 2.5, f"W2L9 스택 불투명도 50% = 절반만 섞인다({lift_half:.1f} ≈ {lift / 2:.1f})")
+    else:
+        check(False, "W2L9 시험의 스택 기록 모양이 유효하지 않음")
+    faded_edge = {"feather": 1.5, "fade": {"top": 4, "bottom": 0, "left": 0, "right": 0}}
+    both = dict(m3, mask_stack={k: {"off": [], "edge": faded_edge, "opacity": 80, "at": "2026-12-10 00:00:00", "hist": []}
+                                for k in (cf["key"], cn["key"])})
+    with patch.object(bd.dmask, "apply_stack", wraps=bd.dmask.apply_stack) as stacked:
+        bd._star_plan(root, both, None)
+    bigs = sorted((list(c.args[1]) == [0, 0, W, H], c.kwargs.get("big")) for c in stacked.call_args_list)
+    check(bigs == [(False, False), (True, True)],
+          f"W2L9 합성 계획: 큰 창의 float32 계산(big)은 전체 화면 ★ 에만 넘긴다 — 일반 크롭은 창이 커도 지금까지의 계산 {bigs}")
+
+    # 순서를 직접 올리면(POST /zorder) 일반 크롭 위에 깔린다(D761 — 전체 조명·분위기 층)
+    bd.zorder_write(root, {"scope": "crops", "item": full_id, "op": "top", "seen": st.load_manifest(root)["rev"]})
+    m_top = st.load_manifest(root)
+    order_top = [it["cand"]["key"] for _c, _t, it in dp._slices_in_order(bd._star_plan(root, m_top, None)[0])]
+    top_px = bd._compose_full(root, m_top, None)[0]
+    covered = np.s_[n_rect[1] + 4:n_rect[3] - 4, n_rect[0] + 4:n_rect[2] - 4]
+    lift_in = float((top_px[covered].astype(np.int16) - base[covered].astype(np.int16)).mean())
+    check(order_top == [cn["key"], cf["key"]] and 24 < lift_in < 40 and not np.array_equal(top_px[covered], out_px[covered]),
+          f"W2L9 순서를 맨 위로 올리면 전체 화면 ★ 가 일반 크롭을 덮는다 {order_top} {lift_in:.1f}")
+    bd.zorder_write(root, {"scope": "crops", "item": full_id, "op": "reset", "seen": m_top["rev"]})
+    m3 = st.load_manifest(root)
+    check([it["cand"]["key"] for _c, _t, it in dp._slices_in_order(bd._star_plan(root, m3, None)[0])] == order
+          and np.array_equal(bd._compose_full(root, m3, None)[0], out_px), "W2L9 순서 초기화 = 자동 순서(맨 아래)와 같은 합성")
+    plain = dict(m3, crops=[{k: v for k, v in c.items() if k != "is_full"} for c in m3["crops"]])
+
+    # ── 마스크 저장 한도의 크롭별 판정(D760 (나)안) — 상한을 낮춰 작은 캔버스로 경계를 본다
+    check(bd._cand_big(m3, cf) is True and bd._cand_big(m3, cn) is False and bd._cand_big(plain, cf) is False, "W2L10 큰 창을 저장할 수 있는 후보 = 전체 화면 크롭의 것")
+    paint = np.zeros((H, W), np.uint8)
+    paint[20:80, 10:70] = 255
+    with patch.object(bd.dmask, "SAVE_MAX_PIXELS", 64):
+        target = bd._mask_target(root, m3, cf, None)
+        check(target["big"] is True and target["rect"] == [0, 0, W, H], "W2L10 전체 화면 ★ 의 편집 창은 일반 저장 상한을 넘어도 열린다")
+        _w2_refused(bd, lambda: bd._mask_target(root, m3, cn, None), "W2L10 일반 크롭의 큰 편집 창", 422, contains="4096² 픽셀")
+        n_win = bd._edit_window(m3, cn, en, True, picked=True)
+        _w2_refused(bd, lambda: bd.mask_save(root, cn["key"], _w2_png(np.zeros((n_win[3] - n_win[1], n_win[2] - n_win[0]), np.uint8)), "", "붓",
+                                             ",".join(map(str, n_win))), "W2L10 일반 크롭: 상한을 넘는 창의 저장", 400, contains="4096² 픽셀")
+        saved = bd.mask_save(root, cf["key"], _w2_png(paint), "", "붓", f"0,0,{W},{H}")
+    m4 = st.load_manifest(root)
+    rec = m4["mask_edits"][cf["key"]]
+    check(saved["ok"] and rec["rect"] == [0, 0, W, H] and rec["base"] == {"src": "none", "file": None, "ph": ef["params_hash"], "ms": "hand_else_auto"}
+          and cn["key"] not in m4["mask_edits"], f"W2L10 전체 화면 ★ 의 붓 마스크 저장(기준 = 마스크 없음) {rec['base']}")
+    painted = bd._compose_full(root, m4, None)[0]
+    inside = np.zeros((H, W), bool)
+    inside[24:76, 14:66] = True
+    inside &= outside
+    far = outside.copy()
+    far[16:84, 6:74] = False
+    check(float(np.abs(painted.astype(np.int16) - base.astype(np.int16))[far].max()) == 0.0
+          and float((painted.astype(np.int16) - base.astype(np.int16))[inside].mean()) > 24,
+          "W2L10 붓으로 칠한 곳에만 전체 화면 ★ 가 보인다")
+    # ── PS 그룹 마스크 가져오기(5-3)도 같은 저장 한도 — 전체 화면 ★ 의 큰 창은 가져오고, 일반 크롭의 큰 창은 미리 보기에서 빠진다
+    with patch.object(dp.folder_paths, "get_output_directory", return_value=str(out)):
+        hh, _img, _a, _b2 = dp.BMKDesignPatchCompose().run(dp._handle(root, m4), "hand_else_auto", True, True, "auto_small_on_top")
+        exported = dp.BMKDesignPatchExportPSD().run(hh, "w2ps", "smart_object", "none", "toned", "hand_else_auto", True, False)
+    psd_path = Path(exported["result"][0])
+    names = {r["key"]: r["name"] for r in json.loads(psd_path.with_suffix(".json").read_text(encoding="utf-8"))["export_layers"]}
+    document = PSDImage.open(psd_path)
+    so = {x.name: x for x in document.descendants() if x.kind == "smartobject"}
+    repaint = paint.copy()
+    repaint[20:50] = 0
+    hole = np.full((n_win[3] - n_win[1], n_win[2] - n_win[0]), 255, np.uint8)
+    hole[:6, :6] = 0
+    for key, arr, left, top in ((cf["key"], repaint, 0, 0), (cn["key"], hole, n_win[0], n_win[1])):
+        group = so[names[key]].parent
+        group.remove_mask()
+        group.create_mask(Image.fromarray(arr), left=left, top=top)
+        group.mask.data.background_color = 0
+    document.save(psd_path)
+    with patch.object(bd.dmask, "SAVE_MAX_PIXELS", 64), patch.object(bd, "_OUTPUT_DIR", [os.path.abspath(str(out))]):
+        dry = bd.mask_ps_import(root, dict(psd=str(psd_path), dry_run=True))
+        reasons = {r["key"]: r["reason"] for r in dry["skipped"]}
+        check([r["key"] for r in dry["changed"]] == [cf["key"]] and "64 화소 초과" in reasons.get(cn["key"], ""),
+              f"W2L12 PS 마스크 미리 보기: 전체 화면 ★ 의 큰 창은 대상 · 일반 크롭의 큰 창은 저장 한도로 빠진다 {dry['changed']} {reasons}")
+        done = bd.mask_ps_import(root, dict(psd=str(psd_path), dry_run=False, seen=dry["seen"]))
+    m5 = st.load_manifest(root)
+    rec5 = m5["mask_edits"][cf["key"]]
+    brought = bd._compose_full(root, m5, None)[0]
+    gone = np.zeros((H, W), bool)
+    gone[24:46, 14:66] = True
+    gone &= outside
+    kept = np.zeros((H, W), bool)
+    kept[54:76, 14:66] = True
+    kept &= outside
+    check([r["key"] for r in done.get("imported", [])] == [cf["key"]] and done.get("failed") == [] and rec5["rect"] == [0, 0, W, H]
+          and rec5["file"] != rec["file"] and cn["key"] not in m5["mask_edits"]
+          and float(np.abs(brought.astype(np.int16) - base.astype(np.int16))[gone].max()) == 0.0
+          and float((brought.astype(np.int16) - base.astype(np.int16))[kept].mean()) > 24,
+          f"W2L12 PS 마스크 가져오기: 전체 화면 ★ 의 큰 창을 저장한다(PS 에서 지운 곳은 원화) {done.get('failed')}")
+    if QUICK:
+        print("  --quick: 실제 PSD Import(W2L11) 생략")
+    else:
+        _w2_real_psd(dp, out)
+
+
+def _w2_routes(dp, root, fake=None):
+    """서버 모드의 스펙·AI 작성 라우트를 핸들러로 직접 부른다 — call(method, endpoint, crop_id, *, flag, view, status, **fields)."""
+    from aiohttp import web
+    from aiohttp.test_utils import make_mocked_request
+    from unittest.mock import AsyncMock
+
+    assist = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_assist")
+    dev = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_forge_dev")
+    fake = fake or dev.FakeForge()
+    client = assist.forge.ForgeClient(assist.forge.ForgeConfig("https://forge.test"), transport=fake.handle)
+    accounts = types.SimpleNamespace(ensure_access=AsyncMock(), context=lambda s: {
+        "client": client, "token_of": lambda: dev.issue_token(s["account"])})
+    routes = {(method, path): handler for method, path, handler in (*assist.specs.routes(), *assist.routes(accounts))}
+    apps = {}
+    for flag in (False, True):
+        apps[flag] = web.Application()
+        apps[flag][dp.board.FULL_EDIT_ENABLED] = flag
+
+    async def call(method, endpoint, cid, *, flag=False, view=None, status=200, **fields):
+        path = dp.board.API + "/" + endpoint
+        data = {"root": store.root_key(root), "crop_id": cid, **fields}
+        if view:
+            data.update(seen=view["seen"], crop_sig=view["crop_sig"])
+        url = path + "?" + urllib.parse.urlencode(data) if method == "GET" else path
+        req = make_mocked_request(method, url, headers={"Content-Type": "application/json"}, app=apps[flag])
+        req.read = AsyncMock(return_value=json.dumps(data).encode())
+        response = await routes[method, path](req)
+        body = json.loads(response.body)
+        check(response.status == status, f"W2F {method} /{endpoint} {cid} HTTP {response.status} (기대 {status}) {str(body)[:160]}")
+        return body
+
+    return call, fake, assist
+
+
+async def _w2_flow(dp, out):
+    from unittest.mock import patch
+
+    bd, st = dp.board, dp.store
+    cropgen = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_cropgen")
+    dv2 = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_v2")
+    W, H = 96, 144
+    model = "seedream-5.5"
+    handle, root, base, apply = _w2_project(dp, out, "flow")
+    rev = bd.layout_start(root)["rev"]
+    full_id = bd.layout_crop(root, rev, "add", {"is_full": True}, full_edit=True)["crop"]["id"]
+    m = apply()
+    normal_id, other_id = m["crops"][0]["id"], m["crops"][1]["id"]
+    args = _v2b_args(bd.pl, model, variants="V1")
+    bd.pl.update(root, 0, "prepare", args)
+    call, fake, assist = _w2_routes(dp, root)
+    models = dp.models
+
+    def prepare():
+        _, _, report = dp.BMKDesignPatchPrepare().run(handle, **args)
+        jobs: dict = {}
+        for j in st.load_manifest(root)["jobs"]:
+            jobs.setdefault(j["crop_id"], []).append(j)
+        return jobs, report
+
+    def rekey(job):
+        return st.cell_key(job["model"], job["quality"], job["size"], job["background"], job["prompt"], [i["sha"] for i in job["inputs"]],
+                           job["template_version"], job["variant"], complexity=job.get("complexity"), opts=job.get("opts"))
+
+    # ── GET /spec · 반영: _v2 가 없는 전체 화면 크롭 = 쓸 글 없음(작업 0건)
+    view = await call("GET", "spec", full_id)
+    normal = await call("GET", "spec", normal_id)
+    opts = models.effective_gen(args, None)["opts"]
+    want_size = list(models.request_size(model, W, H, args["size_rule"], opts, gpt_size=st.gpt_output_size)[:2])
+    check(view["is_full"] is True and view["request_size"] == want_size and view["low_res_warn"] is False and view["state"] == "blocked"
+          and "프롬프트가 없습니다" in view["why"] and view["v2"] == {"purpose": "correct", "user_instruction_ko": "", "ai_auto": True, "prompt": None}
+          and view["input_hash"] == P.v2_input_hash(P.V2_DEFAULT, model, [], is_full=True),
+          f"W2F1 GET /spec(전체 화면): is_full · request_size {view.get('request_size')} · low_res_warn · 기본 지시 · blocked")
+    check(not {"is_full", "request_size", "low_res_warn"} & set(normal) and normal["state"] == "template" and normal["v2"] is None,
+          "W2F1 GET /spec(일반 크롭): 새 키가 없고 지금처럼 템플릿 경로")
+    vlm = bd._vlm()
+    crops_now = {c["id"]: c for c in st.load_manifest(root)["crops"]}
+    as_plain = {k: v for k, v in crops_now[full_id].items() if k != "is_full"}
+    old_seen = dv2._token(vlm, root, full_id, [], crop=as_plain)
+    check(dv2._token(vlm, root, full_id, [], crop=crops_now[full_id]) == view["seen"] != old_seen
+          and dv2._token(vlm, root, normal_id, [], crop=crops_now[normal_id]) == normal["seen"]
+          == dv2._token(vlm, root, normal_id, [], crop=None),
+          "W2F1 스펙 편집 표지: 전체 화면 크롭에만 재료 한 칸이 더 든다(일반 크롭의 표지는 그대로)")
+    await call("POST", "spec", full_id, view=dict(view, seen=old_seen), status=409, user_instruction_ko="옛 창의 글")
+    jobs0, report0 = prepare()
+    check(full_id not in jobs0 and {normal_id, other_id} <= set(jobs0) and any("작업 없음" in line and "000_전체화면" in line for line in report0.splitlines())
+          and all(j["template_version"] == P.TEMPLATE_VERSION for js in jobs0.values() for j in js),
+          "W2F2 반영: 글이 없는 전체 화면 크롭은 작업 0건(보고에 까닭) · 일반 크롭은 템플릿 작업 그대로")
+
+    # ── 직접 입력 → 전체 화면 틀(dp-body/full-1)
+    body = "Relight the whole scene with warm dusk light in @image1."
+    saved = await call("POST", "spec", full_id, view=view, raw_prompt_override=body)
+    lines = saved["prompt_en"].split("\n")
+    check(saved["state"] == "body" and saved["is_full"] is True and saved["request_size"] == want_size
+          and lines[1] == W2_FULL_LINES[0] and W2_FULL_LINES[1] in lines and W2_FULL_LINES[2] in lines and body in lines
+          and saved["v2"]["prompt"]["input_hash"] == P.v2_input_hash(saved["v2"], model, [], manual=True, is_full=True),
+          "W2F3 직접 입력 저장: 응답의 프롬프트 = 전체 화면 틀 · 저장 지문 = 전체 화면 크롭의 지문")
+    jobs1, _ = prepare()
+    job = jobs1[full_id][0]
+    src_sha = st.pixel_sha(base)  # 캔버스 입력 = 크롭 소스를 평탄화한 RGB — 전체 화면 크롭은 원화 전체 그대로
+    check(len(jobs1[full_id]) == 1 and job["template_version"] == "dp-body/full-1" and job["variant"] == P.BODY_VARIANT
+          and job["prompt"] == saved["prompt_en"], f"W2F3 반영: 전체 화면 크롭의 작업 = 틀 dp-body/full-1 · 본문 변형 하나 {len(jobs1[full_id])}")
+    check(job["cell_key"] == rekey(job) and job["inputs"][0]["sha"] == src_sha and job["inputs"][0]["role"] == "canvas"
+          and list(job["size"]) == want_size,
+          f"W2F3 반영: 입력 1번 = 원화 전체 · 요청 크기 = 스펙 응답의 request_size · 생성 조건 키 재계산 일치 {job['size']} {want_size}")
+    plain_key = st.cell_key(job["model"], job["quality"], job["size"], job["background"], job["prompt"], [i["sha"] for i in job["inputs"]],
+                            P.BODY_TEMPLATE, job["variant"], complexity=job.get("complexity"), opts=job.get("opts"))
+    check(plain_key != job["cell_key"] and jobs1[normal_id] == jobs0[normal_id] and jobs1[other_id] == jobs0[other_id],
+          "W2F3 틀 이름이 생성 조건 키에 들어간다(일반 본문 틀과 섞이지 않음) · 일반 크롭의 작업은 바이트 그대로")
+
+    # ── 패치별 모델 조회: 그 줄에만 is_full · 요청 크기 · 경고
+    rows = {name: models.describe(name) for name in models.names(True)}
+    got = cropgen._request(st.root_key(root), lambda scope: (rows, False))
+    by_id = {r["crop_id"]: r for r in got["crops"]}
+    check(by_id[full_id]["is_full"] is True and by_id[full_id]["request_size"] == want_size and by_id[full_id]["low_res_warn"] is False
+          and by_id[full_id]["prompt_stale"] is False and not {"is_full", "request_size", "low_res_warn"} & set(by_id[normal_id]),
+          "W2F4 GET /crop_gen: 전체 화면 크롭의 줄에만 is_full·request_size·low_res_warn")
+    with patch.object(models, "full_request", return_value={"request_size": [1754, 2632], "low_res_warn": True}) as sized:
+        warned = cropgen._request(st.root_key(root), lambda scope: (rows, False))
+        warned_view = await call("GET", "spec", full_id)
+    check(next(r for r in warned["crops"] if r["crop_id"] == full_id)["low_res_warn"] is True and warned_view["low_res_warn"] is True
+          and warned_view["request_size"] == [1754, 2632] and all(c.args[:4] == (model, W, H, args["size_rule"]) for c in sized.call_args_list),
+          "W2F4 경고 판정은 서버 계산값 그대로(크롭의 효과 모델·크기 규칙으로 잰다)")
+
+    # ── AI 작성(D762): 전체 화면 + correct·detail·vary = 조명·분위기 스킬 · 작성기 글에 Scope 줄
+    vary = await call("POST", "spec", full_id, view=saved, purpose="vary", user_instruction_ko="노을빛으로", raw_prompt_override="")
+    check(vary["state"] == "blocked" and vary["v2"]["purpose"] == "vary", "W2F5 목적·지시문 저장(직접 입력 글 지움) → 작성 전")
+    text, _image = assist._writer_input(root, vary, "vary", "노을빛으로")
+    text_normal, _ = assist._writer_input(root, normal, "vary", "노을빛으로")
+    scope = "Scope: Full-canvas global pass (apply coherently across the entire image while keeping structure aligned)."
+    check(text.split("\n")[1:3] == ["Purpose: " + assist.PURPOSE["vary"], scope] and scope not in text_normal
+          and text.replace(scope + "\n", "").split("\n")[:2] == text_normal.split("\n")[:2],
+          "W2F5 작성기 글: 전체 화면 크롭에만 Purpose 줄 다음 Scope 줄")
+    written = await call("POST", "prompt/assist", full_id, view=vary)
+    after = await call("GET", "spec", full_id)
+    rec = st.load_spec_override(root, full_id)["_v2"]["prompt"]
+    check(written["status"] == "written" and after["state"] == "body" and "lighting-atmosphere-edit" in rec["skill_ids"]
+          and rec["skill_ids"][0] == assist.SKILLS["vary"][0] and rec["input_hash"] == after["input_hash"]
+          and after["prompt_en"].split("\n")[1] == W2_FULL_LINES[0],
+          f"W2F5 AI 작성: 스킬에 lighting-atmosphere-edit 추가 · 작성본으로 전체 화면 틀 조립 {rec.get('skill_ids')}")
+    check(assist.SKILLS["correct"] and all(assist.FULL_SKILL not in assist.SKILLS[p] for p in P.PURPOSES)
+          and assist.FULL_SKILL_PURPOSES == ("correct", "detail", "vary")
+          and assist.SKILLS["extract_solo"] == ("subject-isolation", "rough-completion")
+          and assist.PURPOSE["extract_solo"].startswith("Extract only the specified solo character onto a clean uniform solid background"),
+          "W2F5 스킬 표: 목적별 기본 스킬은 그대로 · extract_solo = subject-isolation·rough-completion")
+    jobs2, _ = prepare()
+    check(jobs2[full_id][0]["template_version"] == "dp-body/full-1" and jobs2[full_id][0]["prompt"] == after["prompt_en"]
+          and not next(r for r in cropgen._request(st.root_key(root), lambda scope: (rows, False))["crops"] if r["crop_id"] == full_id)["prompt_stale"],
+          "W2F5 반영: AI 작성본으로 전체 화면 작업 · 패치별 모델 조회의 낡음 판정도 같은 지문")
+
+    # ── 단독 인물 추출(D777–D779): 플래그 가드 · 전용 틀 · 스킬
+    view_n = await call("GET", "spec", other_id)
+    refused = await call("POST", "spec", other_id, view=view_n, status=400, purpose="extract_solo", user_instruction_ko="가운데 인물만")
+    check("꺼져" in refused["error"] and st.load_spec_override(root, other_id) in ({}, None) or "_v2" not in (st.load_spec_override(root, other_id) or {}),
+          "W2F6 플래그 꺼짐: 목적을 extract_solo 로 바꾸는 저장은 400(쓰지 않음)")
+    solo = await call("POST", "spec", other_id, flag=True, view=view_n, purpose="extract_solo", user_instruction_ko="가운데 인물만")
+    check(solo["v2"]["purpose"] == "extract_solo" and solo["state"] == "blocked" and "is_full" not in solo, "W2F6 플래그 켬: extract_solo 저장")
+    kept = await call("POST", "spec", other_id, view=solo, user_instruction_ko="가운데 인물만 남겨줘")
+    check(kept["v2"]["purpose"] == "extract_solo" and kept["v2"]["user_instruction_ko"] == "가운데 인물만 남겨줘",
+          "W2F6 이미 extract_solo 인 크롭의 지시문은 플래그가 꺼져도 저장된다")
+    again = await call("POST", "spec", other_id, view=kept, purpose="extract_solo", user_instruction_ko="가운데 인물만")
+    check(again["v2"]["purpose"] == "extract_solo", "W2F6 같은 목적을 다시 보내는 저장도 받는다(전환이 아님)")
+    solo_written = await call("POST", "prompt/assist", other_id, view=again)
+    solo_view = await call("GET", "spec", other_id)
+    solo_rec = st.load_spec_override(root, other_id)["_v2"]["prompt"]
+    solo_lines = solo_view["prompt_en"].split("\n")
+    check(solo_written["status"] == "written" and solo_rec["skill_ids"][:2] == ["subject-isolation", "rough-completion"]
+          and "lighting-atmosphere-edit" not in solo_rec["skill_ids"] and solo_lines[1] == W2_SOLO_LINES[0]
+          and W2_SOLO_LINES[1] in solo_lines and W2_SOLO_LINES[2] in solo_lines,
+          f"W2F6 extract_solo: 스킬 subject-isolation·rough-completion · 단독 인물 틀 조립 {solo_rec.get('skill_ids')}")
+    purpose_line = fake.prompt_calls[-1]["body"]["prompt"].split("\n")[1]
+    check(purpose_line == "Purpose: " + assist.PURPOSE["extract_solo"], "W2F6 작성기 글의 Purpose 줄 = extract_solo 의 글")
+    jobs3, _ = prepare()
+    sj = jobs3[other_id][0]
+    check(sj["template_version"] == "dp-body/solo-1" == st.SOLO_TEMPLATE and sj["prompt"] == solo_view["prompt_en"] and sj["cell_key"] == rekey(sj)
+          and jobs3[normal_id] == jobs0[normal_id], "W2F6 반영: 단독 인물 틀의 작업(틀 이름이 생성 조건 키에) · 다른 크롭은 그대로")
+    full_solo = await call("POST", "spec", full_id, flag=True, view=after, purpose="extract_solo", user_instruction_ko="가운데 인물만",
+                           raw_prompt_override="Extract the center character from @image1.")
+    check(full_solo["prompt_en"].split("\n")[1] == W2_SOLO_LINES[0] and full_solo["is_full"] is True,
+          "W2F6 전체 화면 크롭에서도 목적이 extract_solo 면 단독 인물 틀이 먼저다")
+    return root, handle, args, sj, other_id, normal_id
+
+
+def wave2a_flow_unit():
+    """Wave 2 묶음 2-A·2-C — 서버 모드의 흐름: 기능 플래그(D753·D765) · GET /spec 의 추가 키(D758·D765) · 반영(Prepare)의 전용 틀(D762·D779) ·
+    AI 작성의 스킬·Scope 줄(D762) · 패치별 모델 조회 · extract_solo 의 플래그 가드(D778) · 후보 표지와 분석·합성 규칙(D779) ·
+    가짜 Forge 의 화풍 추출 응답(BL-61 ④). --quick 포함."""
+    section("Wave 2 묶음 2-A·2-C — 서버 모드 흐름 (wave2a_flow_unit)")
+    from tempfile import mkdtemp
+    from unittest.mock import patch
+    from aiohttp.test_utils import TestClient, TestServer
+
+    dp = _dp_package()
+    bd, st = dp.board, dp.store
+    srv = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_server")
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="w2a_flow_", dir=OUT_ROOT.resolve()))
+
+    # ── 플래그(D753): V2_CAPS · 설정 검사 · env · 본문 상한
+    check("v2_full_edit" in bd.V2_CAPS and bd.LOCAL_CAPS["v2_full_edit"] is False and srv.ServerConfig(str(out / "d0")).full_edit is False,
+          "W2G1 플래그 v2_full_edit: V2_CAPS 에 있고 로컬판 false · 설정 기본값 꺼짐")
+    for invalid in (1, 0, None, "true"):
+        expect_raises(lambda: srv.make_app(srv.ServerConfig(str(out / "bad"), dev_handoff=True, full_edit=invalid)),
+                      f"W2G1 full_edit 설정 거절 {invalid!r}", contains="full_edit 는 true 또는 false 여야 합니다")
+
+    async def env():
+        for flag in (False, True):
+            app = srv.make_app(srv.ServerConfig(str(out / f"data_{int(flag)}"), dev_handoff=True, full_edit=flag))
+            try:
+                async with TestClient(TestServer(app)) as client:
+                    caps = (await (await client.get(bd.API + "/env")).json())["caps"]
+                    check(caps["v2_full_edit"] is flag and app[bd.FULL_EDIT_ENABLED] is flag, f"W2G2 env 의 v2_full_edit = 설정값 {flag}")
+                    check(all(caps[n] is False for n in bd.V2_CAPS if n not in ("ui_v2", "v2_spec_edit", "v2_auto_prepare", "v2_full_edit")),
+                          f"W2G2 다른 v2 플래그는 이 설정에 묶이지 않음 {flag}")
+                    check(app._client_max_size == 10 * 1024 ** 2 > bd._MAX_PNG_BODY == 8 * 1024 ** 2,
+                          "W2G2 서버 본문 상한 10 MiB > 마스크 PNG 상한 8 MiB(D760 — aiohttp 의 자체 413 이 먼저 나지 않게)")
+            finally:
+                pass  # TestClient 가 앱을 닫는다
+
+    old_mode = os.environ.get(bd.SERVER_ENV)
+    try:
+        asyncio.run(env())
+    finally:
+        bd.set_server_mode(old_mode == "1")
+    with patch.dict(os.environ, {"BMK_DP_SERVER_MODE": ""}):
+        local_req = types.SimpleNamespace(app={bd.FULL_EDIT_ENABLED: True})
+        check(bd._full_edit_enabled(local_req) is False, "W2G2 로컬판은 앱 설정이 있어도 꺼짐")
+
+    token = bd.set_scope(_fj_scope(out))
+    try:
+        with _v2b_env(dp, out), patch.object(dp.runner, "mock_enabled", return_value=False):
+            check(bd._full_edit_enabled(types.SimpleNamespace(app={bd.FULL_EDIT_ENABLED: True})) is True
+                  and bd._full_edit_enabled(types.SimpleNamespace(app={})) is False, "W2G2 서버 모드: 앱 설정이 true 일 때만 켜짐")
+            root, handle, args, solo_job, solo_id, normal_id = asyncio.run(_w2_flow(dp, out))
+        with _v2b_env(dp, out):
+            _w2_solo(dp, out, root, solo_job, solo_id, normal_id)
+    finally:
+        bd.reset_scope(token)
+    _w2_style_mock(dp)
+
+
+def _w2_solo(dp, out, root, job, solo_id, normal_id):
+    """단독 인물 틀로 만든 후보(D779): 등록 표지 → GET /state 의 solo · 분석에서 톤 보정 건너뜀 · 배경 제거 파생본이 켜진 ★ 는 자동
+    마스크를 쓰지 않는다. 표지가 없는 후보(기존 다섯 목적)는 배경 제거를 켜도 지금처럼 자동 마스크를 곱한다."""
+    from unittest.mock import patch
+    bd, st, rn = dp.board, dp.store, dp.runner
+    m = st.load_manifest(root)
+    crops = {c["id"]: c for c in m["crops"]}
+    base = dp._load_rgb(root, m["base"])
+    stamp = "2026-12-10 00:00:00"
+
+    def add(crop_id, template, seed):
+        crop = crops[crop_id]
+        x0, y0, x1, y1 = crop["rect"]
+        pix = _fx_cand(base, crop["rect"])
+        pix = np.clip(pix.astype(np.int16) + seed, 0, 255).astype(np.uint8)
+        req = {"model": job["model"], "quality": job["quality"], "size": job["size"], "backend": "forge", "template_version": template,
+               "variant": job["variant"], "opts": job.get("opts")}
+        info = {"model": req["model"], "quality": req["quality"], "size": req["size"], "variant": req["variant"], "backend": "forge", "tids": ["A"],
+                **({"body_template": st.SOLO_TEMPLATE} if template == st.SOLO_TEMPLATE else {})}
+        key = f"r_{hashlib.sha256((crop_id + template).encode()).hexdigest()[:12]}_0_0"
+        cand = {"key": key, "crop_id": crop_id, "tid": "A", "picked": True, "origin": "run", "origin_info": info,
+                "file": st.save_png_ca(root, "candidates", pix), "src_size": [pix.shape[1], pix.shape[0]],
+                "quad": [float(v) for v in (x0, y0, x1, y0, x1, y1, x0, y1)]}
+        return cand
+
+    solo_c, plain_c = add(solo_id, st.SOLO_TEMPLATE, 12), add(normal_id, P.BODY_TEMPLATE, 12)
+
+    def write(mm):
+        mm["candidates"] = [solo_c, plain_c]
+        mm["picks"] = {f"{solo_id}/A": [solo_c["key"]], f"{normal_id}/A": [plain_c["key"]]}
+        return mm
+
+    st.update_manifest(root, lambda mm: (write(mm), None)[1])
+    # Run 이 후보를 등록할 때 남기는 표지(runner._add_candidates 의 origin_info 조립 — 소스 대조)
+    source = Path(rn.__file__).read_text(encoding="utf-8")
+    check('{"body_template": store.SOLO_TEMPLATE} if req.get("template_version") == store.SOLO_TEMPLATE else {}' in source,
+          "W2S1 Run 은 단독 인물 틀의 작업으로 만든 후보에만 origin_info.body_template 을 남긴다")
+    m = st.load_manifest(root)
+    state = bd.build_state(root)
+    rows = [c for c in _w2_walk(state) if isinstance(c, dict) and c.get("key") in (solo_c["key"], plain_c["key"]) and "origin" in c]
+    by_key = {c["key"]: c for c in rows}
+    check(by_key[solo_c["key"]].get("solo") is True and "solo" not in by_key[plain_c["key"]],
+          f"W2S2 GET /state: 단독 인물 틀의 후보 줄에만 solo true {sorted(by_key)}")
+    check(st.cand_solo(solo_c) and not st.cand_solo(plain_c), "W2S2 cand_solo 판정")
+
+    prm = dict(dp._ANALYZE_DEFAULTS)
+    calls = []
+    real_tone = dp.an.tone_field
+    with patch.object(dp.an, "tone_field", side_effect=lambda *a, **k: (calls.append(1), real_tone(*a, **k))[1]):
+        dp._ensure_analysis(root, m, [solo_c, plain_c], prm)
+    es, ep = (next(iter(m["analysis"][c["key"]].values())) for c in (solo_c, plain_c))
+    frame_s, frame_p = dp._gen_frame(root, m, crops[solo_id], solo_c), dp._gen_frame(root, m, crops[normal_id], plain_c)
+    check(es["tone"] == {"mode": "off", "delta": None} and es["automask"] and "full_canvas" not in es and ep["tone"]["mode"] == prm["tone"]
+          and len(calls) == (1 if prm["tone"] != "off" else 0),
+          f"W2S3 분석: 단독 인물 후보는 톤 보정을 건너뛴다(자동 마스크는 만든다) · 다른 후보는 그대로 {es['tone']} {ep['tone']['mode']}")
+    untagged = dict(solo_c, origin_info={k: v for k, v in solo_c["origin_info"].items() if k != "body_template"})
+    check(dp._params_hash(solo_c, frame_s, prm, crops[solo_id]) == es["params_hash"] != dp._params_hash(untagged, frame_s, prm, crops[solo_id])
+          and dp._params_hash(plain_c, frame_p, prm, crops[normal_id]) == dp._params_hash(plain_c, frame_p, prm) == ep["params_hash"],
+          "W2S3 분석 해시: 단독 인물 후보만 재료 한 칸이 더 든다")
+    st.save_manifest(root, m)
+    m = st.load_manifest(root)
+
+    def post_rec(cand, n, tool="bg_removal", on=True):
+        pix = dp._decode(Path(root, cand["file"]).read_bytes())
+        rgba = np.dstack([pix[..., :3], np.full(pix.shape[:2], 255, np.uint8)])
+        rgba[:, : pix.shape[1] // 3, 3] = 0
+        call = f"{n:024x}"
+        file = f"post/{call}/out.png"
+        path = Path(root, file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(rgba if tool == "bg_removal" else np.repeat(np.repeat(pix[..., :3], 2, 0), 2, 1)).save(path)
+        size = [pix.shape[1] * (1 if tool == "bg_removal" else 2), pix.shape[0] * (1 if tool == "bg_removal" else 2)]
+        return {"on": on, "file": file, "size": size, "tool": tool, "model": "RMBG-2.0" if tool == "bg_removal" else "pid_upscale",
+                "opts": {} if tool == "bg_removal" else {"scale": 2}, "call": call, "at": stamp, "hist": [],
+                "input": {"file": cand["file"], "sha": hashlib.sha256(Path(root, cand["file"]).read_bytes()).hexdigest()}}
+
+    def view(mm):
+        plan, _p, _e, _cs, warns = bd._star_plan(root, mm, None)
+        items = {it["cand"]["key"]: it for _c, _t, it in dp._slices_in_order(plan)}
+        return items, warns
+
+    items0, warns0 = view(m)
+    check(not st.solo_cutout(m, solo_c, root) and items0[solo_c["key"]]["mask"] is not None and not any("마스크도" in w for w in warns0),
+          "W2S4 배경 제거 전: 단독 인물 ★ 도 자동 마스크로 합성(지금과 같음)")
+    cut = dict(m, cand_post={solo_c["key"]: post_rec(solo_c, 1), plain_c["key"]: post_rec(plain_c, 2)})
+    check(st.cand_post_record(cut, solo_c["key"]) is not None and st.cand_post_record(cut, plain_c["key"]) is not None, "W2S4 시험의 파생본 기록 모양")
+    items1, warns1 = view(cut)
+    check(st.solo_cutout(cut, solo_c, root) is True and st.solo_cutout(cut, plain_c, root) is False
+          and items1[solo_c["key"]]["mask"] is None and not any("마스크도" in w for w in warns1),
+          f"W2S4 배경 제거가 켜진 단독 인물 ★: 자동 마스크를 쓰지 않는다(배경 제거의 알파만) · 「마스크 없음」 경고도 없다 {warns1}")
+    m0 = items0[plain_c["key"]]["mask"]
+    m1 = items1[plain_c["key"]]["mask"]
+    check(m1 is not None and np.array_equal(m0["arr"], m1["arr"]) and (m0["left"], m0["top"]) == (m1["left"], m1["top"]),
+          "W2S4 표지가 없는 후보(기존 목적)는 배경 제거를 켜도 자동 마스크를 그대로 곱한다")
+    check(bd._base_fp(root, cut, solo_c, es, "hand_else_auto") == {"src": "none", "file": None, "ph": es["params_hash"], "ms": "hand_else_auto"}
+          and bd._base_fp(root, m, solo_c, es, "hand_else_auto")["src"] == "auto"
+          and bd._base_fp(root, cut, plain_c, ep, "hand_else_auto") == bd.dmask.base_fp(plain_c, ep, "hand_else_auto"),
+          "W2S4 마스크 편집의 기준 지문도 같은 규칙(노드 _plan 과 보드가 같은 기준)")
+    off = dict(m, cand_post={solo_c["key"]: post_rec(solo_c, 1, on=False)})
+    up = dict(m, cand_post={solo_c["key"]: post_rec(solo_c, 3, tool="upscale")})
+    check(not st.solo_cutout(off, solo_c, root) and not st.solo_cutout(up, solo_c, root)
+          and not st.solo_cutout(dict(cut, candidates=[dict(solo_c, picked=False), plain_c]), dict(solo_c, picked=False), root),
+          "W2S4 파생본이 꺼졌거나 업스케일이거나 ★ 가 아니면 자동 마스크 그대로")
+    # 목적을 나중에 바꿔도(스펙의 purpose) 이미 만든 후보의 표지·판정은 그대로다 — 후보에 남긴 표지로만 판정한다
+    Path(root, "specs", f"{solo_id}.json").write_text(
+        json.dumps(P.v2_update(st.load_spec_override(root, solo_id), purpose="correct"), ensure_ascii=False), encoding="utf-8")
+    rows_after = {c["key"]: c for c in _w2_walk(bd.build_state(root)) if isinstance(c, dict) and c.get("key") == solo_c["key"] and "origin" in c}
+    check(P.v2_of(st.load_spec_override(root, solo_id))["purpose"] == "correct" and rows_after[solo_c["key"]].get("solo") is True
+          and st.solo_cutout(cut, solo_c, root) is True and dp._params_hash(solo_c, frame_s, prm, crops[solo_id]) == es["params_hash"],
+          "W2S4 스펙의 목적을 correct 로 바꿔도 후보의 solo 표지·분석 해시·합성 판정은 그대로")
+    full_px, cut_px = bd._compose_full(root, m, None)[0], bd._compose_full(root, cut, None)[0]
+    x0, y0, x1, y1 = crops[solo_id]["rect"]
+    region = np.s_[y0:y1, x0 + (x1 - x0) // 2:x1]
+    check(float(np.abs(cut_px[region].astype(np.int16) - base[region].astype(np.int16)).mean())
+          >= float(np.abs(full_px[region].astype(np.int16) - base[region].astype(np.int16)).mean()) > 0,
+          "W2S4 합성: 배경 제거한 단독 인물 ★ 는 알파가 있는 곳 전체가 보인다(자동 마스크로 뚫리지 않음)")
+
+
+def _w2_walk(value):
+    """중첩된 dict·list 의 모든 dict 를 차례로."""
+    if isinstance(value, dict):
+        yield value
+        for v in value.values():
+            yield from _w2_walk(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _w2_walk(v)
+
+
+def _w2_style_mock(dp):
+    """백로그 BL-61 ④ — 가짜 Forge 의 prompt_assist 가 화풍 추출 요청(시스템 글이 style_note_en 을 요구)에 쓸 수 있는 JSON 을 돌려준다."""
+    dev = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_forge_dev")
+    style = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_style")
+    fake = dev.FakeForge()
+    image = "data:image/png;base64," + base64.b64encode(_w2_png(texture(16, 16, 4))).decode()
+    other = "data:image/png;base64," + base64.b64encode(_w2_png(texture(16, 16, 5))).decode()
+
+    def ask(system, prompt="Describe the rendering finish.", image=image, fmt="json_object"):
+        status, _headers, raw = fake._prompt_assist({"system": system, "prompt": prompt, "image": image, "response_format": fmt})
+        return status, json.loads(raw)
+
+    try:
+        status, got = ask(style.STYLE_SYSTEM)
+    except Exception as e:  # noqa: BLE001 — 가짜 Forge 의 응답 꼴이 다르면 여기서 알린다
+        check(False, f"W2M1 가짜 Forge 화풍 추출 응답 호출 실패: {type(e).__name__} {e}")
+        return
+    text = got.get("text") if isinstance(got, dict) else None
+    try:
+        doc = json.loads(text)
+    except (TypeError, ValueError):
+        doc = None
+    check(status == 200 and isinstance(doc, dict) and set(doc) == {"style_note_en", "summary_ko"}, f"W2M1 화풍 추출 요청 → JSON {{style_note_en, summary_ko}} {text!r}")
+    if not isinstance(doc, dict):
+        return
+    note, summary = doc["style_note_en"], doc["summary_ko"]
+    check(isinstance(note, str) and 0 < len(note) <= P.STYLE_NOTE_MAX and P.style_note_problem(note) is None and note == note.lower()
+          and isinstance(summary, str) and 0 < len(summary) <= 100 and re.search("[가-힣]", summary),
+          f"W2M1 화풍 글은 저장 검사를 통과한다(영문 소문자 구 · 길이 · 한글 요약) {note!r}")
+    _, second = ask(style.STYLE_SYSTEM, image=other)
+    _, same = ask(style.STYLE_SYSTEM)
+    check(json.loads(second["text"])["style_note_en"] != note and json.loads(same["text"]) == doc, "W2M1 그림마다 다른 글 · 같은 그림은 같은 글")
+    _, writer = ask("You write image edit prompts. Return JSON with body_en and summary_ko.")
+    writer_doc = json.loads(writer["text"]) if writer.get("text", "").lstrip().startswith("{") else {}
+    check("style_note_en" not in writer_doc, "W2M1 작성기 요청(시스템 글에 style_note_en 없음)의 응답은 지금 그대로")
+
+
+def wave2a_big_unit():
+    """Wave 2 묶음 2-A — 24MP 캔버스(4000×6000)의 실제 크기 검증(D760·D787): 분석(자동 마스크·톤 없이 정합만) · GET /mask ·
+    POST /mask/save(≤ 8 MiB) · 일반 크롭의 4096² 초과 창 거절 · apply_stack(단축·float32) · 합성 · Export PSD(verify_saved deep).
+    --quick 생략(24MP 배열)."""
+    section("Wave 2 묶음 2-A — 24MP 전체 화면 크롭 (wave2a_big_unit)")
+    if QUICK:
+        print("  --quick: 생략(24MP 캔버스)")
+        return
+    from tempfile import mkdtemp
+    from unittest.mock import patch
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    dp = _dp_package()
+    bd, st = dp.board, dp.store
+    dv2 = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_v2")
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="w2a_big_", dir=OUT_ROOT.resolve()))
+    W, H = 4000, 6000
+    small = texture(600, 400, 21)
+    base = np.ascontiguousarray(np.asarray(Image.fromarray(small).resize((W, H), Image.BICUBIC)))
+    big_rect = [0, 0, 4000, 4400]  # 17.6MP — 4096² 를 넘는 일반 크롭(비 1.1)
+    handle, root, _b, apply = _w2_project(dp, out, "big", size=(W, H), rects=(("001_face", [400, 400, 1424, 1424]), ("002_body", big_rect)), base=base)
+    rev = bd.layout_start(root)["rev"]
+    full_id = bd.layout_crop(root, rev, "add", {"is_full": True}, full_edit=True)["crop"]["id"]
+    m = apply()
+    crops = {c["id"]: c for c in m["crops"]}
+    mc, body_crop = crops[full_id], m["crops"][1]
+    src = dp._load_rgba(root, mc["source"])
+    check(src.shape == (H, W, 4) and np.array_equal(src[..., :3], base) and bool((src[..., 3] == 255).all()),
+          "W2B1 24MP 전체 화면 크롭의 소스 = 원화 전체(불투명)")
+    del src
+
+    # 요청 크기·경고(서버 계산 — 스펙 응답에 더하는 키)
+    for model, want in (("seedream-5.5", {"request_size": [1754, 2632], "low_res_warn": True}),
+                        ("seedream-5.5-4k", {"request_size": [2350, 3526], "low_res_warn": False}),
+                        ("ideogram-4.6", {"request_size": [3328, 4992], "low_res_warn": False})):
+        with patch.object(bd, "_route_settings", return_value={"settings": {"prepare": _v2b_args(bd.pl, model)}}):
+            got = dv2.full_fields(root, m, mc)
+        check(got == {"is_full": True, **want}, f"W2B2 4000×6000 {model}: {got}")
+    check(dv2.full_fields(root, m, body_crop) == {}, "W2B2 일반 크롭에는 추가 키 없음")
+
+    # 후보(2K 결과 흉내 — 1754×2632 를 밝게) · 분석
+    folder = out / "cands"
+    folder.mkdir()
+    relit = np.clip(np.asarray(Image.fromarray(small).resize((1754, 2632), Image.BICUBIC)).astype(np.int16) + 30, 0, 255).astype(np.uint8)
+    Image.fromarray(relit).save(folder / f"{mc['name']}_a.png")
+    Image.fromarray(np.asarray(Image.fromarray(small[:440]).resize((1000, 1100), Image.BICUBIC))).save(folder / f"{body_crop['name']}_a.png")
+    h, _rep = dp.BMKDesignPatchCandidateIn().run(handle, "folder", str(folder), "", "", True, True)
+    prm = dict(dp._ANALYZE_DEFAULTS)
+    ana_args = [prm[k] for k in ("register", "tone", "tone_sigma", "dE", "grow", "feather_sigma", "roi_prior")] + [False]
+    t0 = time.perf_counter()
+    h, _cs, _rep = dp.BMKDesignPatchAnalyze().run(h, *ana_args)
+    took = time.perf_counter() - t0
+    m = st.load_manifest(root)
+    cands = {c["crop_id"]: c for c in m["candidates"]}
+    cf, cb = cands[full_id], cands[body_crop["id"]]
+    ef = next(iter(m["analysis"][cf["key"]].values()))
+    check(ef.get("full_canvas") is True and ef["automask"] is None and ef["tone"]["mode"] == "off" and ef["mask_area"] == float(W * H)
+          and ef["gates"]["fails"] == [], f"W2B3 24MP 분석: 정합만(자동 마스크·톤 없음) {took:.1f}s {ef['reg']['kind']}")
+    bd.apply_pick(root, full_id, "A", cf["key"], "set")
+    bd.apply_pick(root, body_crop["id"], "A", cb["key"], "set")
+    m = st.load_manifest(root)
+
+    # 스택: 불투명도만(단축 경로) · 경계 효과(float32)
+    whole = [0, 0, W, H]
+    t0 = time.perf_counter()
+    fast = bd.dmask.apply_stack(None, whole, {"opacity": 50})
+    t_fast = time.perf_counter() - t0
+    check(fast["arr"].shape == (H, W) and fast["arr"].dtype == np.uint8 and int(fast["arr"].min()) == int(fast["arr"].max()) == 128,
+          f"W2B4 24MP 스택(불투명도만) = 상수 배열 {t_fast * 1000:.0f}ms")
+    seen_dtypes = []
+    real_full = np.full
+    with patch.object(np, "full", side_effect=lambda *a, **k: (seen_dtypes.append(a[2] if len(a) > 2 else k.get("dtype")), real_full(*a, **k))[1]):
+        faded = bd.dmask.apply_stack(None, whole, {"edge": {"feather": 0, "fade": {"top": 64, "bottom": 0, "left": 0, "right": 0}}, "opacity": 80},
+                                     big=True)
+    check(seen_dtypes == [np.float32] and faded["arr"].shape == (H, W) and int(faded["arr"][0, 0]) < 8 and int(faded["arr"][200, 200]) == 204,
+          "W2B4 24MP 스택(경계 효과) = float32 계산")
+    del fast, faded
+
+    # 라우트: GET /mask · POST /mask/save(24MP PNG) · 일반 크롭의 큰 창 거절
+    API = bd.API
+    key = st.register_root(root)
+    paint = np.zeros((H, W), np.uint8)
+    paint[1000:5000, 500:3500] = 255
+    paint[2000:2400, 1000:1400] = 96
+    png = _w2_png(paint)
+
+    async def http():
+        routes = web.RouteTableDef()
+        bd.register_routes(routes)
+        app = web.Application(client_max_size=10 * 1024 ** 2)
+        app.add_routes(routes)
+        async with TestClient(TestServer(app)) as client:
+            r = await client.get(f"{API}/mask", params={"root": key, "key": cf["key"]})
+            got = await r.json()
+            check(r.status == 200 and got["rect"] == whole and got["base"]["src"] == "none", f"W2B5 GET /mask(24MP 전체 화면 ★) 200 {got.get('rect')}")
+            r = await client.get(f"{API}/mask", params={"root": key, "key": cb["key"]})
+            refused = await r.json()
+            check(r.status == 422 and "4096² 픽셀" in refused["error"], f"W2B5 GET /mask(4096² 를 넘는 일반 크롭) 422 {refused.get('error')}")
+            r = await client.post(f"{API}/mask/save", params={"root": key, "key": cf["key"], "seen": "", "ops": "붓", "rect": "0,0,4000,6000"},
+                                  data=png, headers={"Content-Type": "image/png"})
+            saved = await r.json()
+            check(r.status == 200 and saved["ok"] and len(png) <= bd._MAX_PNG_BODY, f"W2B5 POST /mask/save(24MP · {len(png) / 1024:.0f}KB) 200")
+            body_png = _w2_png(np.zeros((big_rect[3] - big_rect[1], big_rect[2] - big_rect[0]), np.uint8))
+            r = await client.post(f"{API}/mask/save", params={"root": key, "key": cb["key"], "seen": "", "ops": "붓",
+                                                               "rect": ",".join(map(str, big_rect))}, data=body_png, headers={"Content-Type": "image/png"})
+            no = await r.json()
+            check(r.status in (400, 422) and "4096² 픽셀" in no["error"], f"W2B5 POST /mask/save(일반 크롭의 17.6MP 창) 거절 {r.status} {no.get('error')}")
+            noise = np.random.default_rng(3).integers(0, 256, (3200, 3000), dtype=np.uint8)
+            heavy = _w2_png(noise)
+            r = await client.post(f"{API}/mask/save", params={"root": key, "key": cf["key"], "seen": saved["edit"]["file"], "ops": "붓",
+                                                               "rect": "0,0,4000,6000"}, data=heavy, headers={"Content-Type": "image/png"})
+            too = await r.json()
+            check(len(heavy) > bd._MAX_PNG_BODY and r.status == 413 and too.get("reason") == "too_large" and isinstance(too.get("error"), str),
+                  f"W2B5 8 MiB 를 넘는 본문({len(heavy) / 1024 ** 2:.1f} MiB) → JSON 413 too_large {r.status} {too}")
+
+    asyncio.run(http())
+    m = st.load_manifest(root)
+    rec = m["mask_edits"][cf["key"]]
+    check(rec["rect"] == whole and bd.dmask.edit_record(m, cf["key"]) is not None,
+          "W2B5 저장된 편집 기록의 창 = 캔버스 전체(24MP)")
+
+    # 합성 · Export PSD
+    t0 = time.perf_counter()
+    out_px = bd._compose_full(root, m, None)[0]
+    t_comp = time.perf_counter() - t0
+    lit = out_px[3000:3200, 2000:2200].astype(np.int16) - base[3000:3200, 2000:2200].astype(np.int16)
+    edge = out_px[100:300, 3700:3900].astype(np.int16) - base[100:300, 3700:3900].astype(np.int16)
+    check(out_px.shape == (H, W, 3) and float(lit.mean()) > 20 and float(np.abs(edge).max()) == 0.0,
+          f"W2B6 24MP 합성: 붓 안은 전체 화면 ★ · 붓 밖은 원화 그대로 {t_comp:.1f}s")
+    del out_px
+    with patch.object(dp.folder_paths, "get_output_directory", return_value=str(out)):
+        hh, _img, _a, _b2 = dp.BMKDesignPatchCompose().run(dp._handle(root, m), "hand_else_auto", True, True, "auto_small_on_top")
+        t0 = time.perf_counter()
+        result = dp.BMKDesignPatchExportPSD().run(hh, "w2big", "smart_object", "none", "toned", "hand_else_auto", True, False)
+        t_exp = time.perf_counter() - t0
+    path = Path(result["result"][0])
+    problems = dpsd.verify_saved(str(path), deep=True)
+    saved_m = st.load_manifest(root)
+    check(path.is_file() and problems == [] and saved_m["exports"][-1]["problems"] == 0,
+          f"W2B7 Export PSD(24MP 전체 화면 SO + 큰 마스크): verify_saved(deep) 문제 0 · {path.stat().st_size / 1024 ** 2:.0f}MB · {t_exp:.1f}s {problems[:2]}")
+    MEASURED.append(f"Wave 2 24MP(4000×6000) 전체 화면 크롭: 분석 {took:.1f}s · 스택(불투명도만) {t_fast * 1000:.0f}ms · 합성 {t_comp:.1f}s · "
+                    f"Export PSD {t_exp:.1f}s({path.stat().st_size / 1024 ** 2:.0f}MB) · 마스크 PNG {len(png) / 1024:.0f}KB")
+
+
+# 구현 전 판(ec504d9)에서 같은 시험 프로젝트로 뽑은 SHA-256(DP_W2_PRINT=1 로 다시 뽑는다) — 전체 화면 크롭·extract_solo 를 쓰지 않는
+# 프로젝트의 레이아웃·상태 응답·스펙 응답·반영 결과·분석·마스크·합성·Export 재료가 이 묶음 전과 바이트가 같다.
+W2_PINNED = {
+    "analysis.automask": "ea28deb3c7aaaaf5d96d74a489178caf9307c3f7ccc5909dd3108898fa540fb6",
+    "analysis.entry": "ef1705648f80f18c637fa88e93ed1828a85ef1e7338e5aef2b4ee6af7ab6cabe",
+    "analysis.params_hash": "9480b204e3af74d4bff392f06b428204d648ee285aa5720f843ae2714f8d0f41",
+    "compose.pixels": "254ff4e8baceac251ba7b649aea54f1270d3461a0744055c5f70081c11ee0bd6",
+    "compose.sig": "9526771cdb2392a3d0ca517f4ebd8a4883bca826bb4519b40676815f1fd478e3",
+    "export.hash": "ec5742cf471fcf167a7990a5604dc25c8c6f23dce7529b448c0089b2500d76d4",
+    "gpt-image-2.6-sunburst.crop_gen": "8f31f9f93c074258c3ded4994fedc0ef05ba4b432b2acfab335cb35b77856853",
+    "gpt-image-2.6-sunburst.prepare": "92b2955b32a44f912203fa36d73569c883a14ca990a1863f81b24a7974d553e1",
+    "gpt-image-2.6-sunburst.spec.001_square": "4efeb3e7acdbe26827a8dc1480bb23b9d230741a5ec9e5cc7eeaeed555c1b7c5",
+    "gpt-image-2.6-sunburst.spec.002_tall": "9006c41e0cccb5f8d115d41e09e40dc249624a13cb75a676b4306d466b045a5c",
+    "gpt-image-2.6-sunburst.spec.003_wide": "101d36e9b202135bbe1a24055c55f2e707f014ec4cb0afb488e9310973fb2bf3",
+    "gpt-image-2.6-sunburst.spec.004_panel": "1190a0f66dc0a5f0fb2907886565d5a283bf99c3297196f8b09138ceccc72fd2",
+    "hash.add": "74609ea8352de5f3fccc1421b6cf4d6a7a7cb8274b436b54c558963413466029",
+    "hash.correct": "1105974b6b82ad2e8c56106858e13e044347b2610edf20f188288ae2a660e3a5",
+    "hash.detail": "2694919f37844ccd5cdac1ef93841d62fa4a3fff4535b494d10dfa452b6246a6",
+    "hash.remove": "9d5d9e8703b95a96844db1c066ab1026c6bbd488b952345a39a1d35af8c54e50",
+    "hash.vary": "2f5ad1e47fd967a31488399f7ffaf46e4bbdbfc86b94343a320f6b0ecbf33863",
+    "layout.file": "6dd1fbd6e934a01d98c411f725711021dd35cbd043f4e35aded421de18d01798",
+    "layout.from_manifest": "2d1d1ef3709641f2bee409372a06d3745fec4356614657a4c93b5b3c79dfa9bf",
+    "layout.sig": "168fc85527cfe6b2396c111eb356fa2c4a68636484daf6ba76394d94a366dc3f",
+    "layout.state": "4cc0a48b20f6eff8c34d78964494cbac1850524353eea952d2266b125aa4d108",
+    "layout.validate": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "mask.apply_stack": "d2b3974411437e9e32e6b2b8eca4d204adc9f0a811d726ef11910ba1202fcb07",
+    "mask.base_fp": "a4bb9bf92a0007ab5f61431e021d69aab1192dfb028f4a1621ca959e8ef61481",
+    "mask.target": "c5aeefb4ea77229a359ebb13a76362ec84cd973e7a2d00784d5b0585636802a9",
+    "nano-banana-2.1.crop_gen": "3660a24cce00c016ed699b36b7513387071136c6a3f965368b530d0ec8703fb9",
+    "nano-banana-2.1.prepare": "0155f86ceec1c2f3e6fd5059180fd209a38e2c95fd3949aa8e373a662c1d4dca",
+    "nano-banana-2.1.spec.001_square": "8106b4c62cdd72229474a35a1a70232180925f5b4da46619d82544885566d8af",
+    "nano-banana-2.1.spec.002_tall": "4c1e19914040b2a595acbf69b8b43bbf4dd98d8f9b3191190c2c1eeefb59a60d",
+    "nano-banana-2.1.spec.003_wide": "5095146d12a97f90f0eedb5e6605e7001d395d05ac3c43ff5da53de17f9c86c6",
+    "nano-banana-2.1.spec.004_panel": "6dfa4dd71734855cd740f2c2acd4106690c0af490742a04c5ddff2887502abbc",
+    "plan.items": "fe2eba17ab7c6c33a30ea4cb3b30c75a506bf5c9431ff8345dcf8fb611c50de2",
+    "plan.warns": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "seedream-5.5.crop_gen": "72b595bd9c98a42dcb9fc1cdc9fb33ac54f38670c3d592bd52eb869957c38f57",
+    "seedream-5.5.prepare": "e25806fae71142167291b41952edd449906131a496ba301768bb51477a6df993",
+    "seedream-5.5.spec.001_square": "5aaa761d0dc2d988a28657b73237717751d0b5b7600bd93bfd4815c9ef3cc3fe",
+    "seedream-5.5.spec.002_tall": "0b7e624bbf1854c3e1eeaeb09df131bf4d6ac356b65a8183ad188141ced956eb",
+    "seedream-5.5.spec.003_wide": "6cc0bef14e2513a9d07ea1ecbdb2248319c5eea929853011a4db496f57e4b808",
+    "seedream-5.5.spec.004_panel": "092b56bedcaf2ce062d47429d9f1e49ea1403f9eb87d81d8fe418d5200e7b4ce",
+    "state.candidates": "24585f16afc153311fb5862dc3e8532860ea39fc55a15c7ca663a0a5caac219e",
+    "state.crops": "0a07e825309a2cc9d5fa5524e762e7cc9a6fc7165e14f9d76a4518ab8a162cf5",
+}
+
+
+def _w2_pin_norm(root, data):
+    """프로젝트 폴더의 절대 경로와 거기서 나온 프로젝트 키를 자리표시로 — 실행마다 달라지는 것은 그 둘뿐이다."""
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    for form in {str(root), str(root).replace("\\", "/"), str(root).replace("\\", "\\\\"), json.dumps(str(root))[1:-1]}:
+        data = data.replace(form.encode("utf-8"), b"<root>")
+    return data.replace(store.root_key(str(root)).encode("ascii"), b"<key>")  # 주소에 실리는 프로젝트 키(폴더 경로에서 나온다)
+
+
+def _w2_pins(dp, out):
+    """구현 전부터 있던 함수·인자만으로 뽑는 지문(구현 전 판에서도 같은 코드가 돈다)."""
+    from unittest.mock import patch
+    bd, st = dp.board, dp.store
+    cropgen = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_cropgen")
+    dv2 = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_v2")
+    models = dp.models
+    pins = {}
+
+    def pin(label, data):
+        if not isinstance(data, (bytes, str)):
+            data = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+        data = _w2_pin_norm(pin.root, data)
+        pins[label] = hashlib.sha256(data).hexdigest()
+        if os.environ.get("DP_W2_DUMP"):  # 어긋난 항목을 볼 때: 그 폴더에 항목별 원문을 남긴다
+            Path(os.environ["DP_W2_DUMP"], label + ".bin").write_bytes(data)
+
+    # ── 1. 서버 모드: 스펙 셋 든 프로젝트(_v2b_project) — 스펙 응답 · 반영 · 패치별 모델 조회 · 프롬프트 지문
+    for model in ("gpt-image-2.6-sunburst", "seedream-5.5", "nano-banana-2.1"):
+        handle, root, ids = _v2b_project(dp, out, "pin-" + model, model)
+        pin.root = root
+        args = _v2b_args(bd.pl, model)
+        bd.pl.update(root, 0, "prepare", args)
+        for name, cid in ids.items():
+            view = dv2.spec_view(root, cid)
+            for k in ("seen", "crop_sig"):
+                view.pop(k, None)
+            pin(f"{model}.spec.{name}", view)
+        _, _, report = dp.BMKDesignPatchPrepare().run(handle, **args)
+        m = st.load_manifest(root)
+        pin(f"{model}.prepare", {"jobs": m["jobs"], "prepare_settings": m["prepare_settings"], "report": report})
+        rows = {n: models.describe(n) for n in models.names(True)}
+        got = cropgen._request(st.root_key(root), lambda scope: (rows, False))
+        got.pop("seen", None)
+        pin(f"{model}.crop_gen", got)
+    for purpose in ("correct", "add", "remove", "vary", "detail"):
+        v2 = P.v2_of(P.v2_update({}, purpose=purpose, user_instruction_ko="소매 주름을 정리"))
+        roles = [("canvas", "a" * 64), ("ref", "b" * 64)]
+        pin(f"hash.{purpose}", [P.v2_input_hash(v2, "seedream-5.5", roles), P.v2_input_hash(v2, "seedream-5.5", roles, manual=True),
+                                P.v2_input_hash(v2, "seedream-5.5", roles, style_note="Ink."), P.v2_state(v2, "seedream-5.5", roles, 2)])
+
+    # ── 2. 레이아웃: 쓰기·지문·상태 응답
+    handle, root = _fx_project(dp, out, "pin-layout", [("001_face", [8, 8, 40, 40]), ("002_hand | A: 손; B: 반지;", [48, 64, 88, 104])], texture(144, 96, 7))
+    pin.root = root
+    with patch.object(st.time, "strftime", return_value="2026-12-10 00:00:00"):
+        rev = bd.layout_start(root)["rev"]
+        r = bd.layout_crop(root, rev, "add", {"name": "003_cape", "rect": [8, 100, 40, 140], "note": "메모"})
+        r = bd.layout_crop(root, r["rev"], "update", {"id": r["crop"]["id"], "rect": [8, 104, 40, 140], "locked": True})
+        lay = st.load_layout(root)
+        pin("layout.file", Path(root, st.LAYOUT_NAME).read_bytes())
+        pin("layout.sig", st.layout_sig(lay))
+        pin("layout.validate", st.validate_layout(lay))
+        state = bd.layout_state(root)
+        pin("layout.state", {k: state[k] for k in ("crops", "rev", "canvas") if k in state})
+        pin("layout.from_manifest", st.layout_from_manifest(st.load_manifest(root))["crops"])
+
+    # ── 3. 분석·마스크·합성·Export 재료(V2-C 시험 프로젝트 — 손으로 만든 분석 항목 + 실제 분석 한 번)
+    root, m, keys = _v2c_project(dp, out, "pin-compose")
+    pin.root = root
+    c1 = m["crops"][0]
+    cand = next(c for c in m["candidates"] if c["key"] == keys["a1"])
+    frame = dp._gen_frame(root, m, c1, cand)
+    pin("analysis.params_hash", [dp._params_hash(c, dp._gen_frame(root, m, next(x for x in m["crops"] if x["id"] == c["crop_id"]), c), dp._ANALYZE_DEFAULTS)
+                                 for c in m["candidates"]])
+    fresh = dp._analyze_one(root, c1, cand, dict(dp._ANALYZE_DEFAULTS), "pinpinpinpinpin0", frame)
+    pin("analysis.entry", {k: v for k, v in fresh.items() if k != "thumb"})
+    pin("analysis.automask", Path(root, fresh["automask"]).read_bytes())
+    plan, _picks, _entries, _cs, warns = bd._star_plan(root, m, None)
+    pin("plan.warns", warns)
+    pin("plan.items", [[it["cand"]["key"], it.get("msrc"), None if it["mask"] is None else hashlib.sha256(np.ascontiguousarray(it["mask"]["arr"]).tobytes()).hexdigest()]
+                       for _c, _t, it in dp._slices_in_order(plan)])
+    pin("compose.sig", bd._composite_sig(root, m, None))
+    pin("compose.pixels", np.ascontiguousarray(bd._compose_full(root, m, None)[0]).tobytes())
+    pin("export.hash", [dp._export_hash(m, {}, {}, {}), st.export_state_sig(m)])
+    pin("mask.base_fp", [bd.dmask.base_fp(c, next(iter(m["analysis"][c["key"]].values())) if c["key"] in m["analysis"] else None, ms)
+                         for c in m["candidates"] for ms in ("auto", "hand", "hand_else_auto")])
+    rng = np.random.default_rng(31)
+    mask = {"arr": rng.integers(0, 256, (40, 56), dtype=np.uint8), "left": 4, "top": 6, "bg": 0}
+    stacks = [{}, {"opacity": 40}, {"edge": {"feather": 1.5, "fade": {"top": 5, "bottom": 2, "left": 0, "right": 9}}, "opacity": 73}]
+    pin("mask.apply_stack", b"".join(bd.dmask.apply_stack(mk, [0, 0, 64, 48], e)["arr"].tobytes() for mk in (mask, None) for e in stacks))
+    target = bd._mask_target(root, m, cand, None)
+    pin("mask.target", [target["rect"], target["fp"], target["base_sig"]])
+    state = bd.build_state(root)
+    pin("state.candidates", sorted(json.dumps({k: v for k, v in c.items() if k not in ("url", "thumb", "img")}, ensure_ascii=False, sort_keys=True, default=str)
+                                   for c in _w2_walk(state) if isinstance(c, dict) and "key" in c and "origin" in c))
+    pin("state.crops", [{k: v for k, v in c.items() if k in ("id", "name", "nnn", "rect", "tids", "warnings", "candidates", "picked_targets")}
+                        for c in state["crops"]])
+    return pins
+
+
+def wave2_invariant_unit():
+    """Wave 2 묶음 2-A·2-C 의 불변(명세 §8 — 기존 로컬 크롭·다섯 목적 바이트 불변): 전체 화면 크롭도 extract_solo 도 쓰지 않는 프로젝트의
+    스펙 응답 · 반영(Prepare) 작업·보고 · 패치별 모델 조회 · 작성 지문 · 레이아웃 파일·지문·상태 응답 · 분석 항목·자동 마스크 · 합성 계획·픽셀 ·
+    Export 해시 · 마스크 기준 지문·스택이 구현 전 판(ec504d9)에서 뽑은 고정값과 같다. --quick 포함."""
+    section("Wave 2 묶음 2-A·2-C — 기존 프로젝트의 바이트 불변 (wave2_invariant_unit)")
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    dp = _dp_package()
+    bd = dp.board
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="w2inv_", dir=OUT_ROOT.resolve()) as tmp:
+        out = Path(tmp)
+        token = bd.set_scope(_fj_scope(out))
+        try:
+            with _v2b_env(dp, out):
+                pins = _w2_pins(dp, out)
+        finally:
+            bd.reset_scope(token)
+    if os.environ.get("DP_W2_PRINT") == "1":
+        print("W2_PIN", json.dumps(pins, ensure_ascii=False, sort_keys=True))
+        return
+    check(pins.keys() == W2_PINNED.keys() and len(pins) >= 40, f"W2I 대조 항목 전체({len(pins)}개)")
+    for k, v in pins.items():
+        check(v == W2_PINNED.get(k), f"W2I {k} 기준 바이트")
+
+
+# ── Wave 2 묶음 2-A·2-C 끝 ──────────────────────────────────────────────
 
 
 def forge_models_unit():
@@ -82030,7 +83411,7 @@ def forge_server_unit():
                       and log.getvalue() == before_log, "FS30 U2 로컬 보드도 깊은 JSON 에 오류 로그 없이 400 " + endpoint)
 
         app = srv.make_app(config, jobs_module=jobs, clock=lambda: now[0])
-        check(app._client_max_size == 8 * 1024 ** 2, "FS17 R2 메모리 본문 상한 8MiB")
+        check(app._client_max_size == 10 * 1024 ** 2, "FS17 R2 메모리 본문 상한 10MiB(마스크 PNG 상한 8MiB 보다 크게 — Wave 2 묶음 2-A D760)")
         runner, sessions = app[srv._RUNNER_KEY], app[srv._SESSION_KEY]
         client = TestClient(TestServer(app), cookie_jar=DummyCookieJar())
         try:
@@ -85569,6 +86950,16 @@ if __name__ == "__main__":
         wave1c_invariant_unit()
     if want("wave1c_groups_unit"):
         wave1c_groups_unit()
+    if want("wave2a_core_unit"):
+        wave2a_core_unit()
+    if want("wave2_invariant_unit"):
+        wave2_invariant_unit()
+    if want("wave2a_layout_unit"):
+        wave2a_layout_unit()
+    if want("wave2a_flow_unit"):
+        wave2a_flow_unit()
+    if want("wave2a_big_unit"):
+        wave2a_big_unit()
     if want("ux_v2c_post_pixels_unit"):
         ux_v2c_post_pixels_unit()
     if want("ux_v2c_post_unit"):
