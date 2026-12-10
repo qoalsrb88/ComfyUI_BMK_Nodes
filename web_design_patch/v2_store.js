@@ -26,6 +26,27 @@ window.DPV2Store = (() => {
 
   const listeners = new Set();
 
+  function defaultProjectStyle() {
+    return {
+      loaded: false,
+      attemptedOnce: false,
+      loading: false,
+      saving: false,
+      describing: false,
+      describingFile: "",
+      seen: "null",
+      lastLoadedSeen: null,
+      active: false,
+      style_note_en: "",
+      summary_ko: "",
+      source: null,      // "vlm" | "manual" | null
+      ref_file: null,
+      stale_ref: false,
+      written_at: null,
+      error: null,
+    };
+  }
+
   const state = {
     root: "",
     projects: [],
@@ -100,6 +121,7 @@ window.DPV2Store = (() => {
     freeApplyBusy: false,
     refWriteBusy: false,
     vaultRoleFilter: "all", // all | design | style | pose_guide (Wave 1-A)
+    projectStyle: defaultProjectStyle(), // Wave 1-B (#C99 · D728-D735 · D745)
     pickBusyKeys: new Set(),
     syncState: "idle", // idle | syncing | err
     syncMsg: "준비 중",
@@ -440,6 +462,7 @@ window.DPV2Store = (() => {
         promptSource: "",
         skill_ids: [],
         seen: "null",
+        lastSpecSeen: null,
         crop_sig: "",
         specLoaded: false,
         needsApplyForSpec: false,
@@ -452,11 +475,14 @@ window.DPV2Store = (() => {
         promptInputHash: "",
         specImages: [],
         specSendAll: false,
+        projectStyle: "", // Wave 1-B (#C99): GET /spec 최상위 project_style (적용 시에만 문자열)
+        useProjectStyle: true, // Wave 1-B (#C99): GET /spec v2.use_project_style === false 일 때만 false
         dirtySpec: false,
         rawDirty: false,
         rawNeedsConfirm: false,
         dirtyFields: { purpose: false, instruction: false, aiAuto: false, raw: false },
         editBaseSeen: null,
+        instEditBaseSeen: null,
         forgeCalls: 0,
         cached: false,
         modelOverride: "", // "" = 프로젝트 기본 모델 상속
@@ -694,9 +720,17 @@ window.DPV2Store = (() => {
     if (!meta._dirtyVer || typeof meta._dirtyVer !== "object") {
       meta._dirtyVer = { purpose: 0, instruction: 0, aiAuto: 0, raw: 0 };
     }
-    // #C11-2: 원문/지시 편집 시작 시점의 seen 스냅샷을 기억해 두 창 간 레퍼런스 변경 충돌을 서버 409로 안전하게 감지한다
+    // #C11-2: 원문 편집 시작 시점의 seen 스냅샷을 기억해 두 창 간 레퍼런스 변경 충돌을 서버 409로 안전하게 감지한다
     if (field === "raw" && !meta.editBaseSeen && meta.specLoaded && meta.seen && meta.seen !== "null") {
       meta.editBaseSeen = meta.seen;
+    }
+    // BL-57 ① · Codex #4: 한국어 지시문 편집 시작 시점의 seen 스냅샷을 기억해 폴링 invalidateAllSpecs · 선행 반영 재조회 뒤
+    // 다른 창이 저장한 지시문을 409 없이 덮어쓰는 일을 차단한다 (스펙 무효화 직후 specLoaded=false 구간에도 lastSpecSeen 사용)
+    const instBaseCandidate = (meta.specLoaded && typeof meta.seen === "string" && meta.seen)
+      ? meta.seen
+      : ((typeof meta.lastSpecSeen === "string" && meta.lastSpecSeen) ? meta.lastSpecSeen : null);
+    if (field === "instruction" && !meta.instEditBaseSeen && instBaseCandidate) {
+      meta.instEditBaseSeen = instBaseCandidate;
     }
     const hadAssistErr = !!meta.lastAssistError;
     if (hadAssistErr) {
@@ -737,14 +771,23 @@ window.DPV2Store = (() => {
     m._lastLoadOk = true;
     m._lastLoadErr = null;
     m.needsApplyForSpec = false;
-    // #C11-2 · #C18-2: 미저장 원문(rawDirty) 편집 중에는 editBaseSeen 을 보존해 다른 창의 레퍼런스 변경을 409 로 감지한다.
-    //                  단 자기 부분 저장(!includedRaw)이 editBaseSeen 과 같은 seen 으로 통과했다면 레퍼런스가 그대로임이
-    //                  검증된 것이므로 editBaseSeen 도 새 스펙 지문으로 함께 갱신한다.
+    const sentPurpose = fromSave && (!sentFields || sentFields.has("purpose"));
+    const sentInst = fromSave && (!sentFields || sentFields.has("instruction"));
+    const sentAiAuto = fromSave && (!sentFields || sentFields.has("aiAuto"));
+    const sentRaw = fromSave && includedRaw;
+
+    // #C11-2 · #C18-2 · BL-57 ① · Codex #5: 미저장 원문(rawDirty) · 미저장 지시문(dirtyInstruction) 편집 중에는
+    // 편집 시작 시점의 seen(editBaseSeen · instEditBaseSeen)을 보존해 다른 창의 변경을 409 로 감지한다.
+    // 단 자기 저장이 그 기준 seen 과 같은 값으로 통과했다면(응답 대기 중 추가 입력으로 dirty 가 남아 있더라도)
+    // 다른 창 변경이 없음이 서버에서 검증된 것이므로 기준 seen 만 성공 응답 판으로 전진한다.
     if ("seen" in res) {
       const incomingSeen = res.seen ?? "null";
       if (fromSave) {
         if (!includedRaw && m.editBaseSeen && seenSent && seenSent === m.editBaseSeen) {
           m.editBaseSeen = incomingSeen;
+        }
+        if (m.instEditBaseSeen && seenSent && seenSent === m.instEditBaseSeen) {
+          m.instEditBaseSeen = incomingSeen;
         }
         m.seen = incomingSeen;
       } else if (!wasLoaded || !dirtyRaw || !m.editBaseSeen) {
@@ -760,6 +803,8 @@ window.DPV2Store = (() => {
     if (Array.isArray(res.images)) m.specImages = res.images;
     // Wave 1-A (#C94 §12.2 5절): GET /spec 의 최상위 send_all: true 는 마지막 반영 매니페스트 기준
     m.specSendAll = res.send_all === true;
+    // Wave 1-B (#C99 §13.2 6절): GET /spec 최상위 project_style (이 영역에서 AI 작성 시 실릴 화풍 글)
+    m.projectStyle = (typeof res.project_style === "string" && res.project_style) ? res.project_style : "";
     // BL-45 (#C76): 저장 직후이거나, 스펙 상태·모델·입력 해시·seen 이 실패 시점과 달라졌으면(스펙 해소 포함) 이전 AI 작성 실패 사유를 지운다
     if (m.lastAssistError) {
       const curSig = specAssistErrorSig(m);
@@ -769,10 +814,6 @@ window.DPV2Store = (() => {
       }
     }
 
-    const sentPurpose = fromSave && (!sentFields || sentFields.has("purpose"));
-    const sentInst = fromSave && (!sentFields || sentFields.has("instruction"));
-    const sentAiAuto = fromSave && (!sentFields || sentFields.has("aiAuto"));
-    const sentRaw = fromSave && includedRaw;
     const directValues = !!opts.directFieldValues;
     const preValues = opts.preSendValues || null;
     const preVer = opts.preSendDirtyVer || null;
@@ -804,10 +845,21 @@ window.DPV2Store = (() => {
     const canOverwriteAiAuto = (directValues && sentAiAuto) ? aiAutoSameAsSent : (!dirtyAiAuto || aiAutoSameAsSent);
     const canOverwriteRaw = (directValues && sentRaw) ? rawSameAsSent : (!dirtyRaw || rawSameAsSent);
 
+    // Codex #4: 화면 지시문이 서버 판으로 갱신되거나 자기 저장이 기준 판에서 통과했을 때 마지막 표시 판(lastSpecSeen)을 갱신한다
+    if ("seen" in res) {
+      const incomingSeen = res.seen ?? "null";
+      if (canOverwriteInst) {
+        m.lastSpecSeen = incomingSeen;
+      } else if (fromSave && seenSent && m.lastSpecSeen && seenSent === m.lastSpecSeen) {
+        m.lastSpecSeen = incomingSeen;
+      }
+    }
+
     if (res.v2 && typeof res.v2 === "object") {
       if (canOverwritePurpose) m.purpose = res.v2.purpose || "correct";
       if (canOverwriteInst) m.user_instruction_ko = typeof res.v2.user_instruction_ko === "string" ? res.v2.user_instruction_ko : "";
       if (canOverwriteAiAuto) m.aiAuto = typeof res.v2.ai_auto === "boolean" ? res.v2.ai_auto : true;
+      m.useProjectStyle = res.v2.use_project_style !== false;
       if (canOverwriteRaw) {
         const pr = res.v2.prompt;
         if (pr && typeof pr === "object") {
@@ -828,6 +880,7 @@ window.DPV2Store = (() => {
       if (canOverwritePurpose) m.purpose = "correct";
       if (canOverwriteInst) m.user_instruction_ko = "";
       if (canOverwriteAiAuto) m.aiAuto = true;
+      m.useProjectStyle = true;
       if (canOverwriteRaw) {
         m.promptSource = "";
         m.body_en = "";
@@ -838,7 +891,12 @@ window.DPV2Store = (() => {
     }
 
     if (purposeSameAsSent) df.purpose = false;
-    if (instSameAsSent) df.instruction = false;
+    if (instSameAsSent) {
+      df.instruction = false;
+      m.instEditBaseSeen = null;
+    } else if (!fromSave && !dirtyInstruction) {
+      m.instEditBaseSeen = null;
+    }
     if (aiAutoSameAsSent) df.aiAuto = false;
     if (rawSameAsSent) {
       df.raw = false;
@@ -895,6 +953,7 @@ window.DPV2Store = (() => {
         } else {
           m._lastLoadOk = false;
           m._lastLoadErr = "empty_response";
+          emit("selection");
         }
         return m;
       } catch (err) {
@@ -903,8 +962,8 @@ window.DPV2Store = (() => {
         if (err && err.status === 409 && err.data && err.data.reason === "apply_needed") {
           m.needsApplyForSpec = true;
           m.specLoaded = false;
-          emit("selection");
         }
+        emit("selection");
         return m;
       }
     })();
@@ -940,6 +999,7 @@ window.DPV2Store = (() => {
     const wantPurpose = !fieldsSet || fieldsSet.has("purpose");
     const wantInst = !fieldsSet || fieldsSet.has("instruction");
     const wantAiAuto = !fieldsSet || fieldsSet.has("aiAuto");
+    const wantUseStyle = !!(fieldsSet && fieldsSet.has("useProjectStyle")) || opts.includeUseProjectStyle === true;
     const includeRaw = hasFieldsFilter
       ? fieldsSet.has("raw")
       : !!(
@@ -956,11 +1016,22 @@ window.DPV2Store = (() => {
     }
 
     const dfBefore = m.dirtyFields || {};
+    const hasFieldFlagBefore = !!(dfBefore.purpose || dfBefore.instruction || dfBefore.aiAuto);
+    const instIsDirty = !!(dfBefore.instruction || (m.dirtySpec && !hasFieldFlagBefore));
     const savingChangedPurpose = wantPurpose && !!(dfBefore.purpose || (m.dirtySpec && !dfBefore.instruction && !dfBefore.aiAuto));
     const savingChangedAiAuto = wantAiAuto && !!(dfBefore.aiAuto || (m.dirtySpec && !dfBefore.purpose && !dfBefore.instruction));
 
-    const seenToSend = (includeRaw && m.editBaseSeen) ? m.editBaseSeen : m.seen;
     const fieldValues = (opts.fieldValues && typeof opts.fieldValues === "object") ? opts.fieldValues : null;
+    const useRawBase = !!(includeRaw && m.editBaseSeen);
+    const useInstBase = !!(wantInst && !fieldValues && instIsDirty && m.instEditBaseSeen);
+    let seenToSend = m.seen;
+    if (useRawBase && useInstBase) {
+      seenToSend = (m.editBaseSeen !== m.seen) ? m.editBaseSeen : m.instEditBaseSeen;
+    } else if (useRawBase) {
+      seenToSend = m.editBaseSeen;
+    } else if (useInstBase) {
+      seenToSend = m.instEditBaseSeen;
+    }
     const preSendValues = fieldValues ? {
       purpose: m.purpose,
       user_instruction_ko: m.user_instruction_ko || "",
@@ -988,6 +1059,12 @@ window.DPV2Store = (() => {
     if (wantAiAuto) {
       sent.aiAuto = (fieldValues && "aiAuto" in fieldValues) ? !!fieldValues.aiAuto : !!m.aiAuto;
       payload.ai_auto = sent.aiAuto;
+    }
+    if (wantUseStyle) {
+      sent.useProjectStyle = (fieldValues && "useProjectStyle" in fieldValues)
+        ? !!fieldValues.useProjectStyle
+        : (m.useProjectStyle !== false);
+      payload.use_project_style = sent.useProjectStyle;
     }
     if (includeRaw) {
       sent.body_en = (fieldValues && "raw" in fieldValues) ? (fieldValues.raw || "") : (m.body_en || "");
@@ -1020,7 +1097,11 @@ window.DPV2Store = (() => {
     } catch (err) {
       if (err && err.status === 409 && err.data && err.data.reason === "stale") {
         const hadRawConflict = !!(includeRaw || m.rawDirty);
-        m.editBaseSeen = null;
+        const hadInstConflict = !!(useInstBase || (wantInst && instIsDirty));
+        // Codex #2: 지시문/원문을 보내지 않은 부분 저장(화풍 토글·목적·AI 자동 등)의 409 에서는
+        // 미저장 지시문/원문의 기준 seen 을 지우지 않아 뒤이은 저장이 다른 창 저장분을 409 없이 덮는 틈새를 차단한다
+        if (includeRaw) m.editBaseSeen = null;
+        if (hadInstConflict) m.instEditBaseSeen = null;
         if (hadRawConflict) {
           m.rawNeedsConfirm = true;
         }
@@ -1034,6 +1115,9 @@ window.DPV2Store = (() => {
           err.staleRaw = true;
           err.rawNeedsConfirm = true;
           err.userMessage = "레퍼런스가 바뀌었습니다 — 그림 번호를 확인한 뒤 다시 [저장]해 주세요";
+        } else if (hadInstConflict) {
+          err.staleInstruction = true;
+          err.userMessage = "다른 곳에서 스펙이나 레퍼런스가 바뀌었습니다 — 최신 상태로 다시 읽었으니 지시문을 확인한 뒤 다시 [저장]해 주세요.";
         }
       }
       throw err;
@@ -1992,14 +2076,26 @@ window.DPV2Store = (() => {
     }
   }
 
-  function trackRefWrite(promise) {
-    refsWriteEpoch += 1;
+  function trackRefWrite(promise, opts = {}) {
+    const prevDirty = refsDirtyAfterWrite;
+    const startEpoch = refsWriteEpoch + 1;
+    refsWriteEpoch = startEpoch;
     refsDirtyAfterWrite = true;
-    const p = Promise.resolve(promise).finally(() => {
-      // 쓰기 도중 출발한 GET /refs 가 쓰기 종료(또는 응답 유실) 직후 도착해 옛 스냅샷으로 dirty 를 지우지 못하게 종료 시점에도 세대를 올린다
-      refsWriteEpoch += 1;
-      refsDirtyAfterWrite = true;
+    const isNoWrite = typeof opts.isNoWrite === "function" ? opts.isNoWrite : null;
+    let wrote = true;
+    const p = Promise.resolve(promise).then((val) => {
+      if (isNoWrite && isNoWrite(val)) wrote = false;
+      return val;
+    }).finally(() => {
       activeRefWritePromises.delete(p);
+      if (wrote) {
+        // 쓰기 도중 출발한 GET /refs 가 쓰기 종료(또는 응답 유실) 직후 도착해 옛 스냅샷으로 dirty 를 지우지 못하게 종료 시점에도 세대를 올린다
+        refsWriteEpoch += 1;
+        refsDirtyAfterWrite = true;
+      } else if (!prevDirty && activeRefWritePromises.size === 0 && pendingRefRefreshPromises.size === 0 && refsWriteEpoch === startEpoch) {
+        // BL-57 ②: 실제 서버 쓰기 없이 취소/중단된 경우 이 작업이 새로 세운 refsDirtyAfterWrite 만 복원해 @참조N 칩 잠금 잔류를 차단한다
+        refsDirtyAfterWrite = false;
+      }
       syncRefWriteBusy();
     });
     activeRefWritePromises.add(p);
@@ -2739,6 +2835,7 @@ window.DPV2Store = (() => {
         state.plan = null;
         state.P = null;
         state.progress = null;
+        resetProjectStyle();
       }
     }
   }
@@ -2856,6 +2953,364 @@ window.DPV2Store = (() => {
     } catch (_) { /* 이음매 계산 전/미지원 무시 */ }
   }
 
+  // ── 4.5 Wave 1-B 프로젝트 화풍 증류 상태 · 동기화 (STUDIO_UX_V2_SMART_REFS_SPEC §13.2 · #C99 · D745) ──
+  let styleWriteEpoch = 0;
+  let styleLoadSeq = 0;
+
+  function resetProjectStyle() {
+    styleWriteEpoch += 1;
+    styleLoadSeq += 1;
+    Object.assign(state.projectStyle, defaultProjectStyle());
+  }
+
+  function applyStyleResponse(res, opts = {}) {
+    if (!res || typeof res !== "object") return null;
+    const ps = state.projectStyle;
+    if (opts.fromWrite) styleWriteEpoch += 1;
+    ps.loaded = true;
+    ps.attemptedOnce = true;
+    ps.error = null;
+    ps.seen = (typeof res.seen === "string" && res.seen) ? res.seen : "null";
+    ps.lastLoadedSeen = ps.seen;
+    ps.active = res.active === true;
+    ps.style_note_en = typeof res.style_note_en === "string" ? res.style_note_en : "";
+    ps.summary_ko = typeof res.summary_ko === "string" ? res.summary_ko : "";
+    ps.source = (res.source === "vlm" || res.source === "manual") ? res.source : null;
+    ps.ref_file = (typeof res.ref_file === "string" && res.ref_file) ? res.ref_file : null;
+    ps.stale_ref = res.stale_ref === true;
+    ps.written_at = typeof res.written_at === "string" ? res.written_at : null;
+    return ps;
+  }
+
+  async function reloadSelectedSpecsForStyle() {
+    if (!state.root || !Api.can("v2_spec_edit")) return;
+    const appliedIds = new Set(
+      (state.S && Array.isArray(state.S.crops)) ? state.S.crops.map((c) => c.id) : []
+    );
+    const targetIds = [];
+    const seenIds = new Set();
+    if (state.primaryId && (!appliedIds.size || appliedIds.has(state.primaryId))) {
+      seenIds.add(state.primaryId);
+      targetIds.push(state.primaryId);
+    }
+    for (const sid of state.selectedIds) {
+      if (targetIds.length >= 16) break;
+      if (sid && !seenIds.has(sid) && (!appliedIds.size || appliedIds.has(sid))) {
+        seenIds.add(sid);
+        targetIds.push(sid);
+      }
+    }
+    if (!targetIds.length) return;
+    await Promise.allSettled(targetIds.map((cid) => loadSpec(cid, true)));
+  }
+
+  async function loadStyle(force = false) {
+    if (!state.root || !Api.can("v2_smart_refs")) return null;
+    const ps = state.projectStyle;
+    if (ps.loaded && !ps.error && !force) return ps;
+    const reqRoot = state.root;
+    const startEpoch = styleWriteEpoch;
+    const mySeq = ++styleLoadSeq;
+    ps.loading = true;
+    emit("style");
+    try {
+      const res = await Api.getStyle(reqRoot);
+      if (state.root !== reqRoot || startEpoch !== styleWriteEpoch || mySeq !== styleLoadSeq) {
+        return null;
+      }
+      if (res && typeof res === "object") {
+        applyStyleResponse(res);
+      } else {
+        ps.attemptedOnce = true;
+      }
+      return ps;
+    } catch (err) {
+      if (state.root !== reqRoot || startEpoch !== styleWriteEpoch || mySeq !== styleLoadSeq) {
+        return null;
+      }
+      ps.attemptedOnce = true;
+      ps.loaded = false;
+      ps.error = (err && err.message) || "프로젝트 화풍을 읽지 못했습니다.";
+      return null;
+    } finally {
+      if (mySeq === styleLoadSeq) {
+        ps.loading = false;
+        emit("style");
+      }
+    }
+  }
+
+  async function syncAfterStyleChange() {
+    invalidateAllSpecs();
+    invalidateCropGen();
+    const tasks = [
+      reloadSelectedSpecsForStyle(),
+      loadPipelineAndPlan({ resetRetry: true }),
+    ];
+    if (Api.can("v2_crop_model") && !state.cropGenNeedsManualRetry) {
+      tasks.push(loadCropGen());
+    }
+    await Promise.allSettled(tasks);
+  }
+
+  async function saveProjectStyle(patchBody, opts = {}) {
+    if (!state.root || !Api.can("v2_smart_refs")) {
+      return { ok: false, unsupported: true, error: "프로젝트 화풍 기능이 아직 켜져 있지 않습니다." };
+    }
+    const ps = state.projectStyle;
+    if (ps.saving || ps.describing) {
+      return { ok: false, busy: true, error: "진행 중인 화풍 작업이 끝난 뒤 다시 시도해 주세요." };
+    }
+    const reqRoot = state.root;
+    ps.saving = true;
+    emit("style");
+    try {
+      if (!ps.loaded) {
+        const loaded = await loadStyle(true);
+        if (state.root !== reqRoot) return { ok: false, superseded: true };
+        if (!loaded) {
+          return { ok: false, error: ps.error || "프로젝트 화풍 상태를 읽지 못했습니다 — 잠시 후 다시 시도해 주세요." };
+        }
+      }
+      // Codex #1: 편집 초안 저장 시 편집 시작 시점의 seen(opts.seen)을 우선 전송해 폴링 뒤 무확인 덮어쓰기를 차단한다
+      const reqSeen = (opts && typeof opts.seen === "string" && opts.seen)
+        ? opts.seen
+        : ((typeof ps.seen === "string" && ps.seen) ? ps.seen : "null");
+      const reqBody = Object.assign({}, patchBody || {}, {
+        seen: reqSeen,
+      });
+      const res = await Api.saveStyle(reqRoot, reqBody);
+      if (state.root !== reqRoot) return { ok: false, superseded: true };
+      if (res && res.unsupported) {
+        return { ok: false, unsupported: true, error: res.error || "프로젝트 화풍 기능이 아직 켜져 있지 않습니다." };
+      }
+      applyStyleResponse(res, { fromWrite: true });
+      await syncAfterStyleChange();
+      emit("style");
+      emit("selection");
+      return { ok: true, res, seenSent: reqSeen };
+    } catch (err) {
+      if (state.root !== reqRoot) return { ok: false, superseded: true };
+      if (err && err.status === 409 && err.data && err.data.reason === "stale") {
+        if (err.data.style && typeof err.data.style === "object") {
+          applyStyleResponse(err.data.style, { fromWrite: true });
+        }
+        await syncAfterStyleChange();
+        emit("style");
+        emit("selection");
+        return {
+          ok: false,
+          stale: true,
+          reason: "stale",
+          error: (err.data && err.data.error) || err.message || "프로젝트 설정이 다른 곳에서 바뀌었습니다 — 다시 읽어 주세요.",
+          style: err.data.style || null,
+        };
+      }
+      if (err && err.isTimeout) {
+        loadStyle(true).catch(() => {});
+      }
+      return {
+        ok: false,
+        status: err && err.status,
+        reason: err && err.data && err.data.reason,
+        isTimeout: !!(err && err.isTimeout),
+        error: (err && ((err.data && err.data.error) || err.message)) || "프로젝트 화풍을 저장하지 못했습니다.",
+      };
+    } finally {
+      ps.saving = false;
+      emit("style");
+    }
+  }
+
+  async function describeProjectStyle(refFile, opts = {}) {
+    if (!state.root || !Api.can("v2_smart_refs")) {
+      return { ok: false, unsupported: true, error: "프로젝트 화풍 기능이 아직 켜져 있지 않습니다." };
+    }
+    const targetRef = String(refFile || "").trim();
+    if (!targetRef) {
+      return { ok: false, error: "화풍을 추출할 이미지를 먼저 선택해 주세요." };
+    }
+    const ps = state.projectStyle;
+    if (ps.saving || ps.describing) {
+      return { ok: false, busy: true, error: "진행 중인 화풍 작업이 끝난 뒤 다시 시도해 주세요." };
+    }
+    const reqRoot = state.root;
+    ps.describing = true;
+    ps.describingFile = targetRef;
+    emit("style");
+    try {
+      if (!ps.loaded) {
+        const loaded = await loadStyle(true);
+        if (state.root !== reqRoot) return { ok: false, superseded: true };
+        if (!loaded) {
+          return { ok: false, error: ps.error || "프로젝트 화풍 상태를 읽지 못했습니다 — 잠시 후 다시 시도해 주세요." };
+        }
+      }
+      const reqBody = {
+        seen: (typeof ps.seen === "string" && ps.seen) ? ps.seen : "null",
+        ref_file: targetRef,
+      };
+      if (opts && opts.force === true) reqBody.force = true;
+      const res = await Api.describeStyle(reqRoot, reqBody);
+      if (state.root !== reqRoot) return { ok: false, superseded: true };
+      if (res && res.unsupported) {
+        return { ok: false, unsupported: true, error: res.error || "프로젝트 화풍 기능이 아직 켜져 있지 않습니다." };
+      }
+      if (res && res.status === "failed") {
+        // #C99 §13.2 3절: 추출 실패는 HTTP 200 status:"failed" — 파일을 쓰지 않으므로 seen 유지
+        return {
+          ok: false,
+          failed: true,
+          reason: res.reason || "failed",
+          error: res.error || "화풍 추출에 실패했습니다.",
+          seen: res.seen,
+          cached: false,
+          forge_calls: Number(res.forge_calls || 0),
+        };
+      }
+      applyStyleResponse(res, { fromWrite: true });
+      await syncAfterStyleChange();
+      emit("style");
+      emit("selection");
+      return {
+        ok: true,
+        res,
+        cached: !!(res && res.cached),
+        forge_calls: Number((res && res.forge_calls) || 0),
+      };
+    } catch (err) {
+      if (state.root !== reqRoot) return { ok: false, superseded: true };
+      if (err && err.status === 409 && err.data && err.data.reason === "stale") {
+        if (err.data.style && typeof err.data.style === "object") {
+          applyStyleResponse(err.data.style, { fromWrite: true });
+        }
+        await syncAfterStyleChange();
+        emit("style");
+        emit("selection");
+        return {
+          ok: false,
+          stale: true,
+          reason: "stale",
+          error: (err.data && err.data.error) || err.message || "프로젝트 설정이 다른 곳에서 바뀌었습니다 — 다시 읽어 주세요.",
+          style: err.data.style || null,
+        };
+      }
+      if (err && err.isTimeout) {
+        loadStyle(true).catch(() => {});
+      }
+      return {
+        ok: false,
+        status: err && err.status,
+        reason: err && err.data && err.data.reason,
+        isTimeout: !!(err && err.isTimeout),
+        error: (err && ((err.data && err.data.error) || err.message)) || "화풍 추출에 실패했습니다.",
+      };
+    } finally {
+      ps.describing = false;
+      ps.describingFile = "";
+      emit("style");
+    }
+  }
+
+  async function setPatchesUseProjectStyle(patches, nextOn) {
+    if (!state.root || !Api.can("v2_spec_edit")) {
+      return { ok: false, saved: 0, skippedNew: [], failed: [] };
+    }
+    const want = !!nextOn;
+    const list = (patches || []).filter(Boolean);
+    const skippedNew = [];
+    const failed = [];
+    let saved = 0;
+    const targets = [];
+    for (const p of list) {
+      if (!p || !p.meta) continue;
+      if (p.meta.needsApplyForSpec) {
+        skippedNew.push(p.name || p.id);
+        continue;
+      }
+      if (p.meta.specLoaded && (p.meta.useProjectStyle !== false) === want) {
+        continue;
+      }
+      targets.push(p);
+    }
+    // Codex #7: 일괄 저장 대상 전체를 루프 진입 전에 동기적으로 pendingQuickSpecPromises · quickSpecQueues 에 등록해
+    // 앞 영역 저장 중 뒤쪽 영역에 [AI 프롬프트 미리 작성]을 눌러도 모든 화풍 토글 저장이 끝날 때까지 대기하고 실패 ID 도 전달한다
+    const entries = [];
+    let batchChain = Promise.resolve();
+    for (const p of targets) {
+      const cropId = p.id;
+      const entry = { promise: null, cropId, failed: false };
+      const prevCropChain = quickSpecQueues.get(cropId) || Promise.resolve();
+      const prevBatch = batchChain;
+      const step = Promise.allSettled([prevBatch, prevCropChain]).then(async () => {
+        const cur = getPatch(cropId) || p;
+        if (!cur || !cur.meta) return;
+        if (cur.meta.needsApplyForSpec) {
+          skippedNew.push(cur.name || cropId);
+          return;
+        }
+        if (cur.meta.specLoaded && (cur.meta.useProjectStyle !== false) === want) {
+          return;
+        }
+        try {
+          const res = await savePatchSpec(cur, {
+            fields: ["useProjectStyle"],
+            fieldValues: { useProjectStyle: want },
+            fromQuickSpec: true,
+          });
+          if (res && !res.unsupported) saved += 1;
+        } catch (err) {
+          if (err && err.status === 409 && err.data && err.data.reason === "apply_needed") {
+            skippedNew.push(cur.name || cur.id);
+            return;
+          }
+          entry.failed = true;
+          failed.push({
+            id: cur.id,
+            name: cur.name || cur.id,
+            error: (err && (err.userMessage || err.message)) || "저장 실패",
+          });
+        }
+      });
+      const tracked = step.finally(() => {
+        pendingQuickSpecPromises.delete(entry);
+        if (quickSpecQueues.get(cropId) === tracked) quickSpecQueues.delete(cropId);
+      });
+      entry.promise = tracked;
+      quickSpecQueues.set(cropId, tracked);
+      pendingQuickSpecPromises.add(entry);
+      entries.push(entry);
+      batchChain = tracked;
+    }
+    if (entries.length) {
+      await Promise.allSettled(entries.map((e) => e.promise));
+    }
+    if (saved > 0) {
+      invalidateCropGen();
+      await loadPipelineAndPlan({ resetRetry: true });
+      emit("selection");
+    }
+    return { ok: failed.length === 0, saved, skippedNew, failed };
+  }
+
+  // #C99 11절: 화풍 변경 시 영향받는 AI 작성 영역 수 집계 (서버 미리 보기 없음 — 로컬 보유 스펙 기준)
+  function getStyleImpactSummary() {
+    const patches = getPatches();
+    let loadedCount = 0;
+    let assistCount = 0;
+    let assistFollowCount = 0;
+    for (const p of patches) {
+      const m = p && p.meta;
+      if (!m || !m.specLoaded) continue;
+      loadedCount += 1;
+      if (m.promptSource === "assist") {
+        assistCount += 1;
+        if (m.useProjectStyle !== false) assistFollowCount += 1;
+      }
+    }
+    return { total: patches.length, loadedCount, assistCount, assistFollowCount };
+  }
+
   let activeRefreshPromise = null;
   let queuedForceRefresh = false;
   let refreshStartSeq = 0;
@@ -2928,6 +3383,7 @@ window.DPV2Store = (() => {
       const prevRefsFilesVBefore = prev ? prev.refs_files_v : undefined;
       const prevPipeRevBefore = prev ? prev.pipeline_rev : undefined;
       const prevPlanVBefore = prev ? prev.plan_v : undefined;
+      const prevStyleVBefore = (prev && ("style_v" in prev)) ? prev.style_v : undefined;
       const prevAppliedIdsSig = prev && Array.isArray(prev.crops)
         ? prev.crops.map((c) => `${c.id}:${Array.isArray(c.rect) ? c.rect.join(",") : ""}`).join("|")
         : "";
@@ -2944,6 +3400,7 @@ window.DPV2Store = (() => {
         prev.drafting = d.drafting;
         if ("title" in d) prev.title = d.title;
         if ("crop_gen_rev" in d) prev.crop_gen_rev = d.crop_gen_rev;
+        if ("style_v" in d) prev.style_v = d.style_v;
         if ("export_state" in d) {
           prev.export_state = d.export_state;
           prev.export_last = d.export_last;
@@ -2960,6 +3417,20 @@ window.DPV2Store = (() => {
           fullReload = true;
         } else {
           let planAttemptedInTick = false;
+          // Wave 1-B (#C99 §13.2 5절·12절): unchanged 응답의 style_v 가 달라지면 GET /style 재조회 +
+          // 모든 영역 스펙 캐시 무효화(invalidateAllSpecs) + 선택 영역 스펙·계획 재조회
+          if (Api.can("v2_smart_refs") && ("style_v" in d) && prevStyleVBefore !== undefined && d.style_v !== prevStyleVBefore) {
+            await loadStyle(true);
+            invalidateAllSpecs();
+            await reloadSelectedSpecsForStyle();
+            await loadPipelineAndPlan({ resetRetry: true });
+            planAttemptedInTick = true;
+            statusChanged = true;
+            if (Api.can("v2_crop_model") && !state.cropGenNeedsManualRetry) {
+              invalidateCropGen();
+              await loadCropGen();
+            }
+          }
           if (Api.can("v2_crop_model") && !state.cropGenNeedsManualRetry && ("crop_gen_rev" in d)) {
             // #C19-2 · R1-6 · #C43-2: unchanged 응답의 crop_gen_rev 가 직전 seen 과 다르거나,
             // 손상(null)에서 정수로 복구(같은 판 번호 포함)되었을 때만 GET /crop_gen 을 다시 읽는다(첫 조회 실패 뒤에는 [다시 읽기]로만 복구)
@@ -3023,9 +3494,16 @@ window.DPV2Store = (() => {
         if (prevRefsRevBefore !== undefined && state.S.refs_rev !== prevRefsRevBefore) {
           refsDirtyAfterWrite = true;
         }
+        const styleVChanged = Api.can("v2_smart_refs")
+          && prevStyleVBefore !== undefined
+          && ("style_v" in state.S)
+          && state.S.style_v !== prevStyleVBefore;
+        const refsFilesVChanged = prevRefsFilesVBefore !== undefined
+          && (state.S.refs_files_v !== prevRefsFilesVBefore || (d && ("refs_files_v" in d) && d.refs_files_v !== prevRefsFilesVBefore));
         if ((prevRefsRevBefore !== undefined && state.S.refs_rev !== prevRefsRevBefore)
             || (prevPipeRevBefore !== undefined && state.S.pipeline_rev !== prevPipeRevBefore)
-            || (prevCropGenRevBefore !== undefined && state.S.crop_gen_rev !== prevCropGenRevBefore)) {
+            || (prevCropGenRevBefore !== undefined && state.S.crop_gen_rev !== prevCropGenRevBefore)
+            || styleVChanged) {
           invalidateAllSpecs();
         }
         // #C43-8 보강: 후보 채택·마스크·순서 변경 등 무관한 rev 변화에서는 GET /crop_gen 을 생략하되,
@@ -3049,15 +3527,24 @@ window.DPV2Store = (() => {
           || (prevRefsRevBefore !== undefined && state.S.refs_rev !== prevRefsRevBefore)
           || (prevRefsFilesVBefore !== undefined && state.S.refs_files_v !== prevRefsFilesVBefore)
           || (prevPlanVBefore !== undefined && state.S.plan_v !== prevPlanVBefore)
+          || styleVChanged
           || (prev !== null && prevAppliedIdsSig !== nextAppliedIdsSig)
           || (hasPendingCropGen && prevStateRevBefore !== undefined && state.S.rev !== prevStateRevBefore)
         );
         const fullRunningChanged = !!(state.S && state.S.running) !== prevRunning;
         const planVChanged = prevPlanVBefore !== undefined && state.S && state.S.plan_v !== prevPlanVBefore;
-        const shouldResetPlanRetry = !!(force || isInitial || planVChanged || runningChanged || fullRunningChanged);
+        const shouldResetPlanRetry = !!(force || isInitial || planVChanged || styleVChanged || runningChanged || fullRunningChanged);
+        // Wave 1-B (#C99 §13.2 5절): 최초 로드·강제 갱신·style_v 변화·refs_files_v 변화(stale_ref 최신화) 시 GET /style 재조회
+        const needStyle = Api.can("v2_smart_refs") && (
+          !state.projectStyle.attemptedOnce
+          || force
+          || styleVChanged
+          || refsFilesVChanged
+        );
         await Promise.all([
           loadLayout(),
           loadRefs(true),
+          needStyle ? loadStyle(true) : Promise.resolve(),
           loadPipelineAndPlan({ resetRetry: shouldResetPlanRetry }),
           needCropGen ? loadCropGen() : Promise.resolve(),
           (Api.can("v2_postprocess") && (state.rightTab === "retouch" || state.postprocess.loaded)
@@ -3083,8 +3570,12 @@ window.DPV2Store = (() => {
         }
         syncMaskWithActiveCandidate({ fromPoll: !force });
         if (state.primaryId && Api.can("v2_spec_edit")) {
-          const primInManifest = !!(state.S && Array.isArray(state.S.crops) && state.S.crops.some((c) => c.id === state.primaryId));
-          await loadSpec(state.primaryId, primInManifest);
+          if (styleVChanged && state.selectedIds.size > 1) {
+            await reloadSelectedSpecsForStyle();
+          } else {
+            const primInManifest = !!(state.S && Array.isArray(state.S.crops) && state.S.crops.some((c) => c.id === state.primaryId));
+            await loadSpec(state.primaryId, primInManifest);
+          }
         }
       } else if (state.S && state.S.running) {
         try { state.progress = await Api.getProgress(state.root); statusChanged = true; } catch (_) {}
@@ -4590,6 +5081,7 @@ window.DPV2Store = (() => {
     selectPatch, selectAllPatches, getCommonOrMixed,
     pushHistory, undoHistory, redoHistory, jumpHistory,
     loadLayout, loadRefs, setVaultRoleFilter, getPatchRefSummary, notifyRoleDropped, trackRefWrite, refreshAfterRefWrite, getRefsWriteEpoch, hasActiveRefWrite, ensureFreshRefsAfterWrite, loadPlanOnly, loadPipelineAndPlan, loadSeams, refreshAll,
+    loadStyle, applyStyleResponse, saveProjectStyle, describeProjectStyle, setPatchesUseProjectStyle, getStyleImpactSummary,
     applyCropGenResponse, invalidateCropGen, isCropGenUnavailable, loadCropGen, saveProjectPrepare, getDerivedExportIncludeBase, getLastExportIncludeBase, setLastExportIncludeBase, saveExportSettings, buildCropGenModelPatch, genEntryToPatch, buildGroupedChanges, updateCropGen, countCropGenOverrides, countCustomModelOverrides,
     startPolling, stopPolling,
     addCrop, updateCrop, updateCropFresh, deleteCrop,

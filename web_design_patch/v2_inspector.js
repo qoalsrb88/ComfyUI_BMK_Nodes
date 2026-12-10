@@ -11,10 +11,68 @@ window.DPV2Inspector = (() => {
   let popoverAnchor = null;
   let refRolePopoverAnchor = null;
   let refRolePopoverFile = "";
+  let refRolePopoverScope = ""; // "vault" | "attached"
+  let refRolePopoverPatchId = "";
   let refRolePopoverOpenedAt = 0;
   let draggedPatchId = null;
   let lastAutoOpenRawKey = "";
   const expandedFailureMoreKeys = new Set();
+  let useStyleBusy = false;
+
+  // Wave 1-B (#C99 · D745): 프로젝트 화풍 바 로컬 편집 상태 (409 stale·폴링 재조회 시 미저장 입력 보호)
+  const styleEditor = {
+    lastRoot: "",
+    expanded: false,
+    mode: "", // "" | "extract" | "edit"
+    dirty: false,
+    editBaseSeen: null, // Codex #1: 편집 시작 시점의 서버 seen 고정 (폴링 뒤 다른 창 저장분 무확인 덮어쓰기 차단)
+    draftEn: "",
+    draftKo: "",
+    alertMsg: "",
+    alertKind: "",
+    staleConflict: false,
+    selectedRef: "",
+  };
+
+  function syncStyleEditorRoot() {
+    const curRoot = Store.state.root || "";
+    if (styleEditor.lastRoot !== curRoot) {
+      styleEditor.lastRoot = curRoot;
+      styleEditor.expanded = false;
+      styleEditor.mode = "";
+      styleEditor.dirty = false;
+      styleEditor.editBaseSeen = null;
+      styleEditor.draftEn = "";
+      styleEditor.draftKo = "";
+      styleEditor.alertMsg = "";
+      styleEditor.alertKind = "";
+      styleEditor.staleConflict = false;
+      styleEditor.selectedRef = "";
+    }
+  }
+
+  // Codex #1 · #3: 첫 입력 시점의 화면 두 값(영문·한국어 요약)과 서버 기준 seen 을 함께 고정한다
+  function beginStyleDraftEdit(field, value) {
+    syncStyleEditorRoot();
+    const ps = Store.state.projectStyle || {};
+    if (!styleEditor.dirty) {
+      const enInp = $("inp-ps-note-en");
+      const koInp = $("inp-ps-summary-ko");
+      styleEditor.draftEn = enInp ? enInp.value : (ps.style_note_en || "");
+      styleEditor.draftKo = koInp ? koInp.value : (ps.summary_ko || "");
+      const baseSeen = (typeof ps.seen === "string" && ps.seen)
+        ? ps.seen
+        : ((typeof ps.lastLoadedSeen === "string" && ps.lastLoadedSeen) ? ps.lastLoadedSeen : null);
+      styleEditor.editBaseSeen = (ps.loaded || ps.attemptedOnce) ? baseSeen : null;
+      styleEditor.dirty = true;
+    }
+    if (field === "en") styleEditor.draftEn = value;
+    else if (field === "ko") styleEditor.draftKo = value;
+    if (!styleEditor.staleConflict) {
+      styleEditor.alertMsg = "";
+      styleEditor.alertKind = "";
+    }
+  }
 
   function pulseCard(sel) {
     const el = document.querySelector(sel);
@@ -58,6 +116,8 @@ window.DPV2Inspector = (() => {
     if (pop) pop.classList.add("hidden");
     refRolePopoverAnchor = null;
     refRolePopoverFile = "";
+    refRolePopoverScope = "";
+    refRolePopoverPatchId = "";
   }
 
   function positionRefRolePopover(pop, anchorEl) {
@@ -81,8 +141,8 @@ window.DPV2Inspector = (() => {
     pop.style.top = `${Math.round(top)}px`;
   }
 
-  // Wave 1-A (Q5 확정): 좌측 보관함 · 우측 연결 목록 공용 3선택 역할 팝오버 (오클릭·중간 요청 0회)
-  function openRefRolePopover(anchorEl, fileName, currentRole) {
+  // Wave 1-A (Q5 확정) · Wave 1-B (D742): 좌측 보관함 · 우측 연결 목록 공용 3선택 역할 팝오버 + 화풍 추출 액션
+  function openRefRolePopover(anchorEl, fileName, currentRole, opts = {}) {
     const pop = $("ref-role-popover");
     if (!pop || !Api.can("v2_smart_refs") || !fileName) return;
     if (isRefWriteLocked()) {
@@ -96,6 +156,9 @@ window.DPV2Inspector = (() => {
     const curRole = Data.normalizeRefRole(currentRole);
     refRolePopoverAnchor = anchorEl;
     refRolePopoverFile = fileName;
+    refRolePopoverScope = (opts && opts.scope)
+      || (anchorEl && typeof anchorEl.closest === "function" && anchorEl.closest("#attached-refs-list") ? "attached" : "vault");
+    refRolePopoverPatchId = refRolePopoverScope === "attached" ? (Store.state.primaryId || "") : "";
     refRolePopoverOpenedAt = Date.now();
     pop.innerHTML = "";
     pop.append(Data.el("div", { className: "rrp-head" },
@@ -126,6 +189,26 @@ window.DPV2Inspector = (() => {
           Data.el("div", { className: "rrp-desc", text: r.desc }),
         ),
       ));
+    }
+    if (!opts.missing) {
+      const ps = Store.state.projectStyle || {};
+      const styleBusy = !!(ps.describing || ps.saving);
+      pop.append(
+        Data.el("div", { className: "rrp-sep" }),
+        Data.el("button", {
+          type: "button",
+          className: "rrp-style-extract",
+          role: "menuitem",
+          disabled: styleBusy,
+          dataset: { styleExtractFile: fileName },
+          title: "이 이미지에서 프로젝트 공통 화풍 문구를 추출합니다 (POST /style/describe)",
+          onClick: (e) => {
+            e.stopPropagation();
+            closeRefRolePopover();
+            triggerExtractProjectStyle(fileName, { force: false });
+          },
+        }, Data.icon("sparkles", 12), Data.el("span", { text: "프로젝트 화풍 추출" })),
+      );
     }
     pop.classList.remove("hidden");
     positionRefRolePopover(pop, anchorEl);
@@ -190,7 +273,7 @@ window.DPV2Inspector = (() => {
       return { unsupported: false, roleSaved, autoEnabledCount, roleErr, autoErr, roleRes };
     };
     const res = await (typeof Store.trackRefWrite === "function"
-      ? Store.trackRefWrite(doWrite())
+      ? Store.trackRefWrite(doWrite(), { isNoWrite: (v) => !!(v && v.unsupported) })
       : doWrite());
     if (res.unsupported) {
       Store.toast(res.error || "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다.");
@@ -261,7 +344,7 @@ window.DPV2Inspector = (() => {
       return { unsupported: false, changed, err };
     };
     const res = await (typeof Store.trackRefWrite === "function"
-      ? Store.trackRefWrite(doWrites())
+      ? Store.trackRefWrite(doWrites(), { isNoWrite: (v) => !!(v && v.unsupported) })
       : doWrites());
     if (res.unsupported) {
       Store.toast(res.error || "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다.");
@@ -300,7 +383,7 @@ window.DPV2Inspector = (() => {
       }
     };
     const { cancelled, res, err } = await (typeof Store.trackRefWrite === "function"
-      ? Store.trackRefWrite(doWrite())
+      ? Store.trackRefWrite(doWrite(), { isNoWrite: (v) => !!(v && v.cancelled && !v.err) })
       : doWrite());
     if (err) {
       Store.invalidateAllSpecs();
@@ -311,7 +394,10 @@ window.DPV2Inspector = (() => {
       await refSync;
       return;
     }
-    if (cancelled) return;
+    if (cancelled) {
+      Store.emit("selection");
+      return;
+    }
     if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(res);
     Store.invalidateAllSpecs();
     const refSync = typeof Store.refreshAfterRefWrite === "function"
@@ -381,7 +467,7 @@ window.DPV2Inspector = (() => {
       return { linked, autoSendAllCount, err, lastReplies };
     };
     const { linked, autoSendAllCount, err, lastReplies } = await (typeof Store.trackRefWrite === "function"
-      ? Store.trackRefWrite(doWrites())
+      ? Store.trackRefWrite(doWrites(), { isNoWrite: (v) => !!(v && v.linked === 0 && !v.err) })
       : doWrites());
     if (linked > 0) {
       if (typeof Store.notifyRoleDropped === "function") {
@@ -431,7 +517,7 @@ window.DPV2Inspector = (() => {
       }
     };
     const { cancelled, res, err } = await (typeof Store.trackRefWrite === "function"
-      ? Store.trackRefWrite(doWrite())
+      ? Store.trackRefWrite(doWrite(), { isNoWrite: (v) => !!(v && v.cancelled && !v.err) })
       : doWrite());
     if (err) {
       Store.invalidateAllSpecs();
@@ -442,7 +528,10 @@ window.DPV2Inspector = (() => {
       await refSync;
       return;
     }
-    if (cancelled) return;
+    if (cancelled) {
+      Store.emit("selection");
+      return;
+    }
     if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(res);
     Store.invalidateAllSpecs();
     const refSync = typeof Store.refreshAfterRefWrite === "function"
@@ -768,6 +857,8 @@ window.DPV2Inspector = (() => {
       return;
     }
 
+    const psState = Store.state.projectStyle || {};
+    const styleBusy = !!(psState.describing || psState.saving);
     for (const item of filteredPool) {
       const thumbUrl = Api.apiUrl(item.thumb_url || "");
       const roleId = Data.normalizeRefRole(item && item.ref_role);
@@ -776,16 +867,30 @@ window.DPV2Inspector = (() => {
         ? Data.el("button", {
             type: "button",
             className: `ref-role-pill-btn ${roleMeta.badgeClass}`,
-            title: `${roleMeta.label} 역할 — 클릭해 역할 변경 (디자인 · 화풍 · 포즈)`,
+            title: `${roleMeta.label} 역할 — 클릭해 역할 변경 · 화풍 추출`,
             disabled: roleLocked,
             dataset: { refName: item.name, refRole: roleId },
             text: `${roleMeta.short} ▾`,
             onClick: (e) => {
               e.stopPropagation();
-              openRefRolePopover(e.currentTarget, item.name, roleId);
+              openRefRolePopover(e.currentTarget, item.name, roleId, { missing: false });
             },
           })
         : Data.el("span", { className: "ref-card-type", text: "레퍼런스" });
+      // Wave 1-B (D742 · #C99): 좌측 보관함 화풍 카드에서 1클릭 프로젝트 화풍 추출 트리거
+      const styleExtractBtn = (smart && roleId === "style")
+        ? Data.el("button", {
+            type: "button",
+            className: "ref-card-extract-btn",
+            title: "이 화풍 이미지에서 프로젝트 공통 화풍 문구를 추출합니다 (POST /style/describe)",
+            disabled: styleBusy,
+            dataset: { styleExtractFile: item.name },
+            onClick: (e) => {
+              e.stopPropagation();
+              triggerExtractProjectStyle(item.name, { force: false });
+            },
+          }, Data.icon("sparkles", 11), Data.el("span", { text: "화풍 추출" }))
+        : null;
       const card = Data.el("div", {
         className: "ref-card",
         draggable: "true",
@@ -793,6 +898,7 @@ window.DPV2Inspector = (() => {
       },
         topBadge,
         Data.el("div", { className: "ref-card-img" }, thumbUrl ? Data.el("img", { src: thumbUrl, alt: item.name }) : null),
+        styleExtractBtn,
         Data.el("div", { className: "ref-card-label", text: item.name }),
         Data.el("button", {
           type: "button", className: "ref-card-attach-btn", text: "+", title: "현재 선택 영역에 연결",
@@ -808,6 +914,20 @@ window.DPV2Inspector = (() => {
         e.dataTransfer.effectAllowed = "copy";
       });
       grid.append(card);
+    }
+
+    // 백그라운드 폴링 리렌더 시 좌측 보관함에 같은 파일 버튼이 그대로 있으면 열려 있는 역할 팝오버 앵커를 재연결한다
+    const rpop = $("ref-role-popover");
+    if (rpop && !rpop.classList.contains("hidden") && refRolePopoverScope === "vault"
+        && refRolePopoverAnchor && !document.body.contains(refRolePopoverAnchor)) {
+      const reBtn = (!roleLocked && refRolePopoverFile && typeof grid.querySelectorAll === "function")
+        ? [...grid.querySelectorAll(".ref-role-pill-btn")].find((b) => b.dataset && b.dataset.refName === refRolePopoverFile)
+        : null;
+      if (reBtn) {
+        refRolePopoverAnchor = reBtn;
+      } else {
+        closeRefRolePopover();
+      }
     }
 
     for (const sh of visibleSheets) {
@@ -1172,6 +1292,750 @@ window.DPV2Inspector = (() => {
     }
   }
 
+  // ── 2.8 Wave 1-B 프로젝트 화풍 증류 바 · 추출 · 직접 편집 · 영역별 토글 (#C99 · D745 · D746) ──
+  function getStyleExtractCandidates() {
+    const seen = new Set();
+    const styleRoleFiles = [];
+    const otherFiles = [];
+    const pool = (Store.state.R && Array.isArray(Store.state.R.pool)) ? Store.state.R.pool : [];
+    const allFiles = (Store.state.R && Array.isArray(Store.state.R.all_files)) ? Store.state.R.all_files : [];
+    const pushItem = (item) => {
+      if (!item || typeof item.name !== "string" || !item.name || item.missing) return;
+      if (item.name.includes("/") || item.name.includes("\\")) return;
+      if (seen.has(item.name)) return;
+      seen.add(item.name);
+      const roleId = Data.normalizeRefRole(item.ref_role);
+      const entry = { value: item.name, label: `${roleId === "style" ? "[화풍] " : ""}${item.name}`, role: roleId };
+      if (roleId === "style") styleRoleFiles.push(entry);
+      else otherFiles.push(entry);
+    };
+    for (const item of pool) pushItem(item);
+    for (const item of allFiles) pushItem(item);
+    const out = [...styleRoleFiles, ...otherFiles];
+    if (Store.state.S && Store.state.S.canvas && Store.state.S.canvas.base_url) {
+      out.push({ value: "__base__", label: "프로젝트 원화 (__base__)", role: "base" });
+    } else if (!out.length) {
+      out.push({ value: "__base__", label: "프로젝트 원화 (__base__)", role: "base" });
+    }
+    return out;
+  }
+
+  function formatStyleSourceLabel(ps) {
+    if (!ps || !ps.source) return "";
+    if (ps.source === "vlm") {
+      if (ps.ref_file === "__base__") return "추출 출처: 프로젝트 원화";
+      return ps.ref_file ? `추출 출처: ${ps.ref_file}` : "이미지에서 추출됨";
+    }
+    if (ps.source === "manual") return "직접 입력";
+    return "";
+  }
+
+  function expandProjectStylePanel(nextMode = "") {
+    syncStyleEditorRoot();
+    if (!Api.can("v2_smart_refs")) return;
+    const ps = Store.state.projectStyle || {};
+    const wasExpanded = styleEditor.expanded;
+    styleEditor.expanded = true;
+    if (nextMode) styleEditor.mode = nextMode;
+    if (!styleEditor.dirty && (nextMode === "edit" || !nextMode)) {
+      styleEditor.draftEn = ps.style_note_en || "";
+      styleEditor.draftKo = ps.summary_ko || "";
+    }
+    if (nextMode === "extract" && !styleEditor.selectedRef) {
+      const cands = getStyleExtractCandidates();
+      if (ps.ref_file && cands.some((c) => c.value === ps.ref_file)) {
+        styleEditor.selectedRef = ps.ref_file;
+      } else if (cands.length) {
+        styleEditor.selectedRef = cands[0].value;
+      }
+    }
+    // #C99 §13.2 5절: 화풍 패널을 열 때 GET /style 을 재조회해 stale_ref 와 seen 을 최신화한다
+    if (!wasExpanded || nextMode) {
+      Store.loadStyle(true).catch(() => {});
+    }
+    renderProjectStyleCard();
+  }
+
+  async function triggerExtractProjectStyle(refFile, opts = {}) {
+    syncStyleEditorRoot();
+    if (!Api.can("v2_smart_refs")) return { ok: false, unsupported: true };
+    const target = String(refFile || "").trim();
+    if (!target) {
+      styleEditor.expanded = true;
+      styleEditor.mode = "extract";
+      styleEditor.alertKind = "warn";
+      styleEditor.alertMsg = "화풍을 추출할 이미지를 먼저 선택해 주세요.";
+      renderProjectStyleCard();
+      return { ok: false, error: styleEditor.alertMsg };
+    }
+    styleEditor.expanded = true;
+    styleEditor.mode = "extract";
+    styleEditor.selectedRef = target;
+    styleEditor.alertMsg = "";
+    styleEditor.alertKind = "";
+    styleEditor.staleConflict = false;
+    renderProjectStyleCard();
+    const res = await Store.describeProjectStyle(target, { force: !!(opts && opts.force) });
+    if (res && res.ok) {
+      if (!styleEditor.dirty) {
+        styleEditor.draftEn = (Store.state.projectStyle && Store.state.projectStyle.style_note_en) || "";
+        styleEditor.draftKo = (Store.state.projectStyle && Store.state.projectStyle.summary_ko) || "";
+      }
+      styleEditor.staleConflict = false;
+      styleEditor.alertMsg = "";
+      styleEditor.alertKind = "";
+      Store.toast(
+        res.cached
+          ? "저장된 화풍 기억에서 불러왔습니다 (Forge 호출 0회)."
+          : "이미지에서 프로젝트 화풍을 추출해 적용했습니다.",
+        "ok"
+      );
+      pulseCard("#project-style-card");
+    } else if (res && res.stale) {
+      styleEditor.staleConflict = !!styleEditor.dirty;
+      styleEditor.alertKind = "warn";
+      styleEditor.alertMsg = styleEditor.dirty
+        ? "다른 곳에서 프로젝트 화풍이 바뀌어 최신 서버 정보를 불러왔습니다. 편집 중인 입력 내용은 유지했습니다 — 확인 후 다시 시도해 주세요."
+        : (res.error || "프로젝트 설정이 다른 곳에서 바뀌어 최신 상태로 다시 불러왔습니다 — 다시 시도해 주세요.");
+      Store.toast(styleEditor.alertMsg, "err");
+    } else if (res && !res.superseded) {
+      styleEditor.alertKind = "err";
+      styleEditor.alertMsg = (res && res.error) || "화풍 추출에 실패했습니다.";
+      Store.toast(styleEditor.alertMsg, "err");
+    }
+    renderProjectStyleCard();
+    return res;
+  }
+
+  async function saveStyleFromEditor() {
+    syncStyleEditorRoot();
+    if (!Api.can("v2_smart_refs")) return { ok: false, unsupported: true };
+    const ps = Store.state.projectStyle || {};
+    const enInp = $("inp-ps-note-en");
+    const koInp = $("inp-ps-summary-ko");
+    const noteEn = enInp ? enInp.value : styleEditor.draftEn;
+    const summaryKo = koInp ? koInp.value : styleEditor.draftKo;
+    styleEditor.draftEn = noteEn;
+    styleEditor.draftKo = summaryKo;
+    // #C99 3절: 공백뿐인 글은 서버에서 해제이므로 [저장]에서는 막고 명시적 [화풍 해제]로 안내한다
+    if (!String(noteEn || "").trim()) {
+      styleEditor.alertKind = "warn";
+      styleEditor.alertMsg = (ps.active || ps.style_note_en)
+        ? "공백뿐인 글로 저장하면 프로젝트 화풍이 해제됩니다 — 해제하려면 아래 [화풍 해제] 버튼을 눌러 주세요."
+        : "영문 화풍 문구를 입력해 주세요.";
+      Store.toast(styleEditor.alertMsg, "err");
+      renderProjectStyleCard();
+      return { ok: false, validation: "blank", error: styleEditor.alertMsg };
+    }
+    styleEditor.alertMsg = "";
+    styleEditor.alertKind = "";
+    const saveOpts = styleEditor.editBaseSeen ? { seen: styleEditor.editBaseSeen } : {};
+    const res = await Store.saveProjectStyle({
+      style_note_en: noteEn,
+      summary_ko: summaryKo,
+    }, saveOpts);
+    if (res && res.ok) {
+      styleEditor.dirty = false;
+      styleEditor.editBaseSeen = null;
+      styleEditor.staleConflict = false;
+      styleEditor.draftEn = (Store.state.projectStyle && Store.state.projectStyle.style_note_en) || "";
+      styleEditor.draftKo = (Store.state.projectStyle && Store.state.projectStyle.summary_ko) || "";
+      styleEditor.mode = "";
+      styleEditor.alertMsg = "";
+      styleEditor.alertKind = "";
+      Store.toast("프로젝트 화풍을 저장했습니다.", "ok");
+      pulseCard("#project-style-card");
+    } else if (res && res.stale) {
+      // D745 · Codex #1: 409 stale 시 data.style 로 서버 상태·seen 만 갱신하고 사용자가 편집 중이던 미저장 입력은 절대 덮어쓰지 않으며,
+      // 사용자가 충돌을 확인한 뒤 의도적으로 다시 [저장]할 수 있도록 editBaseSeen 을 최신 서버 seen 으로 재고정한다
+      styleEditor.dirty = true;
+      styleEditor.editBaseSeen = (Store.state.projectStyle && Store.state.projectStyle.seen) || null;
+      styleEditor.staleConflict = true;
+      styleEditor.alertKind = "warn";
+      styleEditor.alertMsg = "다른 곳에서 프로젝트 화풍이 바뀌어 최신 서버 정보(새 seen)를 불러왔습니다. 편집 중인 입력은 유지했습니다 — [서버 값 불러오기] 또는 다시 [저장]해 주세요.";
+      Store.toast(styleEditor.alertMsg, "err");
+    } else if (res && !res.superseded) {
+      // #C99 3절: 서버의 유효성 오류 문구(한글·전각·보이지 않는 문자·경로·422·500 등)를 그대로 표시
+      styleEditor.alertKind = "err";
+      styleEditor.alertMsg = (res && res.error) || "프로젝트 화풍을 저장하지 못했습니다.";
+      Store.toast(styleEditor.alertMsg, "err");
+    }
+    renderProjectStyleCard();
+    return res;
+  }
+
+  async function toggleProjectStyleActive(nextActive) {
+    syncStyleEditorRoot();
+    if (!Api.can("v2_smart_refs")) return { ok: false, unsupported: true };
+    styleEditor.alertMsg = "";
+    styleEditor.alertKind = "";
+    const res = await Store.saveProjectStyle({ active: !!nextActive });
+    if (res && res.ok) {
+      if (styleEditor.dirty && styleEditor.editBaseSeen && res.seenSent === styleEditor.editBaseSeen
+          && Store.state.projectStyle && Store.state.projectStyle.seen) {
+        styleEditor.editBaseSeen = Store.state.projectStyle.seen;
+      }
+      styleEditor.staleConflict = false;
+      Store.toast(nextActive ? "프로젝트 화풍을 켰습니다." : "프로젝트 화풍을 껐습니다 (문구·기억 보존).", "ok");
+      pulseCard("#project-style-card");
+    } else if (res && res.stale) {
+      styleEditor.expanded = true;
+      styleEditor.staleConflict = !!styleEditor.dirty;
+      styleEditor.alertKind = "warn";
+      styleEditor.alertMsg = styleEditor.dirty
+        ? "다른 곳에서 프로젝트 화풍이 바뀌어 최신 서버 정보를 불러왔습니다. 편집 중인 입력은 유지했습니다."
+        : (res.error || "프로젝트 설정이 다른 곳에서 바뀌어 최신 상태로 다시 불러왔습니다 — 다시 시도해 주세요.");
+      Store.toast(styleEditor.alertMsg, "err");
+    } else if (res && !res.superseded) {
+      styleEditor.expanded = true;
+      styleEditor.alertKind = "err";
+      styleEditor.alertMsg = (res && res.error) || "프로젝트 화풍 상태를 변경하지 못했습니다.";
+      Store.toast(styleEditor.alertMsg, "err");
+    }
+    renderProjectStyleCard();
+    return res;
+  }
+
+  async function clearProjectStyle() {
+    syncStyleEditorRoot();
+    if (!Api.can("v2_smart_refs")) return { ok: false, unsupported: true };
+    const ok = await Data.askDialogConfirm(
+      "프로젝트 공통 화풍을 해제할까요?\n(이전에 이미지에서 추출한 기억은 보존되어 다시 선택하면 추가 호출 없이 복원됩니다.)",
+      { ok: "해제", cancel: "취소" }
+    );
+    if (!ok) return { ok: false, cancelled: true };
+    styleEditor.alertMsg = "";
+    styleEditor.alertKind = "";
+    const res = await Store.saveProjectStyle({ style_note_en: "" });
+    if (res && res.ok) {
+      styleEditor.dirty = false;
+      styleEditor.editBaseSeen = null;
+      styleEditor.draftEn = "";
+      styleEditor.draftKo = "";
+      styleEditor.staleConflict = false;
+      styleEditor.mode = "";
+      Store.toast("프로젝트 화풍을 해제했습니다 (추출 기억 보존).", "ok");
+    } else if (res && res.stale) {
+      styleEditor.staleConflict = !!styleEditor.dirty;
+      styleEditor.alertKind = "warn";
+      styleEditor.alertMsg = res.error || "프로젝트 설정이 다른 곳에서 바뀌어 최신 상태로 다시 불러왔습니다 — 다시 시도해 주세요.";
+      Store.toast(styleEditor.alertMsg, "err");
+    } else if (res && !res.superseded) {
+      styleEditor.alertKind = "err";
+      styleEditor.alertMsg = (res && res.error) || "프로젝트 화풍을 해제하지 못했습니다.";
+      Store.toast(styleEditor.alertMsg, "err");
+    }
+    renderProjectStyleCard();
+    return res;
+  }
+
+  async function toggleUseProjectStyleForPatches(patches, nextOn) {
+    if (!Api.can("v2_smart_refs")) return { ok: false, unsupported: true };
+    if (useStyleBusy || Store.state.runFlowBusy || Store.state.assistBusy) {
+      Store.toast("진행 중인 작업이 끝난 뒤 영역 화풍 설정을 변경해 주세요.");
+      return { ok: false, busy: true };
+    }
+    const list = (patches || []).filter(Boolean);
+    if (!list.length) return { ok: false, saved: 0 };
+    useStyleBusy = true;
+    renderInspector();
+    try {
+      const res = await Store.setPatchesUseProjectStyle(list, !!nextOn);
+      if (res.failed && res.failed.length) {
+        const msg = res.failed.map((x) => `${x.name}(${x.error})`).join(", ");
+        Store.toast(`영역 화풍 설정 실패: ${msg}`, "err");
+      } else if (res.saved > 0) {
+        const label = nextOn ? "프로젝트 화풍 적용 ON" : "프로젝트 화풍 적용 OFF";
+        Store.toast(res.saved > 1 ? `${res.saved}개 영역: ${label}` : `${list[0].name}: ${label}`, "ok");
+      }
+      if (res.skippedNew && res.skippedNew.length) {
+        Store.toast(`${res.skippedNew.join(", ")}: 새로 추가한 영역은 무료 [합성 적용] 후 설정할 수 있습니다.`);
+      }
+      return res;
+    } finally {
+      useStyleBusy = false;
+      renderInspector();
+    }
+  }
+
+  function renderProjectStyleCard() {
+    syncStyleEditorRoot();
+    const card = $("project-style-card");
+    if (!card) return;
+    const smart = Api.can("v2_smart_refs");
+    card.classList.toggle("hidden", !smart);
+    if (!smart) return;
+
+    const ps = Store.state.projectStyle || {};
+    // Codex #1: 편집 초안이 있는 동안 폴링이 다른 창의 새 seen 을 읽어 오면 기존 충돌 복구 UI 를 즉시 띄운다
+    if (styleEditor.dirty && styleEditor.editBaseSeen && ps.loaded
+        && typeof ps.seen === "string" && ps.seen && ps.seen !== styleEditor.editBaseSeen) {
+      styleEditor.staleConflict = true;
+      styleEditor.alertKind = "warn";
+      if (!styleEditor.alertMsg) {
+        styleEditor.alertMsg = "다른 곳에서 프로젝트 화풍이 바뀌어 최신 서버 정보를 불러왔습니다. 편집 중인 입력은 유지했습니다 — [서버 값 불러오기] 또는 다시 [저장]해 주세요.";
+      }
+    }
+    const busy = !!(ps.saving || ps.describing);
+    const hasSavedNote = !!(ps.style_note_en && ps.style_note_en.trim());
+    const hasGetError = !!(ps.error && !ps.loaded);
+
+    card.classList.toggle("is-active", !!ps.active);
+    card.classList.toggle("has-stale", !!(ps.active && ps.stale_ref));
+    card.classList.toggle("has-error", hasGetError);
+
+    const chevEl = $("ps-chev");
+    const expandBtn = $("btn-ps-expand");
+    if (chevEl) chevEl.textContent = styleEditor.expanded ? "▾" : "▸";
+    if (expandBtn) expandBtn.setAttribute("aria-expanded", styleEditor.expanded ? "true" : "false");
+
+    const pillEl = $("ps-status-pill");
+    if (pillEl) {
+      pillEl.classList.remove("on", "busy", "err");
+      if (ps.describing) {
+        pillEl.textContent = "추출 중…";
+        pillEl.classList.add("busy");
+      } else if (ps.saving) {
+        pillEl.textContent = "저장 중…";
+        pillEl.classList.add("busy");
+      } else if (hasGetError) {
+        pillEl.textContent = "읽기 오류";
+        pillEl.classList.add("err");
+      } else if (ps.active) {
+        pillEl.textContent = "ON";
+        pillEl.classList.add("on");
+      } else if (hasSavedNote) {
+        pillEl.textContent = "꺼짐";
+      } else {
+        pillEl.textContent = "없음";
+      }
+    }
+
+    const stalePill = $("ps-stale-pill");
+    if (stalePill) {
+      stalePill.classList.toggle("hidden", !(ps.active && ps.stale_ref));
+    }
+
+    const actionsEl = $("ps-head-actions");
+    if (actionsEl) {
+      actionsEl.innerHTML = "";
+      if (hasGetError) {
+        actionsEl.append(Data.el("button", {
+          type: "button",
+          id: "btn-ps-retry-load",
+          className: "mini-btn",
+          text: "다시 읽기",
+          disabled: !!ps.loading,
+          onClick: () => Store.loadStyle(true),
+        }));
+      } else if (ps.active) {
+        if (ps.stale_ref && ps.ref_file) {
+          actionsEl.append(Data.el("button", {
+            type: "button",
+            id: "btn-ps-reextract",
+            className: "mini-btn warn-outline",
+            text: "다시 뽑기",
+            disabled: busy,
+            title: `${ps.ref_file === "__base__" ? "프로젝트 원화" : ps.ref_file}에서 화풍을 새로 추출합니다`,
+            onClick: () => triggerExtractProjectStyle(ps.ref_file, { force: true }),
+          }));
+        }
+        actionsEl.append(
+          Data.el("button", {
+            type: "button",
+            id: "btn-ps-open-edit",
+            className: "mini-btn",
+            text: "편집",
+            disabled: busy,
+            title: "영문 화풍 문구 보기 및 직접 편집",
+            onClick: () => expandProjectStylePanel("edit"),
+          }),
+          Data.el("button", {
+            type: "button",
+            id: "btn-ps-turn-off",
+            className: "mini-btn",
+            text: "끄기",
+            disabled: busy,
+            title: "프로젝트 화풍 적용을 잠시 끕니다 (문구·기억 보존)",
+            onClick: () => toggleProjectStyleActive(false),
+          }),
+        );
+      } else if (hasSavedNote) {
+        actionsEl.append(
+          Data.el("button", {
+            type: "button",
+            id: "btn-ps-turn-on",
+            className: "mini-btn accent-outline",
+            text: "켜기",
+            disabled: busy,
+            title: "보관된 프로젝트 화풍을 다시 켭니다",
+            onClick: () => toggleProjectStyleActive(true),
+          }),
+          Data.el("button", {
+            type: "button",
+            id: "btn-ps-open-edit",
+            className: "mini-btn",
+            text: "편집",
+            disabled: busy,
+            onClick: () => expandProjectStylePanel("edit"),
+          }),
+        );
+      } else {
+        actionsEl.append(
+          Data.el("button", {
+            type: "button",
+            id: "btn-ps-open-extract",
+            className: "mini-btn accent-outline",
+            text: "화풍 이미지에서 추출",
+            disabled: busy,
+            onClick: () => expandProjectStylePanel("extract"),
+          }),
+          Data.el("button", {
+            type: "button",
+            id: "btn-ps-open-manual",
+            className: "mini-btn",
+            text: "직접 입력",
+            disabled: busy,
+            onClick: () => expandProjectStylePanel("edit"),
+          }),
+        );
+      }
+    }
+
+    const sumEl = $("ps-summary-line");
+    if (sumEl) {
+      sumEl.innerHTML = "";
+      if (ps.describing) {
+        const who = ps.describingFile === "__base__" ? "프로젝트 원화" : (ps.describingFile || "이미지");
+        sumEl.append(Data.el("span", {
+          className: "ps-summary-main",
+          text: `"${who}"에서 화풍 마감을 분석하고 있습니다… (최대 90초)`,
+        }));
+      } else if (hasGetError) {
+        sumEl.append(Data.el("span", {
+          className: "ps-summary-main",
+          text: ps.error || "프로젝트 화풍 설정을 읽지 못했습니다.",
+        }));
+      } else if (ps.active) {
+        const primaryTxt = (ps.summary_ko && ps.summary_ko.trim()) || ps.style_note_en;
+        sumEl.append(Data.el("span", { className: "ps-summary-main", text: primaryTxt }));
+        const srcTxt = formatStyleSourceLabel(ps);
+        if (srcTxt) {
+          sumEl.append(Data.el("div", { className: "ps-summary-meta" }, Data.el("span", { text: srcTxt })));
+        }
+        if (ps.summary_ko && ps.summary_ko.trim() && ps.style_note_en && styleEditor.expanded && styleEditor.mode === "extract" && !styleEditor.dirty) {
+          sumEl.append(Data.el("div", { className: "ps-summary-en", text: ps.style_note_en }));
+        }
+        if (ps.stale_ref) {
+          sumEl.append(Data.el("span", {
+            className: "ps-summary-stale-hint",
+            text: "원본 그림이 바뀌었거나 삭제되었습니다 — 화풍은 계속 적용 중이며 [다시 뽑기]로 갱신할 수 있습니다.",
+          }));
+        }
+      } else if (hasSavedNote) {
+        const previewTxt = (ps.summary_ko && ps.summary_ko.trim()) || ps.style_note_en;
+        sumEl.append(Data.el("span", { text: `꺼짐 (보관 중): ${previewTxt}` }));
+      } else {
+        sumEl.append(Data.el("span", { text: "프로젝트 공통 화풍 없음 — 화풍 이미지에서 추출하거나 직접 입력해 AI 작성 마감에 통일 적용할 수 있습니다." }));
+      }
+    }
+
+    const bodyEl = $("ps-body");
+    if (bodyEl) {
+      bodyEl.classList.toggle("hidden", !styleEditor.expanded);
+    }
+    if (!styleEditor.expanded) return;
+
+    const alertEl = $("ps-alert");
+    if (alertEl) {
+      alertEl.innerHTML = "";
+      const activeErr = styleEditor.alertMsg || (hasGetError ? ps.error : "");
+      const showAlert = !!activeErr;
+      alertEl.classList.toggle("hidden", !showAlert);
+      alertEl.classList.remove("err", "warn");
+      if (showAlert) {
+        alertEl.classList.add(styleEditor.alertKind === "warn" ? "warn" : "err");
+        alertEl.append(Data.el("span", { text: activeErr }));
+        if (styleEditor.staleConflict && styleEditor.dirty) {
+          alertEl.append(Data.el("div", { className: "ps-alert-actions" },
+            Data.el("button", {
+              type: "button",
+              id: "btn-ps-accept-server",
+              className: "mini-btn",
+              text: "서버 값 불러오기",
+              disabled: busy,
+              onClick: () => {
+                styleEditor.dirty = false;
+                styleEditor.editBaseSeen = null;
+                styleEditor.staleConflict = false;
+                styleEditor.draftEn = ps.style_note_en || "";
+                styleEditor.draftKo = ps.summary_ko || "";
+                styleEditor.alertMsg = "";
+                styleEditor.alertKind = "";
+                renderProjectStyleCard();
+              },
+            }),
+          ));
+        }
+      }
+    }
+
+    const showExtract = styleEditor.mode === "extract" || !styleEditor.mode;
+    const showEdit = styleEditor.mode === "edit" || styleEditor.dirty || !styleEditor.mode;
+
+    const extractRow = $("ps-extract-row");
+    if (extractRow) {
+      extractRow.classList.toggle("hidden", !showExtract);
+      const selEl = $("ps-ref-select");
+      const cands = getStyleExtractCandidates();
+      if (selEl) {
+        const curChoice = styleEditor.selectedRef && cands.some((c) => c.value === styleEditor.selectedRef)
+          ? styleEditor.selectedRef
+          : (ps.ref_file && cands.some((c) => c.value === ps.ref_file) ? ps.ref_file : (cands[0] ? cands[0].value : ""));
+        styleEditor.selectedRef = curChoice;
+        selEl.innerHTML = "";
+        for (const c of cands) {
+          const opt = Data.el("option", { value: c.value, text: c.label });
+          if (c.value === curChoice) opt.selected = true;
+          selEl.append(opt);
+        }
+        selEl.disabled = busy || !cands.length;
+      }
+      const btnRunExt = $("btn-ps-run-extract");
+      if (btnRunExt) {
+        btnRunExt.disabled = busy || !cands.length;
+        btnRunExt.textContent = ps.describing ? "추출 중…" : "추출";
+      }
+      const btnForceExt = $("btn-ps-force-extract");
+      if (btnForceExt) {
+        const showForce = !!(ps.source === "vlm" && ps.ref_file && styleEditor.selectedRef === ps.ref_file);
+        btnForceExt.classList.toggle("hidden", !showForce);
+        btnForceExt.disabled = busy || !cands.length;
+      }
+    }
+
+    const editWrap = $("ps-edit-wrap");
+    if (editWrap) {
+      editWrap.classList.toggle("hidden", !showEdit);
+      if (showEdit) {
+        const enInp = $("inp-ps-note-en");
+        const koInp = $("inp-ps-summary-ko");
+        const nextEn = styleEditor.dirty ? styleEditor.draftEn : (ps.style_note_en || "");
+        const nextKo = styleEditor.dirty ? styleEditor.draftKo : (ps.summary_ko || "");
+        if (enInp) {
+          if (document.activeElement !== enInp) enInp.value = nextEn;
+          enInp.disabled = busy;
+        }
+        if (koInp) {
+          if (document.activeElement !== koInp) koInp.value = nextKo;
+          koInp.disabled = busy;
+        }
+        const cntEl = $("ps-char-count");
+        if (cntEl) {
+          const len = (enInp ? enInp.value : nextEn).length;
+          cntEl.textContent = `${len}/240`;
+          cntEl.classList.toggle("over", len > 240);
+        }
+        const btnSave = $("btn-ps-save");
+        if (btnSave) btnSave.disabled = busy;
+        const btnClear = $("btn-ps-clear");
+        if (btnClear) {
+          btnClear.classList.toggle("hidden", !hasSavedNote && !ps.active);
+          btnClear.disabled = busy;
+        }
+        const btnCancel = $("btn-ps-cancel-edit");
+        if (btnCancel) btnCancel.disabled = busy;
+      }
+    }
+
+    // #C99 11절: 화풍 변경 시 영향받는 AI 작성 영역 안내 (로컬 보유 스펙 기반)
+    const impactEl = $("ps-impact-note");
+    if (impactEl && typeof Store.getStyleImpactSummary === "function") {
+      const imp = Store.getStyleImpactSummary();
+      impactEl.classList.toggle("hidden", imp.total === 0);
+      if (imp.total > 0) {
+        if (imp.assistFollowCount > 0) {
+          const suffix = imp.loadedCount < imp.total ? " 이상(확인된 영역 기준)이" : "가";
+          impactEl.textContent = `화풍을 켜거나 바꾸면 AI로 작성된 영역 ${imp.assistFollowCount}개${suffix} 다시 작성 대상이 됩니다 (직접 입력·기본 영역 제외).`;
+        } else if (imp.loadedCount < imp.total) {
+          impactEl.textContent = "화풍을 켜거나 바꾸면 AI로 작성해 둔 영역은 다음 생성 시 다시 작성됩니다 (직접 입력·기본 영역 제외).";
+        } else {
+          impactEl.textContent = "현재 AI로 작성된 영향 대상 영역 없음 (직접 입력·기본 영역은 화풍과 무관).";
+        }
+      }
+    }
+  }
+
+  function renderPatchStyleRow(patch, selList, isMulti, specLocked) {
+    const rowEl = $("patch-style-row");
+    if (!rowEl) return;
+    rowEl.innerHTML = "";
+    const smart = Api.can("v2_smart_refs");
+    if (!smart || !patch) {
+      rowEl.classList.add("hidden");
+      return;
+    }
+    const ps = Store.state.projectStyle || {};
+    const list = (selList && selList.length) ? selList : [patch];
+    // 단일·다중 선택 시 미로드 영역 스펙을 조용히 채워 정확한 use_project_style 상태·혼합 여부를 표시한다
+    if (Api.can("v2_spec_edit")) {
+      for (const sp of list) {
+        if (sp && sp.meta && !sp.meta.specLoaded && !sp.meta.needsApplyForSpec && sp.meta._lastLoadOk !== false) {
+          Store.loadSpec(sp.id, false);
+        }
+      }
+    }
+    const anyOverrideOff = list.some((p) => p && p.meta && p.meta.useProjectStyle === false);
+    const anyAppliedStyle = list.some((p) => p && p.meta && !!(p.meta.projectStyle && p.meta.projectStyle.trim()));
+    const showRow = !!(ps.active || (ps.style_note_en && ps.style_note_en.trim()) || anyOverrideOff || anyAppliedStyle);
+    rowEl.classList.toggle("hidden", !showRow);
+    if (!showRow) return;
+
+    const locked = !!(specLocked || useStyleBusy || ps.saving || ps.describing);
+    if (isMulti) {
+      // Codex #6: 적용 가능한 선택 영역 중 아직 스펙을 읽지 못한 항목이 있으면 기본값 ON 으로 오판하지 않고
+      // 조회 완료(또는 재조회) 전까지 일괄 토글 방향을 확정하지 않는다
+      const applicable = list.filter((p) => p && p.meta && !p.meta.needsApplyForSpec);
+      const unloaded = applicable.filter((p) => !p.meta.specLoaded);
+      if (applicable.length === 0) {
+        rowEl.classList.toggle("is-applied", false);
+        rowEl.append(
+          Data.el("button", {
+            type: "button",
+            id: "btn-toggle-use-project-style",
+            className: "patch-style-toggle",
+            disabled: true,
+            title: "새로 추가한 영역은 무료 [합성 적용] 후 설정할 수 있습니다",
+          }, Data.el("span", { className: "patch-style-dot" }), Data.el("span", { text: "프로젝트 화풍 · 적용 전" })),
+          Data.el("span", { className: "patch-style-desc", text: "무료 [합성 적용] 후 설정 가능" }),
+        );
+        return;
+      }
+      if (unloaded.length > 0) {
+        const failedLoads = unloaded.filter((p) => p.meta._lastLoadOk === false);
+        rowEl.classList.toggle("is-applied", false);
+        if (failedLoads.length > 0) {
+          rowEl.append(
+            Data.el("button", {
+              type: "button",
+              id: "btn-toggle-use-project-style",
+              className: "patch-style-toggle",
+              disabled: locked,
+              title: "일부 영역의 스펙을 읽지 못했습니다 — 클릭해 다시 읽습니다",
+              onClick: () => {
+                for (const fp of failedLoads) Store.loadSpec(fp.id, true);
+              },
+            }, Data.el("span", { className: "patch-style-dot" }), Data.el("span", { text: "프로젝트 화풍 다시 읽기" })),
+            Data.el("span", { className: "patch-style-desc", text: `${failedLoads.length}개 영역 스펙 읽기 실패 — 재조회 필요` }),
+          );
+        } else {
+          rowEl.append(
+            Data.el("button", {
+              type: "button",
+              id: "btn-toggle-use-project-style",
+              className: "patch-style-toggle",
+              disabled: true,
+              title: "선택한 영역들의 프로젝트 화풍 설정을 확인하는 중입니다",
+            }, Data.el("span", { className: "patch-style-dot" }), Data.el("span", { text: "프로젝트 화풍 확인 중…" })),
+            Data.el("span", { className: "patch-style-desc", text: `선택한 ${list.length}개 영역 스펙 확인 중…` }),
+          );
+        }
+        return;
+      }
+      const commonUse = Store.getCommonOrMixed(applicable, (p) => p.meta.useProjectStyle !== false);
+      const nextVal = commonUse.mixed ? true : !commonUse.value;
+      const cls = commonUse.mixed ? "mixed" : (commonUse.value ? "on" : "");
+      const btnLabel = commonUse.mixed
+        ? "프로젝트 화풍 · 혼합됨"
+        : (commonUse.value ? "프로젝트 화풍 ON" : "프로젝트 화풍 OFF");
+      const appliedCount = applicable.filter((p) => p && p.meta && !!(p.meta.projectStyle && p.meta.projectStyle.trim())).length;
+      rowEl.classList.toggle("is-applied", !commonUse.mixed && commonUse.value && !!ps.active);
+      rowEl.append(
+        Data.el("button", {
+          type: "button",
+          id: "btn-toggle-use-project-style",
+          className: `patch-style-toggle ${cls}`.trim(),
+          disabled: locked,
+          title: commonUse.mixed
+            ? "선택한 영역들의 프로젝트 화풍 적용 여부가 섞여 있습니다 — 클릭 시 모두 적용합니다"
+            : "선택한 영역들의 프로젝트 화풍 적용을 일괄 전환합니다",
+          onClick: () => toggleUseProjectStyleForPatches(list, nextVal),
+        }, Data.el("span", { className: "patch-style-dot" }), Data.el("span", { text: btnLabel })),
+        Data.el("span", {
+          className: "patch-style-desc",
+          text: commonUse.mixed
+            ? `${applicable.length}개 영역 혼합 · 클릭 시 일괄 적용`
+            : (appliedCount > 0 ? `실제 적용 확인 ${appliedCount}/${applicable.length}개` : `${applicable.length}개 영역 대상`),
+        }),
+      );
+      return;
+    }
+
+    const useOn = patch.meta.useProjectStyle !== false;
+    const effStyle = (patch.meta.projectStyle && patch.meta.projectStyle.trim()) || "";
+    const isNewUnapplied = !!patch.meta.needsApplyForSpec;
+    const singleUnloaded = !isNewUnapplied && !patch.meta.specLoaded;
+    const singleLoadFailed = singleUnloaded && patch.meta._lastLoadOk === false;
+    rowEl.classList.toggle("is-applied", !!effStyle);
+
+    let descText = "";
+    if (singleLoadFailed) {
+      descText = "영역 스펙을 읽지 못했습니다 — 클릭해 다시 읽어 주세요";
+    } else if (singleUnloaded) {
+      descText = "영역 스펙 확인 중…";
+    } else if (effStyle) {
+      descText = patch.meta.promptSource === "manual"
+        ? `AI 작성 시 적용 (직접 입력 본문 무관): ${effStyle}`
+        : `적용 중: ${effStyle}`;
+    } else if (ps.active) {
+      if (!useOn) {
+        descText = "이 영역은 프로젝트 화풍을 따르지 않음";
+      } else if (isNewUnapplied) {
+        descText = "무료 [합성 적용] 후 설정·적용 확인 가능";
+      } else if (patch.meta.specState === "template") {
+        descText = "지시문 저장·AI 작성 시 적용됨 (기본 글 영역 무관)";
+      } else {
+        descText = "이 영역 자체 화풍(style_note)이 있어 프로젝트 화풍 미적용";
+      }
+    } else {
+      descText = useOn ? "프로젝트 화풍이 꺼져 있습니다" : "프로젝트 화풍 꺼짐 · 이 영역은 제외됨";
+    }
+
+    rowEl.append(
+      Data.el("button", {
+        type: "button",
+        id: "btn-toggle-use-project-style",
+        className: "patch-style-toggle" + (!singleUnloaded && useOn ? " on" : ""),
+        disabled: locked || isNewUnapplied || (singleUnloaded && !singleLoadFailed),
+        "aria-pressed": singleUnloaded ? "false" : (useOn ? "true" : "false"),
+        title: isNewUnapplied
+          ? "새로 추가한 영역은 무료 [합성 적용] 후 화풍 적용 여부를 설정할 수 있습니다"
+          : (singleLoadFailed
+            ? "영역 스펙을 다시 읽습니다"
+            : (singleUnloaded
+              ? "영역 스펙을 확인하는 중입니다"
+              : (useOn ? "이 영역에 프로젝트 화풍을 따릅니다 (클릭 시 제외)" : "이 영역은 프로젝트 화풍에서 제외되어 있습니다 (클릭 시 다시 따름)"))),
+        onClick: () => {
+          if (singleLoadFailed) {
+            Store.loadSpec(patch.id, true);
+            return;
+          }
+          toggleUseProjectStyleForPatches([patch], !useOn);
+        },
+      }, Data.el("span", { className: "patch-style-dot" }), Data.el("span", {
+        text: singleLoadFailed
+          ? "이 영역 화풍 다시 읽기"
+          : (singleUnloaded ? "이 영역 화풍 확인 중…" : (useOn ? "이 영역 화풍 ON" : "이 영역 화풍 OFF")),
+      })),
+      Data.el("span", {
+        className: "patch-style-desc",
+        id: "patch-style-desc",
+        text: descText,
+        title: effStyle || descText,
+      }),
+    );
+  }
+
   // ── 3. 우측 3탭 컨텍스트 인스펙터 ──
   function renderInspector() {
     const patch = Store.primaryPatch();
@@ -1179,6 +2043,7 @@ window.DPV2Inspector = (() => {
     const isMulti = selList.length > 1;
     renderPlanRetryBanner();
     renderRunFailureCard(selList);
+    renderProjectStyleCard();
 
     // 탭 배지
     const candCount = patch ? patch.candidates.length : 0;
@@ -1369,10 +2234,16 @@ window.DPV2Inspector = (() => {
 
       const refListEl = $("attached-refs-list");
       if (refListEl) {
+        const keepAttachedPop = !!(
+          refRolePopoverScope === "attached"
+          && refRolePopoverFile
+          && refRolePopoverPatchId === patch.id
+          && !refWriteLocked
+          && $("ref-role-popover")
+          && !$("ref-role-popover").classList.contains("hidden")
+        );
+        let reanchoredRoleBtn = null;
         refListEl.innerHTML = "";
-        if (refRolePopoverAnchor && !document.body.contains(refRolePopoverAnchor)) {
-          closeRefRolePopover();
-        }
         if (!files.length) {
           refListEl.append(Data.el("div", {
             className: "attached-ref-empty",
@@ -1410,10 +2281,13 @@ window.DPV2Inspector = (() => {
                   text: `${roleMeta.short} ▾`,
                   onClick: (e) => {
                     e.stopPropagation();
-                    openRefRolePopover(e.currentTarget, rf.name, roleId);
+                    openRefRolePopover(e.currentTarget, rf.name, roleId, { missing: isMissing, scope: "attached" });
                   },
                 })
               : null;
+            if (keepAttachedPop && roleBtn && rf.name === refRolePopoverFile && !reanchoredRoleBtn) {
+              reanchoredRoleBtn = roleBtn;
+            }
             const promoteBtn = (smartRefs && !isMain && !isMissing)
               ? Data.el("button", {
                   type: "button",
@@ -1446,7 +2320,18 @@ window.DPV2Inspector = (() => {
             refListEl.append(row);
           });
         }
+        // 백그라운드 폴링·스펙 재조회로 연결 목록이 다시 그려져도 같은 영역의 같은 파일 버튼이 그대로 있으면 팝오버를 유지한다
+        if (refRolePopoverAnchor && !document.body.contains(refRolePopoverAnchor)) {
+          if (reanchoredRoleBtn) {
+            refRolePopoverAnchor = reanchoredRoleBtn;
+          } else {
+            closeRefRolePopover();
+          }
+        }
       }
+
+      // Wave 1-B (#C99): 영역별 project_style 표시 및 use_project_style 토글
+      renderPatchStyleRow(patch, selList, isMulti, specLocked);
 
       // @원본 / @참조1..N 멘션 바 (Wave 1-A D726 · D744: v2_smart_refs ON 일 때는 GET /spec images[role==="ref"] 단일 출처)
       const mbar = $("mention-bar");
@@ -3360,6 +4245,28 @@ window.DPV2Inspector = (() => {
             return !!(rc && rc.status === "pending");
           });
           if (hasPendingSmartRefs) {
+            // BL-57 ①: 선행 무료 반영으로 매니페스트 seen 이 바뀌기 전에 미저장 한국어 지시문·목적·원문을
+            // 편집 시작 seen 기준으로 먼저 저장해 다른 창 저장분 무확인 덮어쓰기 및 단일 창 거짓 409 를 동시에 차단한다
+            for (const p of list) {
+              if (!p || !p.meta || p.meta.needsApplyForSpec || failedQuickIds.has(p.id)) continue;
+              if (p.meta.rawNeedsConfirm) {
+                Store.toast(`${p.name}: 레퍼런스가 바뀐 뒤 원문 프롬프트 확인이 필요합니다 — 그 영역을 골라 그림 번호를 확인하고 [저장]해 주세요.`, "err");
+                return { ok: false, count: 0, attempted: 0, calledIds: [], failed: failedAssist, aborted: true, didApply: false };
+              }
+              if (p.meta.dirtySpec || p.meta.rawDirty) {
+                let savedPre;
+                try {
+                  savedPre = await Store.savePatchSpec(p, { includeRaw: p.meta.rawDirty });
+                } catch (err) {
+                  Store.toast(`${p.name}: ${(err && (err.userMessage || err.message)) || "저장 실패"}`, "err");
+                  return { ok: false, count: 0, attempted: 0, calledIds: [], failed: failedAssist, aborted: true, didApply: false };
+                }
+                if (savedPre && savedPre.unsupported) {
+                  Store.toast(savedPre.reason || "지시문 저장이 아직 연결되지 않았습니다.", "err");
+                  return { ok: false, count: 0, attempted: 0, calledIds: [], failed: failedAssist, aborted: true, didApply: false };
+                }
+              }
+            }
             retriedApply = true;
             const ap = await runGuardedFreeApply(Store.state.root, {
               statusToast: "변경된 레퍼런스를 먼저 반영한 뒤 AI 프롬프트를 작성합니다 (무료 반영)…",
@@ -3413,7 +4320,7 @@ window.DPV2Inspector = (() => {
             if (!err || !err.status || err.status === 401 || err.status === 403
                 || err.status === 429 || err.status >= 500
                 || (!force && err.status === 409)
-                || err.data?.reason === "apply_needed" || err.staleRaw) {
+                || err.data?.reason === "apply_needed" || err.staleRaw || err.staleInstruction) {
               aborted = true;
               break;
             }
@@ -4450,6 +5357,66 @@ window.DPV2Inspector = (() => {
       if (window.DPV2Overlays) window.DPV2Overlays.openPresetsModal();
     });
 
+    // Wave 1-B (#C99 · D745): 프로젝트 화풍 바 이벤트 바인딩
+    const btnPsExpand = $("btn-ps-expand");
+    if (btnPsExpand) btnPsExpand.addEventListener("click", () => {
+      syncStyleEditorRoot();
+      if (!Api.can("v2_smart_refs")) return;
+      if (styleEditor.expanded) {
+        styleEditor.expanded = false;
+        renderProjectStyleCard();
+      } else {
+        expandProjectStylePanel("");
+      }
+    });
+    const psRefSelect = $("ps-ref-select");
+    if (psRefSelect) psRefSelect.addEventListener("change", (e) => {
+      styleEditor.selectedRef = e.target.value || "";
+      renderProjectStyleCard();
+    });
+    const btnPsRunExt = $("btn-ps-run-extract");
+    if (btnPsRunExt) btnPsRunExt.addEventListener("click", () => {
+      const selEl = $("ps-ref-select");
+      triggerExtractProjectStyle((selEl && selEl.value) || styleEditor.selectedRef, { force: false });
+    });
+    const btnPsForceExt = $("btn-ps-force-extract");
+    if (btnPsForceExt) btnPsForceExt.addEventListener("click", () => {
+      const selEl = $("ps-ref-select");
+      triggerExtractProjectStyle((selEl && selEl.value) || styleEditor.selectedRef, { force: true });
+    });
+    const inpPsEn = $("inp-ps-note-en");
+    if (inpPsEn) inpPsEn.addEventListener("input", (e) => {
+      beginStyleDraftEdit("en", e.target.value);
+      const cntEl = $("ps-char-count");
+      if (cntEl) {
+        const len = e.target.value.length;
+        cntEl.textContent = `${len}/240`;
+        cntEl.classList.toggle("over", len > 240);
+      }
+    });
+    const inpPsKo = $("inp-ps-summary-ko");
+    if (inpPsKo) inpPsKo.addEventListener("input", (e) => {
+      beginStyleDraftEdit("ko", e.target.value);
+    });
+    const btnPsSave = $("btn-ps-save");
+    if (btnPsSave) btnPsSave.addEventListener("click", () => saveStyleFromEditor());
+    const btnPsClear = $("btn-ps-clear");
+    if (btnPsClear) btnPsClear.addEventListener("click", () => clearProjectStyle());
+    const btnPsCancel = $("btn-ps-cancel-edit");
+    if (btnPsCancel) btnPsCancel.addEventListener("click", () => {
+      const ps = Store.state.projectStyle || {};
+      styleEditor.dirty = false;
+      styleEditor.editBaseSeen = null;
+      styleEditor.staleConflict = false;
+      styleEditor.draftEn = ps.style_note_en || "";
+      styleEditor.draftKo = ps.summary_ko || "";
+      styleEditor.mode = "";
+      styleEditor.alertMsg = "";
+      styleEditor.alertKind = "";
+      styleEditor.expanded = false;
+      renderProjectStyleCard();
+    });
+
     const chkInherit = $("chk-inherit-model");
     if (chkInherit) chkInherit.addEventListener("change", async (e) => {
       if (!Api.can("v2_crop_model")) {
@@ -4840,18 +5807,39 @@ window.DPV2Inspector = (() => {
             prev = cached.adjust || {};
           } else {
             const info = await Api.getMask(reqRoot, cand.key);
+            if (Store.state.root !== reqRoot) return;
             prev = (info && info.adjust) || {};
           }
         }
         prev = prev || {};
-        // BL-23 · BL-37 ② · BL-42 ①: 변형 축을 처음 고친 시점의 adjust.at 과 기준 값(_adjustBase)을 함께 써서,
-        // 다른 창의 변형을 충돌 없이 덮거나 늦은 GET mask 응답의 옛 값으로 안 고친 축을 덮는 일을 차단한다
+        // BL-23 · BL-37 ② · BL-42 ① · BL-51 ②:
+        // 변형 축을 처음 고친 시점의 adjust.at 과 기준 값(_adjustBase)을 함께 써서 다른 창의 변형을 충돌 없이 덮거나
+        // 늦은 GET mask 응답의 옛 값으로 안 고친 축을 덮는 일을 차단한다.
+        // 특히 첫 조회 실패 뒤 GET mask 지연 중 다른 창 X 저장 + 이 창 Y 수정으로 _adjustSeenAt/_adjustBase 가
+        // 잡힌 경우, unpinned 충돌 비교 대상(compareAdj)도 반드시 전송할 seen 과 동일한 판(base)을 사용해
+        // prev 와 seen 판 불일치로 다른 창의 X 를 409·확인 없이 덮어쓰는 틈새를 차단한다.
         const hasPinnedSeen = typeof f._adjustSeenAt === "string";
-        const seen = hasPinnedSeen ? f._adjustSeenAt : (prev.at || "");
+        const hasPinnedBase = !!(hasPinnedSeen && f._adjustBase && typeof f._adjustBase === "object");
+        if (hasPinnedSeen && !hasPinnedBase && typeof prev.at === "string" && prev.at !== f._adjustSeenAt) {
+          Store.toast("다른 창에서 변형이 변경되어 최신 값을 다시 불러옵니다 — 확인 후 다시 적용해 주세요.", "err");
+          Store.loadMaskStack(p.id, cand.key, true).then(() => renderInspector()).catch(() => {});
+          return;
+        }
+        let base = hasPinnedBase ? f._adjustBase : prev;
+        if (!hasPinnedSeen) {
+          // GET mask 대기 중 세션/캐시가 더 최신 판으로 로드되었고 prev.at 이 비어 있으면 그 판을 단일 기준으로 맞춘다
+          const latestEntry = Store.getMaskStackState(cand.key);
+          const liveAdj = (Store.state.mask && Store.state.mask.key === cand.key)
+            ? Store.state.mask.adjust
+            : ((latestEntry && (latestEntry.loaded || latestEntry.adjustLoaded)) ? latestEntry.adjust : null);
+          if ((!base || !base.at) && liveAdj && typeof liveAdj.at === "string" && liveAdj.at) {
+            base = liveAdj;
+          }
+        }
+        base = base || {};
+        const seen = hasPinnedSeen ? f._adjustSeenAt : (base.at || "");
         sentSeen = seen;
-        const base = (hasPinnedSeen && f._adjustBase && typeof f._adjustBase === "object")
-          ? f._adjustBase
-          : prev;
+        const compareAdj = base;
         // #C24-4 · #C24-5 (D614 · §10.3-4·5):
         //   ① 전체 페더는 mask/stack edge.feather 로 가므로 mask/adjust 의 blur 는 기준 판의 blur 를 그대로 돌려보낸다.
         //   ② 변형 눈 끄기(transformEnabled=false)는 mask/stack off:["transform"] 으로 다루므로,
@@ -4870,16 +5858,16 @@ window.DPV2Inspector = (() => {
         const sxVal = scaleChanged ? scaleVal : (typeof base.sx === "number" ? base.sx : 1.0);
         const syVal = scaleChanged ? scaleVal : (typeof base.sy === "number" ? base.sy : 1.0);
 
-        // BL-48: 첫 GET mask 완료 전에 편집한 축(_unpinnedAxes)이 남아 있는 상태에서
-        // 서버에 이미 저장된 변형(prev.at)이 있고 해당 축이 서버 값과 다르면,
+        // BL-48 · BL-51 ②: 첫 GET mask 완료 전에 편집한 축(_unpinnedAxes)이 남아 있는 상태에서
+        // 전송할 seen 과 동일한 서버 판(compareAdj)에 이미 저장된 변형(compareAdj.at)이 있고 해당 축이 서버 값과 다르면,
         // 나중에 다른 축을 편집해 _adjustSeenAt 이 잡혔더라도 경고 없이 덮어쓰지 않고 공용 확인 상자로 묻는다
         const unpinned = f._unpinnedAxes || null;
-        if (unpinned && prev && typeof prev.at === "string" && prev.at) {
-          const prevDx = typeof prev.dx === "number" ? prev.dx : 0;
-          const prevDy = typeof prev.dy === "number" ? prev.dy : 0;
-          const prevRot = typeof prev.rot === "number" ? prev.rot : 0;
-          const prevSx = typeof prev.sx === "number" ? prev.sx : 1.0;
-          const prevSy = typeof prev.sy === "number" ? prev.sy : 1.0;
+        if (unpinned && compareAdj && typeof compareAdj.at === "string" && compareAdj.at) {
+          const prevDx = typeof compareAdj.dx === "number" ? compareAdj.dx : 0;
+          const prevDy = typeof compareAdj.dy === "number" ? compareAdj.dy : 0;
+          const prevRot = typeof compareAdj.rot === "number" ? compareAdj.rot : 0;
+          const prevSx = typeof compareAdj.sx === "number" ? compareAdj.sx : 1.0;
+          const prevSy = typeof compareAdj.sy === "number" ? compareAdj.sy : 1.0;
           const conflictAxes = [];
           if (unpinned.dx && dxChanged && dxVal !== prevDx) conflictAxes.push(`X(서버 ${prevDx} → 입력 ${dxVal})`);
           if (unpinned.dy && dyChanged && dyVal !== prevDy) conflictAxes.push(`Y(서버 ${prevDy} → 입력 ${dyVal})`);
@@ -4901,7 +5889,7 @@ window.DPV2Inspector = (() => {
             );
             if (Store.state.root !== reqRoot) return;
             if (choice === "reload") {
-              Store.syncCandidateFiltersFromAdjust(p.id, cand.key, prev, true);
+              Store.syncCandidateFiltersFromAdjust(p.id, cand.key, compareAdj, true);
               Store.loadMaskStack(p.id, cand.key, true).catch(() => {});
               Store.emit("filters");
               renderInspector();
@@ -5259,6 +6247,22 @@ window.DPV2Inspector = (() => {
         if (reason === "prefs") renderPatchList();
         renderInspector();
         if (reason === "postprocess") renderRunDock();
+      } else if (reason === "style") {
+        // Wave 1-B: 백그라운드 loadStyle(emit("style")) 시 화풍 바·영역 화풍 줄·추출 버튼 상태만 부분 갱신해
+        // 열려 있는 역할 팝오버(#ref-role-popover)와 연결 목록 DOM 이 불필요하게 닫히지 않도록 보호한다
+        renderProjectStyleCard();
+        const ps = Store.state.projectStyle || {};
+        const styleBusy = !!(ps.saving || ps.describing);
+        if (typeof document.querySelectorAll === "function") {
+          document.querySelectorAll(".ref-card-extract-btn").forEach((btn) => {
+            btn.disabled = styleBusy || isRefWriteLocked();
+          });
+        }
+        const patch = Store.primaryPatch();
+        const selList = Store.selectedPatches();
+        const isMulti = selList.length > 1;
+        const specLocked = !!(Store.state.runFlowBusy || Store.state.assistBusy);
+        renderPatchStyleRow(patch, selList, isMulti, specLocked);
       } else if (reason === "filters") {
         // 캔버스 회전 손잡이 등으로 후보정 값이 바뀔 때 포커스를 깨지 않고 숫자 입력만 동기화한다
         const p = Store.primaryPatch();
@@ -5281,6 +6285,7 @@ window.DPV2Inspector = (() => {
     renderPlanRetryBanner,
     reloadPlanManually,
     renderRunFailureCard,
+    renderProjectStyleCard,
     renderInspector,
     renderRunDock,
     openModelPopover,
@@ -5288,6 +6293,11 @@ window.DPV2Inspector = (() => {
     closeRefRolePopover,
     changeRefRole,
     toggleSendAllForPatches,
+    triggerExtractProjectStyle,
+    saveStyleFromEditor,
+    toggleProjectStyleActive,
+    clearProjectStyle,
+    toggleUseProjectStyleForPatches,
     setMainRefForPatch,
     linkRefToPatches,
     unlinkRefFromPatch,

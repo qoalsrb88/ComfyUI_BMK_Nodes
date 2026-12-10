@@ -5,6 +5,8 @@ window.DPV2Api = (() => {
   const API_BASE = new URL("../", location.href);
   const ASSIST_TIMEOUT_MS = 90000; // 계약 §7.3 C2: 90초 제한, 자동 재시도 없음
   const REF_WRITE_TIMEOUT_MS = 20000; // Wave 1-A (D746 · BL-09/BL-17): 레퍼런스 쓰기 요청 타임아웃
+  const STYLE_WRITE_TIMEOUT_MS = 20000; // Wave 1-B (D746 · #C99): 프로젝트 화풍 저장 타임아웃
+  const STYLE_DESCRIBE_TIMEOUT_MS = 95000; // Wave 1-B (#C99 §13.2): 서버 90초 마감 + 네트워크 여유 5초
 
   function apiUrl(rel) {
     if (!rel) return null;
@@ -196,6 +198,49 @@ window.DPV2Api = (() => {
     return linkRef(root, rev ?? null, { op: "main", crop_id: String(cropId || ""), name: String(name || "") });
   }
 
+  // ── 3.6 Wave 1-B 프로젝트 화풍 증류 (STUDIO_UX_V2_SMART_REFS_SPEC §13.2 · #C99 · caps.v2_smart_refs 게이트) ──
+  async function getStyle(root) {
+    if (!can("v2_smart_refs")) return null;
+    return getJson("style?" + qs({ root }));
+  }
+
+  async function saveStyle(root, body) {
+    if (!can("v2_smart_refs")) {
+      return { ok: false, unsupported: true, error: "프로젝트 화풍 기능이 아직 켜져 있지 않습니다." };
+    }
+    const payload = {
+      root: String(root || ""),
+      seen: (body && typeof body.seen === "string" && body.seen) ? body.seen : "null",
+    };
+    if (body && typeof body.active === "boolean") payload.active = body.active;
+    if (body && typeof body.style_note_en === "string") payload.style_note_en = body.style_note_en;
+    if (body && typeof body.summary_ko === "string") payload.summary_ko = body.summary_ko;
+    return postJsonTimed(
+      "style",
+      payload,
+      STYLE_WRITE_TIMEOUT_MS,
+      "프로젝트 화풍 저장 시간이 초과되었습니다 — 잠시 후 다시 확인해 주세요."
+    );
+  }
+
+  async function describeStyle(root, body) {
+    if (!can("v2_smart_refs")) {
+      return { ok: false, unsupported: true, error: "프로젝트 화풍 기능이 아직 켜져 있지 않습니다." };
+    }
+    const payload = {
+      root: String(root || ""),
+      seen: (body && typeof body.seen === "string" && body.seen) ? body.seen : "null",
+      ref_file: String((body && body.ref_file) || ""),
+    };
+    if (body && typeof body.force === "boolean") payload.force = body.force;
+    return postJsonTimed(
+      "style/describe",
+      payload,
+      STYLE_DESCRIBE_TIMEOUT_MS,
+      "화풍 추출 요청 시간이 초과되었습니다 — 잠시 후 다시 시도해 주세요."
+    );
+  }
+
   // ── 4. 파이프라인 · 계획 · 진행 · 후보 채택 · 중단 · 내보내기 ──
   const getPipeline = (root) => getJson("pipeline?" + qs({ root }));
   const savePipelineSettings = (root, rev, section, values) => postJson("pipeline/settings", { root, rev, section, values });
@@ -343,8 +388,14 @@ window.DPV2Api = (() => {
     if ("purpose" in body && body.purpose !== undefined) payload.purpose = body.purpose;
     if ("user_instruction_ko" in body && body.user_instruction_ko !== undefined) payload.user_instruction_ko = body.user_instruction_ko;
     if ("ai_auto" in body && body.ai_auto !== undefined) payload.ai_auto = !!body.ai_auto;
+    if ("use_project_style" in body && typeof body.use_project_style === "boolean") payload.use_project_style = body.use_project_style;
     if ("raw_prompt_override" in body && body.raw_prompt_override !== undefined) payload.raw_prompt_override = body.raw_prompt_override;
-    return postJson("spec", payload);
+    return postJsonTimed(
+      "spec",
+      payload,
+      REF_WRITE_TIMEOUT_MS,
+      "지시문 저장 시간이 초과되었습니다 — 잠시 후 상태를 다시 확인해 주세요."
+    );
   }
 
   async function assistPrompt(root, body) {
@@ -476,6 +527,7 @@ window.DPV2Api = (() => {
     listProjects, listArchivedProjects, openProject, createProjectFile, updateProjectMeta,
     getState, getLayout, startLayout, mutateCrop, reorderZ,
     getRefs, listSheets, sheetUrl, uploadSheet, cutRef, saveRef, linkRef, setRefRole, setSendAll, setMainRef,
+    getStyle, saveStyle, describeStyle,
     getPipeline, savePipelineSettings, getPlan, getProgress,
     pickCandidate, rejectCandidate, drainRun,
     getSeams, saveToForge, exportDownloadUrl,

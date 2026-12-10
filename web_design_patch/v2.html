@@ -313,6 +313,45 @@
 
           <!-- TAB 1: 지시 · 모델 -->
           <div class="tab-pane" id="pane-instruct">
+            <!-- Wave 1-B (#C99 · D745): 프로젝트 화풍 마감 바 (caps.v2_smart_refs === true 일 때만 노출) -->
+            <div class="card-block project-style-card hidden" id="project-style-card" role="region" aria-label="프로젝트 화풍 마감">
+              <div class="ps-head">
+                <button type="button" class="ps-toggle-head" id="btn-ps-expand" aria-expanded="false">
+                  <span class="ps-chev" id="ps-chev" aria-hidden="true">▸</span>
+                  <span class="block-label">프로젝트 화풍</span>
+                  <span class="ps-status-pill" id="ps-status-pill">없음</span>
+                  <span class="ps-stale-pill hidden" id="ps-stale-pill" title="추출 원본 그림이 변경되었거나 없어졌습니다 — 다시 뽑기를 권장합니다">다시 뽑기</span>
+                </button>
+                <div class="ps-head-actions" id="ps-head-actions"></div>
+              </div>
+              <div class="ps-summary-line" id="ps-summary-line"></div>
+              <div class="ps-body hidden" id="ps-body">
+                <div class="ps-alert hidden" id="ps-alert" role="alert"></div>
+                <div class="ps-extract-row hidden" id="ps-extract-row">
+                  <select class="select-input ps-ref-select" id="ps-ref-select" aria-label="화풍 추출 대상 이미지"></select>
+                  <button type="button" class="mini-btn accent-outline" id="btn-ps-run-extract">추출</button>
+                  <button type="button" class="mini-btn hidden" id="btn-ps-force-extract" title="기억을 건너뛰고 이미지에서 화풍을 새로 추출합니다">새로 뽑기</button>
+                </div>
+                <div class="ps-edit-wrap hidden" id="ps-edit-wrap">
+                  <div class="ps-field-head">
+                    <label for="inp-ps-note-en">영문 화풍 마감 (단일 줄 · 240자)</label>
+                    <span class="ps-char-count" id="ps-char-count">0/240</span>
+                  </div>
+                  <input type="text" class="ps-input mono" id="inp-ps-note-en" maxlength="240" placeholder="예: thin crisp dark ink linework, soft cel shading, matte fabric texture" />
+                  <div class="ps-field-head">
+                    <label for="inp-ps-summary-ko">한국어 요약 (선택 · 400자)</label>
+                  </div>
+                  <input type="text" class="ps-input" id="inp-ps-summary-ko" maxlength="400" placeholder="예: 가는 먹선과 부드러운 셀 명암, 매트한 천 질감" />
+                  <div class="ps-edit-actions">
+                    <button type="button" class="mini-btn accent-outline" id="btn-ps-save">저장</button>
+                    <button type="button" class="mini-btn hidden" id="btn-ps-clear" title="프로젝트 화풍을 해제합니다 (추출 기억은 보존됩니다)">화풍 해제</button>
+                    <button type="button" class="mini-btn" id="btn-ps-cancel-edit">닫기</button>
+                  </div>
+                </div>
+                <div class="ps-impact-note hidden" id="ps-impact-note"></div>
+              </div>
+            </div>
+
             <div class="empty-card hidden" id="instruct-empty">
               <p>선택된 수정 영역이 없습니다</p>
               <small>지금은 바깥 음영 없이 원본 전체가 밝게 보입니다.<br/>왼쪽 목록에서 영역을 클릭하거나 캔버스에 새 영역을 그려보세요.</small>
@@ -379,6 +418,8 @@
                     <span>AI 자동 최적화</span>
                   </label>
                 </div>
+                <!-- Wave 1-B (#C99): 영역별 project_style 표시 및 use_project_style 토글 (caps.v2_smart_refs === true 일 때만 노출) -->
+                <div class="patch-style-row hidden" id="patch-style-row"></div>
                 <div class="mention-bar" id="mention-bar"></div>
                 <textarea class="prompt-textarea" id="inp-instruction" rows="3" placeholder="수정할 내용을 한국어로 자연스럽게 적어주세요"></textarea>
                 <div class="prompt-actions-row">

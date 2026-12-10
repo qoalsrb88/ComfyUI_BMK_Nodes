@@ -915,9 +915,12 @@ window.DPV2Overlays = (() => {
       };
 
       const saved = await (typeof Store.trackRefWrite === "function"
-        ? Store.trackRefWrite(runCutAndSave())
+        ? Store.trackRefWrite(runCutAndSave(), { isNoWrite: (v) => !!(v && v.cancelled) })
         : runCutAndSave());
-      if (saved && saved.cancelled) return;
+      if (saved && saved.cancelled) {
+        Store.emit("selection");
+        return;
+      }
       if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(saved);
       Store.invalidateAllSpecs();
       const refSync = typeof Store.refreshAfterRefWrite === "function"
