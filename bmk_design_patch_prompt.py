@@ -771,11 +771,35 @@ def spec_from_manifest(crop: dict, target, refs_dir: str, glossary, overrides) -
 # Target… 줄부터 Integration 줄까지만 "Request:" + 본문으로 바꾼다. 렌더러 함수는 고치지 않는다(결과를 줄 단위로 조립).
 # ════════════════════════════════════════════════════════════════
 V2_KEY = "_v2"
-PURPOSES = ("correct", "add", "remove", "vary", "detail")
-BODY_ONLY_PURPOSES = ("remove", "vary", "detail")   # 템플릿에 대응 문장이 없는 목적 — 본문이 있어야 생성한다
+PURPOSES = ("correct", "add", "remove", "vary", "detail", "extract_solo")
+BODY_ONLY_PURPOSES = ("remove", "vary", "detail", "extract_solo")   # 템플릿에 대응 문장이 없는 목적 — 본문이 있어야 생성한다
+SOLO_PURPOSE = "extract_solo"    # 단독 인물 추출(Wave 2 묶음 2-C D777–D779) — 앞의 다섯 목적의 글·키는 이 목적이 생기기 전과 같다
 PROMPT_SOURCES = ("assist", "manual")
 BODY_TEMPLATE = "dp-body/1"      # 본문 경로의 cell_key template 칸(조립 규칙의 판) — 템플릿 경로는 TEMPLATE_VERSION 그대로
 BODY_VARIANT = "B1_body"         # 본문 경로의 변형 이름(하나뿐 — V1–V4 는 템플릿의 detail·shape 변형이라 본문에는 없다)
+# 전용 틀(Wave 2 묶음 2-A D762 · 2-C D779): 본문 경로의 틀에서 @image1 범례·Canvas·Preserve 세 줄만 바꾼다. 틀마다 cell_key 의
+# template 칸이 달라 일반 본문 틀(dp-body/1)의 생성 조건 키와 섞이지 않는다. render() 는 고치지 않는다(결과의 줄을 바꿔 조립).
+BODY_TEMPLATE_FULL = "dp-body/full-1"            # 전체 화면 크롭(is_full)
+BODY_TEMPLATE_SOLO = store.SOLO_TEMPLATE         # 단독 인물 추출(목적 extract_solo) — 전체 화면 크롭이어도 이 틀이 먼저다
+_BODY_FRAMES = {
+    BODY_TEMPLATE_FULL: (
+        "the full-canvas illustration to edit globally. This is the image to edit.",
+        "Edit the entire @image1 canvas and output the finished full-frame image. Keep @image1's exact framing, composition,"
+        " camera perspective, aspect ratio, and subjects' alignment so the output registers cleanly onto @image1.",
+        "Preserve all subjects' anatomy, faces, costumes, poses, and overall layout unless explicitly requested otherwise."
+        " Apply the requested global lighting, atmosphere, color grading, and contact shadows coherently across the whole image;"
+        " add no unrelated objects."),
+    BODY_TEMPLATE_SOLO: (
+        "the source composition (rough sketch, 3D blocking, or multi-character canvas) containing the character to extract.",
+        "Extract ONLY the requested solo character from @image1, keeping their exact framing, scale, pose, camera perspective,"
+        " and pixel position within the canvas so the isolated asset aligns back onto @image1.",
+        "Remove all other characters, scenery, props not belonging to the target character, and ground shadows. Place the"
+        " isolated character alone on a clean, uniform, flat solid neutral background (no checkerboard, no gradients, no drop"
+        " shadows) ready for clean alpha cutout."),
+}
+# render() 가 레퍼런스·가이드가 있을 때 Canvas 줄 끝에 붙이는 문장 — 전용 틀에서도 그대로 남긴다(다른 그림의 쓰임을 묶는 규칙)
+_CANVAS_OTHERS = " Use the other images only as described here; never take their framing, backgrounds, or unrelated content."
+V2_DEFAULT = {"purpose": "correct", "user_instruction_ko": "", "ai_auto": True, "prompt": None}  # _v2 가 없는 크롭의 기본 지시
 BODY_HEAD = "Request:"
 ASSIST_VERSION = "dp-assist/1"   # 입력 해시의 판(재료를 바꾸면 올린다 — 저장된 작성본이 모두 '낡음'이 된다)
 INSTRUCTION_MAX = 2000
@@ -1112,6 +1136,20 @@ def v2_images(spec: dict) -> list:
     return [(path, names[roles[path][0][0]]) for path in order]
 
 
+def body_template(v2, is_full: bool = False) -> str:
+    """본문 경로의 틀 이름(cell_key 의 template 칸) — 목적이 extract_solo 면 단독 인물 틀, 아니면 전체 화면 크롭은 전체 화면 틀,
+    그 밖은 BODY_TEMPLATE."""
+    if isinstance(v2, dict) and v2.get("purpose") == SOLO_PURPOSE:
+        return BODY_TEMPLATE_SOLO
+    return BODY_TEMPLATE_FULL if is_full else BODY_TEMPLATE
+
+
+def v2_effective(v2, is_full: bool = False):
+    """판정에 쓸 _v2 — 전체 화면 크롭은 _v2 가 없어도 기본 지시(V2_DEFAULT)로 본다(D762: 늘 본문 경로 · 글이 없으면 작업 없음).
+    그 밖의 크롭은 받은 값 그대로(None 포함)."""
+    return dict(V2_DEFAULT) if v2 is None and is_full else v2
+
+
 def _roles_hash(roles, **fields):
     import hashlib
     import json
@@ -1119,35 +1157,39 @@ def _roles_hash(roles, **fields):
     return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
 
 
-def v2_input_hash(v2: dict, model: str, roles: list, *, manual: bool = False, style_note=None) -> str:
-    """직접 입력 글의 지문에는 그림 순서만, AI 작성본에는 역할·목적·지시문·생성 모델과 적용된 화풍도 담는다."""
+def v2_input_hash(v2: dict, model: str, roles: list, *, manual: bool = False, style_note=None, is_full: bool = False) -> str:
+    """직접 입력 글의 지문에는 그림 순서만, AI 작성본에는 역할·목적·지시문·생성 모델과 적용된 화풍도 담는다.
+    is_full(전체 화면 크롭 — D762)일 때만 재료에 "is_full": true 가 더해진다 — 그 밖의 크롭의 지문은 그대로다."""
+    full = {"is_full": True} if is_full else {}
     if manual:
-        return _roles_hash([("ref" if r in _REF_KINDS.values() else r, s) for r, s in roles])
-    fields = dict(purpose=v2["purpose"], instruction=v2["user_instruction_ko"].strip(), model=str(model))
+        return _roles_hash([("ref" if r in _REF_KINDS.values() else r, s) for r, s in roles], **full)
+    fields = dict(purpose=v2["purpose"], instruction=v2["user_instruction_ko"].strip(), model=str(model), **full)
     if isinstance(style_note, str) and style_note:
         fields["style_note"] = style_note
     return _roles_hash(roles, **fields)
 
 
-def v2_state(v2, model: str, roles: list, image_count: int | None = None, *, style_note=None) -> dict:
+def v2_state(v2, model: str, roles: list, image_count: int | None = None, *, style_note=None, is_full: bool = False) -> dict:
     """이 크롭이 지금 어느 경로로 가는가 → {"state": "template" | "body" | "blocked", "why": str | None, "body": str | None,
     "source": str | None, "input_hash": 지금 입력의 AI 작성 지문 | None}.
     - template: _v2 가 없거나, 쓸 글이 없고 지시문도 없고 목적이 correct·add — 지금 템플릿 글 그대로.
     - body: 쓸 글이 있다 — 직접 입력 글(레퍼런스 구성이 쓸 때와 같음) 또는 AI 작성본(AI 자동이 켜져 있고 입력이 쓸 때와 같음).
     - blocked: 지시문이 있거나 목적이 remove·vary·detail 인데 쓸 글이 없다(없음·낡음·AI 자동 꺼짐·그림 번호 어긋남) — 작업을
-      만들지 않는다(과금 없음, D503)."""
+      만들지 않는다(과금 없음, D503).
+    is_full(전체 화면 크롭 — D762): 템플릿 경로가 없다 — _v2 가 없어도 기본 지시로 보고, 쓸 글이 없으면 blocked."""
+    v2 = v2_effective(v2, is_full)
     if v2 is None:
         return {"state": "template", "why": None, "body": None, "source": None, "input_hash": None}
     if "invalid" in v2:
         return {"state": "blocked", "why": v2["invalid"], "body": None, "source": None, "input_hash": None}
-    current = v2_input_hash(v2, model, roles, style_note=style_note)
+    current = v2_input_hash(v2, model, roles, style_note=style_note, is_full=is_full)
     prompt = v2["prompt"]
     why = None
     if prompt is not None:
         manual = prompt["source"] == "manual"
         if not manual and not v2["ai_auto"]:
             why = "AI 자동이 꺼져 있습니다 — 영문 프롬프트를 직접 입력해 주세요"
-        elif prompt["input_hash"] != (v2_input_hash(v2, model, roles, manual=True) if manual else current):
+        elif prompt["input_hash"] != (v2_input_hash(v2, model, roles, manual=True, is_full=is_full) if manual else current):
             why = ("레퍼런스 구성이 바뀌어 직접 입력한 프롬프트의 그림 번호를 다시 확인해야 합니다 — 프롬프트를 다시 저장해 주세요" if manual
                    else "지시·모델·레퍼런스가 바뀌어 작성본이 낡았습니다 — 다시 작성해 주세요")
         else:
@@ -1155,7 +1197,7 @@ def v2_state(v2, model: str, roles: list, image_count: int | None = None, *, sty
         if why is None:
             return {"state": "body", "why": None, "body": prompt["body_en"].replace("\r\n", "\n").replace("\r", "\n").strip(),
                     "source": prompt["source"], "input_hash": current}
-    needs = bool(v2["user_instruction_ko"].strip()) or v2["purpose"] in BODY_ONLY_PURPOSES
+    needs = bool(v2["user_instruction_ko"].strip()) or v2["purpose"] in BODY_ONLY_PURPOSES or is_full
     if prompt is None and needs:
         why = ("지시문에 맞는 프롬프트가 없습니다 — [AI 작성] 을 누르거나 영문 프롬프트를 직접 입력해 주세요" if v2["ai_auto"]
                else "AI 자동이 꺼져 있습니다 — 영문 프롬프트를 직접 입력해 주세요")
@@ -1164,9 +1206,13 @@ def v2_state(v2, model: str, roles: list, image_count: int | None = None, *, sty
     return {"state": "template", "why": None, "body": None, "source": None, "input_hash": current}
 
 
-def render_body(spec: dict, body: str, *, ref_roles=None) -> dict:
+def render_body(spec: dict, body: str, *, ref_roles=None, template: str = BODY_TEMPLATE) -> dict:
     """본문 경로의 프롬프트 = render(spec) 의 틀 + 본문. Target… 줄부터 Preserve 줄 앞(Integration 줄 포함)까지를 "Request:" 줄과
-    본문으로 바꾼다. 그림 순서는 render 그대로이며, 범례에는 파일별 역할을 반영한다."""
+    본문으로 바꾼다. 그림 순서는 render 그대로이며, 범례에는 파일별 역할을 반영한다.
+    template = body_template() 의 값: 전용 틀(전체 화면 · 단독 인물)이면 @image1 범례 줄 · Canvas 줄 · Preserve 줄을 그 틀의 글로 바꾼다
+    (Canvas 줄 끝의 「다른 그림은 여기 적힌 대로만」 문장은 남긴다 · Preserve 줄의 preserve 목록은 전용 틀에 없다)."""
+    if template != BODY_TEMPLATE and template not in _BODY_FRAMES:
+        raise ValueError(f"모르는 본문 틀입니다: {template!r}")
     # 틀은 줄 단위로 자른다 — 범례·타깃 줄에 들어가는 글에 줄바꿈이 있으면 경계(Target…·Preserve 줄)를 잘못 짚을 수 있어 받지 않는다.
     # (preserve·notes 는 Preserve 줄 뒤라 경계에 닿지 않는다.)
     between = [spec.get("style_note"), spec.get("ref_style")]
@@ -1190,4 +1236,14 @@ def render_body(spec: dict, body: str, *, ref_roles=None) -> dict:
     problem = body_problem(text, len(rendered["images"]))
     if problem:
         raise ValueError(problem)
-    return {"prompt": "\n".join(lines[:start] + [BODY_HEAD, text] + lines[end:]), "images": rendered["images"], "legend": rendered["legend"]}
+    legend = list(rendered["legend"])
+    if template in _BODY_FRAMES:
+        what, canvas, preserve = _BODY_FRAMES[template]
+        at = len(legend) + 2  # 머리 줄 · 범례 · 빈 줄 다음이 Canvas 줄(render 의 조립 순서)
+        if (not legend or not legend[0].startswith("- @image1: ") or "This is the image to edit." not in legend[0]
+                or lines[1] != legend[0] or at >= start or not lines[at].startswith("Canvas: ")):
+            raise ValueError("프롬프트 틀에서 @image1 범례·Canvas 줄을 찾지 못했습니다")
+        legend[0] = lines[1] = "- @image1: " + what
+        lines[at] = "Canvas: " + canvas + (_CANVAS_OTHERS if lines[at].endswith(_CANVAS_OTHERS) else "")
+        lines[end] = "Preserve: " + preserve
+    return {"prompt": "\n".join(lines[:start] + [BODY_HEAD, text] + lines[end:]), "images": rendered["images"], "legend": legend}

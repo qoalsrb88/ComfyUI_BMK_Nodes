@@ -302,6 +302,14 @@ class FakeForge:
             return _json(200, failed)
 
         digest = hashlib.sha256(((data.get("system") or "") + "\n" + prompt).encode("utf-8")).hexdigest()[:8]
+        if (scenario not in ("nokeys", "plain") and data.get("response_format") == "json_object"
+                and "`style_note_en`" in (data.get("system") or "")):
+            # 화풍 추출 요청(시스템 글이 style_note_en 을 요구) — 쓸 수 있는 화풍 글을 돌려준다(BL-61 ④). 그림마다 글이 달라지게
+            # 그림 data 의 지문을 한 조각 넣는다(영문 소문자 · 쉼표 구 · 240자 이내).
+            tag = hashlib.sha256((data.get("image") or "").encode("utf-8")).hexdigest()[:6]
+            text = json.dumps({"style_note_en": f"clean thin ink line art, soft cel shading, flat matte color finish, sample {tag}",
+                               "summary_ko": "가는 선화에 부드러운 셀 음영, 무광 채색 마감입니다."}, ensure_ascii=False)
+            return _json(200, dict(spec["response"], **meta, text=text))
         body = "Apply the requested change to the target in @image1"
         if "@image2" in prompt:
             body += ", following the design reference @image2"

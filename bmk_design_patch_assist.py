@@ -39,13 +39,20 @@ SKILLS = {
     "remove": ("content-removal",),
     "vary": ("scoped-component-edit",),
     "detail": ("detail-repair",),
+    "extract_solo": ("subject-isolation", "rough-completion"),
 }
+# 전체 화면 크롭(Wave 2 묶음 2-A D762)에서 이 목적들은 전역 조명·분위기 편집 스킬을 더 싣는다(서버 프로필에 있을 때만 — 아래 필터)
+FULL_SKILL = "lighting-atmosphere-edit"
+FULL_SKILL_PURPOSES = ("correct", "detail", "vary")
+FULL_SCOPE = "Scope: Full-canvas global pass (apply coherently across the entire image while keeping structure aligned)."
 PURPOSE = {
     "correct": "Correct the specified target.",
     "add": "Add the requested element.",
     "remove": "Remove the specified target and restore the surrounding area.",
     "vary": "Create a variation of the specified target.",
     "detail": "Repair details of the specified target.",
+    "extract_solo": ("Extract only the specified solo character onto a clean uniform solid background, removing all other characters "
+                     "and scenery while preserving exact pose and canvas alignment."),
 }
 _ROLES = {
     "canvas": "the original crop to edit",
@@ -117,6 +124,8 @@ def _writer_input(root, view, purpose, instruction):
     image = "data:image/jpeg;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
 
     lines = ["<user_prompt>", "Purpose: " + PURPOSE[purpose]]
+    if view.get("is_full"):
+        lines.append(FULL_SCOPE)
     if instruction:
         refs = {str(i): row["token"] for i, row in enumerate((r for r in view["images"] if r["role"] == "ref"), 1)}
         translated = re.sub(r"@참조([0-9]+)", lambda m: refs.get(m[1], m[0]), instruction.replace("@원본", "@image1"))
@@ -322,7 +331,8 @@ def routes(accounts, *, model: str | None = None, timeout: float = 90.0, per_min
             profile = caps["profiles"].get(checkpoint)
             if profile is None:
                 return unsuccessful("unsupported", "model_not_supported")
-            skills = tuple(skill for skill in SKILLS[purpose] if skill in caps["skills"][profile])
+            wanted = SKILLS[purpose] + ((FULL_SKILL,) if view.get("is_full") and purpose in FULL_SKILL_PURPOSES else ())
+            skills = tuple(skill for skill in wanted if skill in caps["skills"][profile])
             prepared = await invoke(client.prepare_prompt, key=("guidance", checkpoint, skills, caps["guidance_revision"]),
                                     keep=lambda r: r["status"] == "prepared",
                                     checkpoint=checkpoint, skill_ids=list(skills), request=(instruction or PURPOSE[purpose])[:6000],

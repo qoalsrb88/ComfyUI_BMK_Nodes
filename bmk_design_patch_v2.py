@@ -47,6 +47,22 @@ def _inputs(root, m, crop, ov):
     return model, spec, roles, dprompt.render(spec)
 
 
+def full_fields(root, m, crop) -> dict:
+    """전체 화면 크롭의 응답에 더하는 키(Wave 2 묶음 2-A D756·D758) — {"is_full": true, "request_size": [W, H], "low_res_warn": bool}
+    (+ request_problem). 그 밖의 크롭은 빈 dict(응답에 키가 없다). 요청 크기 = Prepare 가 그 크롭에 요청할 크기(효과 모델·옵션)."""
+    if crop.get("is_full") is not True:
+        return {}
+    prepare = board._route_settings(root, m)["settings"]["prepare"]
+    models = board.pl._models()
+    try:
+        eff = models.effective_gen(prepare, store.crop_gen_entries(root).get(crop["id"]))
+        x0, y0, x1, y1 = crop["rect"]
+        return {"is_full": True, **models.full_request(eff["model"], x1 - x0, y1 - y0, prepare["size_rule"], eff["opts"],
+                                                       gpt_size=store.gpt_output_size)}
+    except (ValueError, OSError, KeyError):
+        return {"is_full": True}  # 생성 설정을 읽지 못함 — 크기 정보 없이
+
+
 def _read_link(root, crop_id):
     """레퍼런스 연결 파일(refs.json)에서 이 크롭의 연결만 뽑은 글. 다른 크롭의 연결 편집은 넣지 않는다 — 넣으면 남의 편집 때문에
     이 크롭에서 쓰던 글·AI 작성 결과가 낡은 판으로 버려진다. 파일이 없는 것과 이 크롭의 연결이 없는 것은 같은 값이다(다른 크롭의
@@ -101,9 +117,11 @@ def spec_view(root: str, crop_id: str) -> dict:
         model, spec, roles, rendered = _inputs(root, m, crop, ov)
         project = dprompt.load_style_project(root, vlm)
         seen = _token(vlm, root, crop_id, roles, crop=crop)
-    v2 = dprompt.v2_of(ov)
+        full = full_fields(root, m, crop)
+    # 전체 화면 크롭(D762)은 _v2 가 없어도 기본 지시로 본다 — 늘 본문 경로(템플릿 상태가 없다)
+    v2 = dprompt.v2_effective(dprompt.v2_of(ov), bool(full))
     style = dprompt.v2_effective_style(project, spec, v2)
-    state = dprompt.v2_state(v2, model, roles, len(rendered["images"]), style_note=style)
+    state = dprompt.v2_state(v2, model, roles, len(rendered["images"]), style_note=style, is_full=bool(full))
     send_all = crop.get("refs_send_all") is True
     if send_all:
         problem = dprompt.send_all_problem(p for t in spec["targets"] for p in t["refs"])
@@ -114,7 +132,7 @@ def spec_view(root: str, crop_id: str) -> dict:
         prompt = dprompt.apply_role_legend(rendered, spec.get("ref_roles"), spec=spec)["prompt"]
     elif state["state"] == "body":
         try:
-            prompt = dprompt.render_body(spec, state["body"])["prompt"]
+            prompt = dprompt.render_body(spec, state["body"], template=dprompt.body_template(v2, bool(full)))["prompt"]
         except ValueError as exc:
             state.update(state="blocked", why=str(exc))
     images = []
@@ -127,7 +145,7 @@ def spec_view(root: str, crop_id: str) -> dict:
             "v2": None if v2 and "invalid" in v2 else v2, "images": images,
             "state": state["state"], "why": state["why"], "prompt_en": "" if state["state"] == "blocked" else prompt,
             "input_hash": state["input_hash"], "model": model, **({"send_all": True} if send_all else {}),
-            **({"project_style": style} if style else {})}
+            **({"project_style": style} if style else {}), **full}
 
 
 def _validate(data):
@@ -150,14 +168,14 @@ def _validate(data):
         raise board._Reject(400, "raw_prompt_override는 문자열 또는 null이어야 합니다")
 
 
-def _manual_prompt(raw, v2, model, roles, image_count):
+def _manual_prompt(raw, v2, model, roles, image_count, is_full=False):
     if raw is None or not raw.strip():
         return None
     problem = dprompt.body_problem(raw, image_count)
     if problem:
         raise board._Reject(400, problem)
     body = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
-    fingerprint = dprompt.v2_input_hash(v2, model, roles, manual=True)
+    fingerprint = dprompt.v2_input_hash(v2, model, roles, manual=True, is_full=is_full)
     prompt = {"source": "manual", "body_en": body, "summary_ko": "", "input_hash": fingerprint}
     previous = v2.get("prompt") or {}
     if all(previous.get(k) == v for k, v in prompt.items()) and previous.get("written_at"):
@@ -165,7 +183,9 @@ def _manual_prompt(raw, v2, model, roles, image_count):
     return {**prompt, "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
 
-def _save(root, data):
+def _save(root, data, *, full_edit=False):
+    """full_edit = 기능 플래그 v2_full_edit(D778): 꺼져 있으면 목적을 extract_solo 로 「새로 바꾸는」 저장만 400 — 이미 그 목적인 크롭의
+    지시문·AI 자동·직접 입력은 그대로 저장한다."""
     vlm = board._vlm()
     crop_id = data["crop_id"]
 
@@ -178,11 +198,15 @@ def _save(root, data):
         model, _, roles, rendered = _inputs(root, m, crop, cur)
         if _token(vlm, root, crop_id, roles, crop=crop) != data["seen"]:
             raise vlm.SpecConflict("스펙이나 레퍼런스 연결이 다른 곳에서 바뀌었습니다 — 다시 읽기")
+        if (data.get("purpose") == dprompt.SOLO_PURPOSE and not full_edit
+                and (dprompt.v2_of(cur) or {}).get("purpose") != dprompt.SOLO_PURPOSE):
+            raise board._Reject(400, "단독 인물 추출 기능이 꺼져 있어 이 목적으로 바꿀 수 없습니다")
         fields = {key: data[key] for key in _FIELDS if key in data}
         new = dprompt.v2_update(cur, **fields) if fields else cur
         if "raw_prompt_override" in data:
             v2 = dprompt.v2_of(new) or {}
-            prompt = _manual_prompt(data["raw_prompt_override"], v2, model, roles, len(rendered["images"]))
+            prompt = _manual_prompt(data["raw_prompt_override"], v2, model, roles, len(rendered["images"]),
+                                    crop.get("is_full") is True)
             new = dprompt.v2_update(new, prompt=prompt)
         return vlm.MergeResult(new, new != cur, [], False, False, [])
 
@@ -209,7 +233,7 @@ def routes() -> tuple:
         data = await board._body(request)
         _validate(data)
         root = await asyncio.to_thread(board._root_param, data["root"])
-        return board._json(await asyncio.to_thread(_save, root, data))
+        return board._json(await asyncio.to_thread(_save, root, data, full_edit=board._full_edit_enabled(request)))
 
     path = board.API + "/spec"
     return (("GET", path, get), ("POST", path, post))

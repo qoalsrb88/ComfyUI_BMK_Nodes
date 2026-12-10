@@ -663,6 +663,24 @@ def _band(bad, from_end, axis):
     return run
 
 
+def gates_full(base, cand, reg, *, band_px=2, rows=512):
+    """전체 화면 크롭의 게이트(Wave 2 묶음 2-A D759) — gates(base, cand, 전부 1 인 마스크, reg) 와 같은 값이다. 마스크 밖이 없어
+    outside_mad·outside_frac_gt24 는 0 이고 검은 띠만 본다. 24–30MP 그림의 float 사본·차이 배열을 만들지 않게 줄 묶음으로 나눠 센다."""
+    base, cand = np.asarray(base), np.asarray(cand)
+    _same_size(base, cand)
+    bad = np.empty(base.shape[:2], bool)
+    for y in range(0, base.shape[0], rows):
+        b, valid = _split(base[y:y + rows], "base")
+        c, _ = _split(cand[y:y + rows], "cand")
+        v = np.ones(b.shape[:2], bool) if valid is None else valid
+        bad[y:y + rows] = (c.max(-1) < 8 / 255.0) & ~((b.max(-1) < 8 / 255.0) & v)
+    edges = {"top": _band(bad, False, 0), "bottom": _band(bad, True, 0),
+             "left": _band(bad, False, 1), "right": _band(bad, True, 1)}
+    black = max(edges.values()) >= band_px
+    return {"outside_mad": 0.0, "outside_frac_gt24": 0.0, "black_band": bool(black), "black_edges": edges,
+            "reframed": bool(reg.get("applied")) if reg else False, "fails": ["black_band"] if black else []}
+
+
 def gates(base, cand, mask, reg, *, mad_fail=16.0, frac24_fail=0.4, band_px=2):
     """무료 하드 게이트. cand 는 합성될 상태(정합 적용 후), mask 는 최종 마스크(1 = 후보 보임).
 

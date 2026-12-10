@@ -675,9 +675,15 @@ def _gen_frame(root: str, m: dict, crop: dict, cand: dict) -> tuple[list[int], s
 # ══════════════════════════════════════════════════════════════════════
 # 분석 (Analyze 노드와 Compose/Export 의 누락분 보충이 공유)
 # ══════════════════════════════════════════════════════════════════════
-def _params_hash(cand: dict, frame: tuple, prm: dict) -> str:
+def _full_frame(crop: dict | None, rect) -> bool:
+    """분석 기준 rect 가 전체 화면 크롭(Wave 2 묶음 2-A — Import 가 매니페스트 크롭에 is_full 을 남김)의 지금 rect 인가."""
+    return crop is not None and crop.get("is_full") is True and list(rect) == list(crop["rect"])
+
+
+def _params_hash(cand: dict, frame: tuple, prm: dict, crop: dict | None = None) -> str:
     """분석이 실제로 읽는 것: 후보·분석 기준(_gen_frame 의 소스·rect·유효 영역), 분석 대상 여부(quad 가 rect 를 덮는지),
-    손 마스크(픽셀·위치·배경), 설정."""
+    손 마스크(픽셀·위치·배경), 설정. 전체 화면 크롭의 기준(D759)과 단독 인물 추출 후보(D779)는 분석 방식이 달라 재료 한 칸이 더 든다 —
+    그 밖의 후보의 해시는 그대로다."""
     rect, src, valid = frame
     hm = cand.get("hand_mask") or {}
     payload = {"v": _ANALYSIS_VERSION, "cand": cand["file"], "src": src, "rect": rect,
@@ -685,6 +691,10 @@ def _params_hash(cand: dict, frame: tuple, prm: dict) -> str:
                "hand": [hm.get("file"), hm.get("rect"), int(hm.get("bg", 0))] if hm else None, "prm": prm}
     if valid is not None:  # Run canvas 로 분석할 때만 — 지금 크롭 소스로 분석하는 항목의 해시는 그대로
         payload["valid"] = valid
+    if _full_frame(crop, rect):
+        payload["is_full"] = True
+    if store.cand_solo(cand):
+        payload["body_template"] = store.SOLO_TEMPLATE
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
 
@@ -725,8 +735,12 @@ def _derived_prefix(key: str, ph: str) -> str:
 
 def _analyze_one(root: str, crop: dict, cand: dict, prm: dict, ph: str, frame: tuple) -> dict:
     """후보 1개 분석 → analysis 항목(JSON 기본형). frame = _gen_frame(자동 마스크·정합은 그 rect 의 로컬 좌표, 항목의
-    rect 로 남김). 산출 파일은 derived/<key>_<phash6>_* (내용 주소)."""
+    rect 로 남김). 산출 파일은 derived/<key>_<phash6>_* (내용 주소).
+    전체 화면 크롭의 기준(D759): 정합만 하고 자동 마스크·톤 보정을 건너뛴다 — 항목에 full_canvas true · automask null · tone off
+    (전체를 고치는 결과라 「바뀐 곳」 마스크·「안 바뀐 곳」 톤 기준이 뜻이 없다). 단독 인물 추출 후보(D779): 톤 보정만 건너뛴다
+    (배경을 지운 그림의 색 차이는 톤 어긋남이 아니다)."""
     rect, src, valid = frame
+    whole, solo = _full_frame(crop, rect), store.cand_solo(cand)
     head = {"params_hash": ph, "params": dict(prm), "crop_id": crop["id"], "tid": cand["tid"]}
     if not _analyzable(cand, rect):
         return dict(head, skipped="quad 가 크롭과 맞지 않는 부분 패치(IoU < 0.5) - 수확한 quad·마스크 그대로 사용")
@@ -749,12 +763,12 @@ def _analyze_one(root: str, crop: dict, cand: dict, prm: dict, ph: str, frame: t
     reg = an.register(base, G, mode=prm["register"], exclude_mask=hand)
     Ga = an.warp_affine(G, reg["matrix"]) if reg["applied"] else G
     roi = _hand_roi(hand) if prm["roi_prior"] == "hand_bbox" else None
-    am = an.auto_mask(base, Ga, dE=float(prm["dE"]), grow=int(prm["grow"]), feather_sigma=float(prm["feather_sigma"]),
-                      roi=roi, align=False)
+    am = None if whole else an.auto_mask(base, Ga, dE=float(prm["dE"]), grow=int(prm["grow"]),
+                                        feather_sigma=float(prm["feather_sigma"]), roi=roi, align=False)
     pre = _derived_prefix(cand["key"], ph)
-    tone = {"mode": prm["tone"], "delta": None}
+    tone = {"mode": "off" if whole or solo else prm["tone"], "delta": None}
     delta = None
-    if prm["tone"] != "off":
+    if tone["mode"] != "off":
         excl = am["mask"] > 0.01
         if hand is not None:
             excl |= hand >= 0.01
@@ -768,12 +782,15 @@ def _analyze_one(root: str, crop: dict, cand: dict, prm: dict, ph: str, frame: t
                 delta = np.broadcast_to(g, (h, w, 3)).astype(np.float32)
             tone["delta"], tone["size"] = _save_delta(root, delta, int(prm["tone_sigma"]), pre + "tone_")
     Gt = an.apply_delta(Ga, delta) if delta is not None else Ga
-    gates = an.gates(base, Gt, am["mask"], reg)
-    am_rel = store.save_png_ca(root, "derived", am["mask"], prefix=pre + "am_")
-
-    # 접촉시트 칸: 크롭 소스 | 정렬·톤 보정 후보 | 자동 마스크 오버레이(빨강) [+ 손 마스크 외곽 초록]
-    mk = am["mask"][..., None]
-    ov = (Gt.astype(np.float32) * (1 - 0.45 * mk) + np.float32([255, 40, 40]) * 0.45 * mk)
+    if whole:
+        gates, am_rel = an.gates_full(base, Gt, reg), None
+        ov = Gt.copy() if hand is not None else Gt  # 오버레이할 자동 마스크가 없다 — 큰 그림의 float 사본도 만들지 않는다
+    else:
+        gates = an.gates(base, Gt, am["mask"], reg)
+        am_rel = store.save_png_ca(root, "derived", am["mask"], prefix=pre + "am_")
+        # 접촉시트 칸: 크롭 소스 | 정렬·톤 보정 후보 | 자동 마스크 오버레이(빨강) [+ 손 마스크 외곽 초록]
+        mk = am["mask"][..., None]
+        ov = (Gt.astype(np.float32) * (1 - 0.45 * mk) + np.float32([255, 40, 40]) * 0.45 * mk)
     if hand is not None:
         edge = cv2.morphologyEx((hand >= 0.5).astype(np.uint8), cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0
         ov[edge] = (40, 255, 80)
@@ -789,6 +806,12 @@ def _analyze_one(root: str, crop: dict, cand: dict, prm: dict, ph: str, frame: t
 
     reg_out = {k: reg[k] for k in ("matrix", "applied", "kind", "dx", "dy", "sx", "sy", "rot_deg", "shear",
                                    "med_before", "med_after", "improve", "disp", "masked")}
+    if whole:
+        return _plain({
+            **head, "rect": rect, "reg": reg_out, "quad_reg": an.quad_from_matrix(reg["matrix"], rect),
+            "tone": tone, "automask": None, "components": [], "mask_area": float(w * h), "gates": gates, "thumb": thumb_rel,
+            "full_canvas": True,
+        })
     return _plain({
         **head, "rect": rect, "reg": reg_out, "quad_reg": an.quad_from_matrix(reg["matrix"], rect),
         "tone": tone, "automask": am_rel, "components": am["components"][:16],
@@ -829,7 +852,7 @@ def _ensure_analysis(root: str, m: dict, cands: list[dict], prm: dict | None = N
             warns.append(f"{c['key']}: 크롭 {c['crop_id']} 없음 → 분석 건너뜀")
         else:
             frame = _gen_frame(root, m, crop, c)
-            ph = _params_hash(c, frame, use)
+            ph = _params_hash(c, frame, use, crop)
             per = m["analysis"].get(c["key"])
             if not per or "params_hash" in per:  # 없음 / dp-an/1 의 평평한 항목(설정이 하나뿐이던 모양)
                 per = m["analysis"][c["key"]] = {}
@@ -864,9 +887,11 @@ def _auto_mask_dict(root: str, entry: dict | None, crop: dict) -> dict | None:
     return {"arr": _load_l(root, entry["automask"]), "left": x0, "top": y0, "bg": 0}
 
 
-def _final_mask(root: str, cand: dict, entry: dict | None, crop: dict, mask_source: str) -> tuple[dict | None, str]:
-    """편집 전(기준) 최종 마스크. 고르는 규칙은 dmask.base_source 하나(S4 편집의 기준 지문과 같게)."""
-    src, _file = dmask.base_source(cand, entry, mask_source)
+def _final_mask(root: str, cand: dict, entry: dict | None, crop: dict, mask_source: str, *,
+                no_auto: bool = False) -> tuple[dict | None, str]:
+    """편집 전(기준) 최종 마스크. 고르는 규칙은 dmask.base_source 하나(S4 편집의 기준 지문과 같게).
+    no_auto = store.solo_cutout(단독 인물 추출 ★ + 배경 제거 — 자동 마스크를 쓰지 않는다, D779)."""
+    src, _file = dmask.base_source(cand, entry, mask_source, no_auto=no_auto)
     if src == "hand":
         return _hand_mask(root, cand), "hand"
     if src == "auto":
@@ -919,7 +944,8 @@ def _plan(root: str, m: dict, entries: dict, mask_source: str, use_registration:
         if not c.get("picked") and not alternates:
             continue
         entry = entries.get(c["key"])
-        mask, msrc = _final_mask(root, c, entry, crop, mask_source)
+        no_auto = store.solo_cutout(m, c, root)
+        mask, msrc = _final_mask(root, c, entry, crop, mask_source, no_auto=no_auto)
         base_mask, base_msrc, mask_edit = mask, msrc, None
         key = c["key"]
         fx = store.mask_stack_applied(m, key) if c.get("picked") else None
@@ -934,7 +960,8 @@ def _plan(root: str, m: dict, entries: dict, mask_source: str, use_registration:
                 warns.append(f"{c['key']} ({crop['name']}): {why}")
             else:
                 mask, msrc, mask_edit = em, "edit", rec["file"]
-        if mask_source != "hand" and msrc == "none":
+        # 전체 화면 크롭(D759)과 배경 제거한 단독 인물 추출 ★(D779)은 마스크 없이 전체가 보이는 것이 정상 — 경고하지 않는다
+        if mask_source != "hand" and msrc == "none" and not (no_auto or crop.get("is_full") is True):
             warns.append(f"{c['key']} ({crop['name']}): 손 마스크도 자동 마스크도 없음"
                          + (" (만들 때의 크롭 소스를 찾지 못함)" if (entry or {}).get("no_source") else "")
                          + " → 마스크 없이(SO 전체 보임)")
@@ -957,12 +984,12 @@ def _plan(root: str, m: dict, entries: dict, mask_source: str, use_registration:
         if mask_edit is not None:
             merged = dmask.expand_edit_mask(mask, base_mask, rect)
             mask_merged, mask = merged is not mask, merged
-            if entry is not None and dmask.base_fp(c, entry, mask_source)["ph"] != rec["base"]["ph"]:
+            if entry is not None and dmask.base_fp(c, entry, mask_source, no_auto=no_auto)["ph"] != rec["base"]["ph"]:
                 warns.append(f"{c['key']} ({crop['name']}): 마스크 편집 기준 바뀜(분석 항목) → 편집 그대로 씀"
                              " — 어긋났으면 마스크 편집 [기준으로 다시 시작]")
         # Export 의 출력 마스크는 별도여도 쌓는 순서의 넓이는 Compose 기준(편집 전)으로 잰다.
         area_mask = base_mask if area_mask_source is None or area_mask_source == mask_source else _final_mask(
-            root, c, entry, crop, area_mask_source)[0]
+            root, c, entry, crop, area_mask_source, no_auto=no_auto)[0]
         reg_m = _mask_region(area_mask, *bb)
         area = float(reg_m.sum()) if reg_m is not None else float((bb[2] - bb[0]) * (bb[3] - bb[1]))
         z = c.get("z")
@@ -1195,6 +1222,25 @@ _SAME_RECT = "다른 크롭과 rect 가 같음(타깃을 한 크롭의 '| A: …
 _SAME_NAME = "같은 이름의 크롭이 여러 개(ID 에 -2.. 접미, 폴더 후보·mapping_json 은 ID 로 지정)"
 _LAYOUT_WARN = "레이아웃: "  # 레이아웃 모드에서 크롭 정의(layout.json)에서 나온 경고 머리 — 소스 경고와 가른다
 _SNAPSHOT_KEYS = ("psd", "fingerprint", "crop_group", "crop_pixels_group")  # 스냅숏을 믿는 조건 = 지금 Import 설정과 같음
+
+
+def _layout_sources(need: list, full_ids: set, base_rgb, make) -> list[dict]:
+    """레이아웃 Import 의 need 행(크롭 정의가 r[0], 찾을 이름이 r[2])마다 크롭 소스. 전체 화면 크롭(Wave 2 묶음 2-A D757)은 베이스 전체에
+    알파 255 — 작업 영역(work_rect) 절단과 같은 이름의 사전 편집 그룹 합성을 하지 않는다(늘 원화 전체가 입력). 나머지는 make(행 목록)."""
+    plain = [r for r in need if r[0]["id"] not in full_ids]
+    made = iter(make([{"name": r[2], "rect": r[0]["rect"]} for r in plain]) if plain else [])
+    full = None
+    out = []
+    for r in need:
+        if r[0]["id"] in full_ids:
+            if full is None:
+                rgb = np.ascontiguousarray(base_rgb()[..., :3])
+                full = {"rgba": np.dstack([rgb, np.full(rgb.shape[:2], 255, np.uint8)]), "kind": "full_canvas", "warnings": [],
+                        "alpha_frac": 0.0}
+            out.append(full)
+        else:
+            out.append(next(made))
+    return out
 
 
 def _source_warnings(s: dict) -> list[str]:
@@ -1478,11 +1524,13 @@ class BMKDesignPatchImportPSD:
         sig = store.layout_sig(lay)
         same_psd = (all(src.get(k) == v for k, v in heavy.items()) and bool(m["base"])
                     and os.path.isfile(_abs(root, m["base"])))
+        full_ids = {lc["id"] for lc in lay["crops"] if store.crop_is_full(lc, lay["canvas"])}  # 전체 화면 크롭(D756)
         rows = []  # (레이아웃 크롭, 파싱, 사전 편집에서 찾을 이름, 이번 실행 전 매니페스트 크롭, 소스를 그대로 씀)
         for lc in lay["crops"]:
             pname = lc.get("psd_name") or lc["name"]
             o = old.get(lc["id"])
             keep = (same_psd and o is not None and o["rect"] == lc["rect"] and o.get("psd_name", o["name"]) == pname
+                    and (o.get("is_full") is True) == (lc["id"] in full_ids)
                     and os.path.isfile(_abs(root, o["source"])))
             rows.append((lc, store.layout_parsed(lc), pname, o, keep))
         n_changed = len(old.keys() - {lc["id"] for lc in lay["crops"]}) + sum(
@@ -1496,7 +1544,8 @@ class BMKDesignPatchImportPSD:
         pixel_nodes = snap["pixel_nodes"] if snap else []
         # 이관 기준점이 이 PSD 가 아님(PSD 모드 Import 중 '편집 시작'·낡은 기준점)인데 믿을 스냅숏이 없음 → 한 번 열어 갈라짐을 본다
         unseen = snap is None and (lay["psd"].get("path"), lay["psd"].get("fingerprint")) != (heavy["psd"], heavy["fingerprint"])
-        opened = not same_psd or unseen or (bool(need) and (snap is None or any(r[2] in pixel_nodes for r in need)))
+        need_psd = [r for r in need if r[0]["id"] not in full_ids]  # 전체 화면 크롭의 소스는 PSD 를 읽지 않는다(베이스 그대로)
+        opened = not same_psd or unseen or (bool(need_psd) and (snap is None or any(r[2] in pixel_nodes for r in need_psd)))
         psd = dpsd.open_psd(psd_path) if opened else None
         canvas = list(psd.size) if opened else m["canvas"]
         if lay["canvas"] != canvas:
@@ -1517,8 +1566,8 @@ class BMKDesignPatchImportPSD:
                 snap = _write_psd_snapshot(root, heavy, _psd_rects(psd, heavy["crop_group"]), pixel_nodes)
             except ValueError as e:  # 크롭 정의에 더는 쓰지 않는 그룹 — 갈라짐만 못 본다. 옛 스냅숏은 그대로(지문이 다르면 믿지 않음)
                 snap, drift = None, f"갈라짐 확인 못 함(크롭 영역 그룹): {e}"
-            srcs = dpsd.crop_sources(psd, [{"name": r[2], "rect": r[0]["rect"]} for r in need], base_rgb,
-                                     heavy["crop_pixels_group"], work_rect=work_rect)
+            srcs = _layout_sources(need, full_ids, lambda: base_rgb, lambda part: dpsd.crop_sources(
+                psd, part, base_rgb, heavy["crop_pixels_group"], work_rect=work_rect))
             pbar.update(1)
             if same_psd:
                 psd_lines = [f"PSD 열기 {time.time() - t0:.1f}s("
@@ -1530,8 +1579,15 @@ class BMKDesignPatchImportPSD:
                 src.update(heavy)
                 psd_lines = _base_lines(binfo, work_rect, time.time() - t0)
         else:
-            srcs = dpsd.base_crop_sources(_load_rgb(root, m["base"]), [{"name": r[2], "rect": r[0]["rect"]} for r in need],
-                                          m["work_rect"]) if need else []
+            loaded: list = []  # 베이스 PNG 는 필요할 때 한 번만 읽는다
+
+            def base_png():
+                if not loaded:
+                    loaded.append(_load_rgb(root, m["base"]))
+                return loaded[0]
+
+            srcs = _layout_sources(need, full_ids, base_png,
+                                   lambda part: dpsd.base_crop_sources(base_png(), part, m["work_rect"])) if need else []
             psd_lines = ["캐시 적중(PSD·그룹 설정·레이아웃 같음, 다시 읽지 않음)" if cached
                          else "PSD 안 엶(지문·그룹 설정 같음" + (" — 바뀐 크롭은 베이스 PNG 에서 자름)" if need else ")")]
         if not cached:
@@ -1562,6 +1618,8 @@ class BMKDesignPatchImportPSD:
                     "rect_source": "layout", "source": source, "source_kind": kind, "alpha_frac": frac,
                     "targets": [], "refs_auto": [], "warnings": [_LAYOUT_WARN + w for w in lw] + sw,  # targets 는 _targets
                 })
+                if lc["id"] in full_ids:
+                    crops[-1]["is_full"] = True
             m["crops"] = _plain(crops)
         src["layout"] = {"rev": lay["rev"], "sig": sig}
         lines = [f"레이아웃 rev {lay['rev']} · 크롭 {len(rows)} · 바뀜 {n_changed}"
@@ -2082,7 +2140,8 @@ class BMKDesignPatchPrepare:
                 eff, gen_error = None, exc
             ov = store.load_spec_override(root, crop["id"])
             spec = dprompt.spec_from_manifest(crop, None, refs_dir, glossary, ov)
-            v2 = dprompt.v2_of(ov)
+            full_crop = crop.get("is_full") is True  # 전체 화면 크롭(D762): _v2 가 없어도 본문 경로(글이 없으면 작업 없음)
+            v2 = dprompt.v2_effective(dprompt.v2_of(ov), full_crop)
             input_roles = dprompt.v2_roles(spec, root) if v2 is not None else None
             input_layout = dprompt.v2_layout(spec) if v2 is not None else None
             if "ref_style" not in ov:
@@ -2180,13 +2239,14 @@ class BMKDesignPatchPrepare:
                 if project_spec is ...:
                     project_spec = dprompt.load_style_project(root, dvlm)
                 style = dprompt.v2_effective_style(project_spec, spec, v2)
-                state = dprompt.v2_state(v2, crop_model, input_roles, len(dprompt.render(spec)["images"]), style_note=style)
+                state = dprompt.v2_state(v2, crop_model, input_roles, len(dprompt.render(spec)["images"]), style_note=style,
+                                         is_full=full_crop)
                 if state["state"] == "body" and dprompt.v2_layout(spec) != input_layout:
                     # 그림 수가 같아도 자리마다 맡은 역할이 달라졌으면(한쪽이 갈라지고 다른 쪽이 합쳐짐) 글의 @imageN 이 다른 그림이다
                     state = {"state": "blocked", "why": dprompt.IMAGES_MOVED}
                 if state["state"] == "body":
                     try:
-                        rendered_body = dprompt.render_body(spec, state["body"])
+                        rendered_body = dprompt.render_body(spec, state["body"], template=dprompt.body_template(v2, full_crop))
                     except ValueError as exc:
                         state = {"state": "blocked", "why": str(exc)}
                 if state["state"] == "blocked":
@@ -2201,7 +2261,7 @@ class BMKDesignPatchPrepare:
                 template = dprompt.TEMPLATE_VERSION
                 chosen = dprompt.select_variants(dprompt.variants(spec), variants)
             else:
-                template = dprompt.BODY_TEMPLATE
+                template = dprompt.body_template(v2, full_crop)
                 chosen = {dprompt.BODY_VARIANT: {**spec, **rendered_body}}
                 body_crops += 1
             crop_jobs, seen_prompts = [], {}
@@ -2653,7 +2713,8 @@ class BMKDesignPatchExportPSD:
         for _p, _t, it in _slices_in_order(plan):
             if it.get("mask_merged"):
                 # 옛 정합으로 이미 창이 어긋난 편집도 새 채움 규칙으로 다시 Export 한다.
-                edits[it["cand"]["key"]].append({"outside_base": dmask.base_fp(it["cand"], it["entry"], mask_source)})
+                edits[it["cand"]["key"]].append({"outside_base": dmask.base_fp(it["cand"], it["entry"], mask_source,
+                                                                              no_auto=store.solo_cutout(m, it["cand"], root))})
         # 해시의 하위 폴더 = 이 OS 의 폴더 같음(Windows 는 대소문자 무시 — 외주_A·외주_a 는 같은 폴더라 '변경 없음'), 기록 options 는 입력 그대로
         eh = _export_hash(m, entries, comp, dict(opts, subfolder=os.path.normcase(sub)) if sub else opts, edits, root=root)
         try:

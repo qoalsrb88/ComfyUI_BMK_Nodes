@@ -28,7 +28,8 @@ torch·comfy·vlm·노드 모듈을 import 하지 않는다(store·numpy·PIL �
 - edit_rect(bbox, canvas) -> [x0, y0, x1, y1] | None   bbox = dpsd.quad_bbox(_plan 항목의 실효 quad)
 - edit_mask(root, rec) -> (마스크 dict {"arr", "left", "top", "bg": 0} | None, 경고 | None)   기록 형식 오류·파일 없음·깨진 PNG·크기 다름 =
   None + 경고, 잠김·권한(errno 가 있는 OSError)은 올림
-- check_record(rec) -> rec · validate_png(data, rect=None) -> uint8 HxW(PNG·모드 L·투명 없음·≤ 4096²·rect 가 있으면 그 크기)
+- check_record(rec) -> rec · validate_png(data, rect=None, *, big=False) -> uint8 HxW(PNG·모드 L·투명 없음·≤ save_limit(big) —
+  일반 크롭 4096² · 전체 화면 크롭의 후보 32,000,000 화소·rect 가 있으면 그 크기)
 - save_edit(root, key, data, *, seen, rect, base, ops, placed=None) -> (rec, rev)   이전 판은 hist 앞에(20 넘으면 버림). placed(m) = 잠근
   매니페스트로 다시 계산한 지금 편집 창 — rect 와 다르면 MaskConflict("rect_changed", rect=지금 창)(창을 고른 뒤 Analyze 가 정합을 바꾼 경합)
 - undo_edit(root, key, *, seen) -> (rec | None, rev)   hist 첫 판으로, hist 가 비면 기록 지움(= 기준). 기록이 없으면 그대로
@@ -60,7 +61,8 @@ except ImportError:  # 단독 실행/테스트
 MASKS_DIR = "masks"
 HIST_KEEP = 20
 OPS_MAX = 200
-MAX_PIXELS = 4096 * 4096
+MAX_PIXELS = store.MASK_MAX_PIXELS          # 편집 창을 읽고 합성하는 한도(전체 화면 크롭까지 — D760)
+SAVE_MAX_PIXELS = store.MASK_SAVE_PIXELS    # 일반 크롭의 편집 창을 새로 저장하는 한도(4096²). 더 큰 창은 전체 화면 크롭만 저장한다
 BASE_SRCS = ("auto", "hand", "none")
 MASK_SOURCES = ("auto", "hand", "hand_else_auto")  # 노드 _MASK_SOURCES(노드를 import 하지 않아 복사 — mask_node_unit 이 대조)
 _REC_KEYS = ("file", "rect", "base", "ops", "at", "hist")
@@ -96,20 +98,21 @@ def edit_record(m: dict, key: str) -> dict | None:
     return edits.get(key) if isinstance(edits, dict) else None
 
 
-def base_source(cand: dict, entry: dict | None, mask_source: str) -> tuple[str, str | None]:
-    """hand = 손 마스크(없으면 none), hand_else_auto = 손 마스크가 있으면 손, 아니면 자동, auto = 자동, 자동이 없으면 손(없으면 none)."""
+def base_source(cand: dict, entry: dict | None, mask_source: str, *, no_auto: bool = False) -> tuple[str, str | None]:
+    """hand = 손 마스크(없으면 none), hand_else_auto = 손 마스크가 있으면 손, 아니면 자동, auto = 자동, 자동이 없으면 손(없으면 none).
+    no_auto = 자동 마스크를 쓰지 않는 후보(store.solo_cutout — 단독 인물 추출 ★ 에 배경 제거가 켜짐): 자동 자리에 손(없으면 none)."""
     hm = cand.get("hand_mask")
     hand = ("hand", hm["file"]) if hm else ("none", None)
     if mask_source == "hand" or (mask_source == "hand_else_auto" and hm):
         return hand
-    if entry and not entry.get("skipped") and entry.get("automask"):
+    if not no_auto and entry and not entry.get("skipped") and entry.get("automask"):
         return "auto", entry["automask"]
     return hand
 
 
-def base_fp(cand: dict, entry: dict | None, mask_source: str) -> dict:
+def base_fp(cand: dict, entry: dict | None, mask_source: str, *, no_auto: bool = False) -> dict:
     """기준 지문. 정합·톤이 바뀌면 자동 마스크 파일(내용 주소)과 ph 가 함께 바뀐다. 분석 항목이 없으면 ph null."""
-    src, file = base_source(cand, entry, mask_source)
+    src, file = base_source(cand, entry, mask_source, no_auto=no_auto)
     return {"src": src, "file": file, "ph": entry.get("params_hash") if entry else None, "ms": mask_source}
 
 
@@ -177,7 +180,17 @@ def expand_edit_mask(edit: dict, base: dict | None, rect: list[int] | None) -> d
 def apply_stack(mask: dict | None, rect: list[int], effect: dict) -> dict:
     """편집 창의 기준·붓 마스크에 4면 페이드, 전체 페더, 불투명도를 차례로 적용한다."""
     x0, y0, x1, y1 = rect
-    values = np.full((y1 - y0, x1 - x0), 255 if mask is None else mask["bg"], np.float64)
+    edge = effect.get("edge")
+    if mask is None and not (edge and (edge["feather"] > 0 or any(edge["fade"].values()))):
+        # 기준 마스크가 없고 경계 효과도 없으면(불투명도만) 전체가 같은 값이다 — 아래 계산과 같은 순서로 한 값만 구한다(D760).
+        value = np.float64(255.0) / 255.0
+        if "opacity" in effect:
+            value = value * (effect["opacity"] / 100.0)
+        value = np.floor(min(max(value, 0.0), 1.0) * 255.0 + 0.5)
+        return {"arr": np.full((y1 - y0, x1 - x0), int(value), np.uint8), "left": x0, "top": y0, "bg": 0}
+    # 4096² 를 넘는 창(전체 화면 크롭)은 float32 로 — 그 이하는 지금까지의 float64 계산 그대로(결과 비트가 같다).
+    dtype = np.float32 if (y1 - y0) * (x1 - x0) > store.MASK_SAVE_PIXELS else np.float64
+    values = np.full((y1 - y0, x1 - x0), 255 if mask is None else mask["bg"], dtype)
     if mask is not None:
         left, top = mask["left"], mask["top"]
         arr = mask["arr"]
@@ -187,7 +200,6 @@ def apply_stack(mask: dict | None, rect: list[int], effect: dict) -> dict:
             values[b - y0:d - y0, a - x0:c - x0] = arr[b - top:d - top, a - left:c - left]
     values /= 255.0
 
-    edge = effect.get("edge")
     if edge:
         # 각 뷰의 첫 줄이 해당 변이다. 폭 안쪽 띠만 곱하면 나머지 픽셀의 배수는 1이다.
         for side, inward in (("top", values), ("bottom", values[::-1]), ("left", values.T), ("right", values.T[::-1])):
@@ -224,7 +236,7 @@ def _check_rect(v, what: str = "rect") -> None:
         raise ValueError(f"{what} 는 정수 4개 [x0, y0, x1, y1] 여야 합니다: {v!r}")
     x0, y0, x1, y1 = v
     if x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0 or (x1 - x0) * (y1 - y0) > MAX_PIXELS:
-        raise ValueError(f"{what} 가 잘못되었습니다(음수·빈 창·4096² 초과): {v!r}")
+        raise ValueError(f"{what} 가 잘못되었습니다(음수·빈 창·{MAX_PIXELS:,} 화소 초과): {v!r}")
 
 
 def _check_base(b, what: str = "base") -> None:
@@ -263,8 +275,18 @@ def check_record(rec) -> dict:
     return rec
 
 
-def validate_png(data, rect=None) -> np.ndarray:
-    """올린 편집 래스터 → uint8 HxW. rect 가 있으면 크기 = 그 창이어야 한다."""
+def save_limit(big: bool = False) -> int:
+    """편집 창을 새로 저장할 수 있는 화소 상한 — 전체 화면 크롭(big)은 MAX_PIXELS, 그 밖은 SAVE_MAX_PIXELS(4096²)."""
+    return MAX_PIXELS if big else SAVE_MAX_PIXELS
+
+
+def limit_text(big: bool = False) -> str:
+    """save_limit 의 안내 문구 조각 — 「4096² 픽셀」 · 「32,000,000 픽셀」."""
+    return f"{MAX_PIXELS:,} 픽셀" if big else "4096² 픽셀"
+
+
+def validate_png(data, rect=None, *, big: bool = False) -> np.ndarray:
+    """올린 편집 래스터 → uint8 HxW. rect 가 있으면 크기 = 그 창이어야 한다. big = 전체 화면 크롭의 저장(상한 MAX_PIXELS)."""
     if not isinstance(data, (bytes, bytearray)) or bytes(data[:8]) != _PNG_SIG:
         raise ValueError("마스크 본문이 PNG 가 아닙니다")
     try:
@@ -272,8 +294,8 @@ def validate_png(data, rect=None) -> np.ndarray:
             w, h = im.size
             if im.format != "PNG" or im.mode != "L" or "transparency" in im.info:
                 raise ValueError(f"마스크 PNG 는 8비트 회색조(L, 투명 없음)여야 합니다: {im.mode}")
-            if w * h > MAX_PIXELS:
-                raise ValueError(f"마스크 PNG 가 너무 큽니다: {w}x{h} (최대 4096² 픽셀)")
+            if w * h > save_limit(big):
+                raise ValueError(f"마스크 PNG 가 너무 큽니다: {w}x{h} (최대 {limit_text(big)})")
             if rect is not None and (w, h) != (rect[2] - rect[0], rect[3] - rect[1]):
                 raise ValueError(f"마스크 크기 {w}x{h} ≠ 편집 창 {rect[2] - rect[0]}x{rect[3] - rect[1]}")
             arr = np.asarray(im)
@@ -504,14 +526,18 @@ def _expect(m: dict, key: str, seen) -> dict | None:
 
 
 def save_edit(root: str, key: str, data, *, seen: str, rect: list[int], base: dict, ops: str,
-              placed: Callable[[dict], list[int] | None] | None = None, preserve_mask: dict | None = None) -> tuple[dict, int]:
-    """placed(m) = 잠근 매니페스트로 다시 계산한 지금 편집 창 — rect 와 다르면 409 rect_changed {rect}(창을 고른 뒤 잠그기 전에 Analyze 가 정합을
+              placed: Callable[[dict], list[int] | None] | None = None, preserve_mask: dict | None = None,
+              big: bool = False) -> tuple[dict, int]:
+    """big = 전체 화면 크롭의 ★(D760): 4096² 를 넘는 창도 MAX_PIXELS 까지 저장한다 — 그 밖의 후보는 4096² 까지.
+    placed(m) = 잠근 매니페스트로 다시 계산한 지금 편집 창 — rect 와 다르면 409 rect_changed {rect}(창을 고른 뒤 잠그기 전에 Analyze 가 정합을
     바꾼 경우 옛 좌표로 저장하지 않게). preserve_mask = 현재 계획의 합친 마스크. 기록 창이 저장 창 밖에 남으면 그 편집을 보존하되
-    합집합이 MAX_PIXELS를 넘으면 저장 창만 쓴다. placed 검사는 합집합이 아닌 세션 rect 기준이다."""
+    합집합이 저장 상한(save_limit)을 넘으면 저장 창만 쓴다. placed 검사는 합집합이 아닌 세션 rect 기준이다."""
     _check_rect(rect)
+    if (rect[2] - rect[0]) * (rect[3] - rect[1]) > save_limit(big):
+        raise ValueError(f"편집 창 {rect[2] - rect[0]}x{rect[3] - rect[1]} 가 {limit_text(big)}을 넘어 저장할 수 없습니다")
     _check_base(base)
     _check_ops(ops)
-    arr = validate_png(data, rect)
+    arr = validate_png(data, rect, big=big)
 
     def mutate(m):
         if star_cand(m, key) is None:
@@ -538,7 +564,7 @@ def save_edit(root: str, key: str, data, *, seen: str, rect: list[int], base: di
             if old and not contains_rect(rect, old["rect"]):
                 r = old["rect"]
                 union = [min(r[0], rect[0]), min(r[1], rect[1]), max(r[2], rect[2]), max(r[3], rect[3])]
-                if (union[2] - union[0]) * (union[3] - union[1]) <= MAX_PIXELS:
+                if (union[2] - union[0]) * (union[3] - union[1]) <= save_limit(big):
                     arr = expand_edit_mask({"arr": arr, "left": rect[0], "top": rect[1], "bg": 0}, preserve_mask, union)["arr"]
                     saved_rect = union
         rel = store.save_png_ca(root, MASKS_DIR, arr, prefix=re.sub(r"[^A-Za-z0-9_\-]", "", key)[:10] + "_e_")

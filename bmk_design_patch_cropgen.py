@@ -141,7 +141,8 @@ def _prompt_stale(root, refs_dir, glossary, prompt_input, model):
         spec = dprompt.spec_from_manifest(crop, None, refs_dir, glossary, ov)
         roles = dprompt.v2_roles(spec, root)
         style = dprompt.v2_effective_style(project, spec, v2)
-        return dprompt.v2_state(v2, model, roles, len(dprompt.render(spec)["images"]), style_note=style)["state"] == "blocked"
+        return dprompt.v2_state(v2, model, roles, len(dprompt.render(spec)["images"]), style_note=style,
+                                is_full=crop.get("is_full") is True)["state"] == "blocked"
     except (ValueError, TypeError, AttributeError, KeyError):
         return False  # 손으로 편집한 스펙의 손상은 다른 크롭의 조회를 막지 않는다.
 
@@ -218,7 +219,11 @@ def _request(root_key, model_rows, data=None):
         prepare = settings["prepare"]
         layout = board._layout_or_none(root) or {}
         rects = {c["id"]: c["rect"] for c in layout.get("crops", [])}
+        # 전체 화면 크롭(Wave 2 묶음 2-A D756) — 레이아웃에 있으면 그 값(반영 전 추가도), 없으면 마지막 반영 값
+        full_ids = {c["id"] for c in layout.get("crops", []) if store.crop_is_full(c, layout.get("canvas"))}
         for crop in m["crops"]:
+            if crop["id"] not in rects and crop.get("is_full") is True:
+                full_ids.add(crop["id"])
             rects.setdefault(crop["id"], crop["rect"])
 
         try:
@@ -242,6 +247,14 @@ def _request(root_key, model_rows, data=None):
         row = _crop_row(rect, cid, entries.get(cid), prepare, jobs.get(cid), inputs_applied, rows)
         if row["effective"] is not None and cid in prompts:
             row["prompt_stale"] = _prompt_stale(root, refs_dir, glossary, prompts[cid], row["effective"]["model"])
+        if cid in full_ids:  # 그 줄에만 is_full · 요청 크기 · 저해상도 경고 판정(D758 — 화면은 이 값만 표시한다)
+            row["is_full"] = True
+            if row["effective"] is not None:
+                try:
+                    row.update(models.full_request(row["effective"]["model"], rect[2] - rect[0], rect[3] - rect[1], prepare["size_rule"],
+                                                   row["effective"].get("opts"), gpt_size=store.gpt_output_size))
+                except ValueError:
+                    pass  # 크기를 잴 수 없는 설정 — 크기 정보 없이
         crops.append(row)
     result = {"ok": conflict is None, "seen": rev, "project": project, "crops": crops}
     if conflict is not None:

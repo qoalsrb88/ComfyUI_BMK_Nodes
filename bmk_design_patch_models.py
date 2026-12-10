@@ -376,6 +376,46 @@ def output_size(name: str, w: int, h: int, rule: str = "user_k", opts=None) -> t
     return W, H, info
 
 
+FULL_4K_PIXELS = 8_000_000  # 「4K급」 요청 화소의 하한 — 4K UHD(3840×2160 = 8,294,400 화소)에서 변의 배수 내림만큼의 여유를 둔 값
+
+
+def request_size(name, w: int, h: int, rule: str = "user_k", opts=None, *, gpt_size) -> tuple[int, int, str | None]:
+    """Prepare 가 w×h 크롭에 요청할 출력 크기 (W, H, 문제 | None) — GPT 계열은 gpt_size(w, h, rule)(호출자가 store.gpt_output_size 를
+    넘긴다 — 이 모듈은 store 를 들이지 않는다), 그 밖은 output_size. Prepare 의 크기 계산과 같은 함수·같은 인자다
+    (opts = effective_gen 의 opts)."""
+    if is_forge_only(name):
+        W, H, info = output_size(name, w, h, rule, opts=opts)
+    else:
+        W, H, info = gpt_size(w, h, rule)
+    return W, H, info.get("problem")
+
+
+def full_request(name, w: int, h: int, rule: str = "user_k", opts=None, *, gpt_size) -> dict:
+    """전체 화면 크롭(Wave 2 묶음 2-A D758)의 요청 크기와 저해상도 경고 판정 — 화면은 이 값만 표시한다.
+
+      {"request_size": [W, H], "low_res_warn": bool}(+ "request_problem": 크기 판정의 문제 글 — 있을 때만)
+
+    low_res_warn = 요청 화소가 원화(w×h) 화소의 절반 미만이고, FULL_4K_PIXELS 미만이고, 모델 표(서버 모드의 선택지)에 같은 크롭을 더 큰
+    화소로 요청하는 모델이 있다. 다른 모델의 크기는 그 모델의 기본 옵션으로 잰다(계정에서 그 모델을 쓸 수 있는지는 보지 않는다)."""
+    W, H, problem = request_size(name, w, h, rule, opts, gpt_size=gpt_size)
+    out = {"request_size": [W, H], "low_res_warn": False}
+    if problem:
+        out["request_problem"] = problem
+    pixels = W * H
+    if pixels * 2 < w * h and pixels < FULL_4K_PIXELS:
+        for other in names(True):
+            if other == name:
+                continue
+            try:
+                ow, oh, _ = request_size(other, w, h, rule, job_opts(other), gpt_size=gpt_size)
+            except ValueError:
+                continue
+            if ow * oh > pixels:
+                out["low_res_warn"] = True
+                break
+    return out
+
+
 def size_problem(name, size, opts=None) -> str | None:
     """요청 크기가 그 모델의 창 안인가 → 안내 문구(안이면 None). GPT 계열은 여기서 보지 않는다(None).
     정해진 비율로만 그리는 모델은 예상 크기 표(RATIO_SIZES × 해상도 단계)의 값이어야 한다 — 작업의 opts 를 주면 그 opts 의

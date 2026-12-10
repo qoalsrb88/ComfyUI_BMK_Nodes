@@ -326,7 +326,7 @@ _GRAY = 96                 # 크롭 소스의 투명(캔버스 밖) 부분 바�
 _FILE_DIRS = ("cands", "inputs", "derived", "masks")
 _IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 _MAX_BODY = 16 * 1024
-_MAX_PNG_BODY = 4 * 1024 * 1024  # POST /mask/save 편집 래스터(L PNG — 실데이터 63–83KB)
+_MAX_PNG_BODY = 8 * 1024 * 1024  # POST /mask/save 편집 래스터(L PNG — 실데이터 63–83KB · 전체 화면 크롭의 24–30MP 창까지, D760)
 _MAX_REROLL_COUNT = 4      # 요청 하나에 더할 수 있는 호출 수
 _MAX_CELL_PENDING = 16     # 재굴림 후 셀의 대기 호출 상한(키 반복·버그로 인한 과금 폭주 방지, Run 이 소화하면 다시 가능)
 
@@ -401,12 +401,14 @@ LOCAL_CAPS = {"jobs": False, "export_download": False, "sam3": True, "local_qwen
               "path_input": True, "ps_mask": True, "agent_approve": True, "ui_default": "v1"}
 # UX v2 기능 플래그(V2-A D490). 로컬판은 모두 false — 서버 모드의 GET /env 가 열린 것만 true 로 바꾼다.
 V2_CAPS = ("ui_v2", "v2_spec_edit", "v2_forge_prompt", "v2_auto_prepare", "v2_crop_model", "v2_postprocess", "v2_psd_reimport",
-           "v2_mask_stack", "v2_project_home", "v2_smart_refs")
+           "v2_mask_stack", "v2_project_home", "v2_smart_refs", "v2_full_edit")
 LOCAL_CAPS.update({name: False for name in V2_CAPS})
 MASK_STACK_ENABLED = web.AppKey("bmk_dp_mask_stack", bool)
 DEFAULT_UI = web.AppKey("bmk_dp_default_ui", str)
 PROJECT_HOME_ENABLED = web.AppKey("bmk_dp_project_home", bool)
 SMART_REFS_ENABLED = web.AppKey("bmk_dp_smart_refs", bool)  # Wave 1 묶음 1-A(D712) — 다중 레퍼런스 전송·역할 태그의 쓰기 op 와 GET /refs 의 추가 키
+# Wave 2 묶음 2-A·2-C(D753) — 전체 화면 크롭(is_full) 추가와 목적 extract_solo 로의 전환을 받는다. 저장된 것은 꺼져도 계속 읽고 쓴다
+FULL_EDIT_ENABLED = web.AppKey("bmk_dp_full_edit", bool)
 _SCOPE: contextvars.ContextVar = contextvars.ContextVar("bmk_dp_scope", default=None)
 _ENV_PROVIDER: list = []           # set_env_provider — 서버 모드의 GET /env 본문을 만드는 함수(request → dict)
 _SCOPE_ROOTS: dict = {}            # 정규화한 계정 프로젝트 폴더 → (mtime_ns, {key: root}), 최근 256개
@@ -1358,7 +1360,7 @@ def _automask_local(root: str, entry: dict | None, crop: dict) -> np.ndarray | N
 
 
 def _final_mask_local(root: str, crop: dict, cand: dict, entry: dict | None,
-                      mask_source: str = "hand_else_auto", edit: dict | None = None) -> np.ndarray | None:
+                      mask_source: str = "hand_else_auto", edit: dict | None = None, *, no_auto: bool = False) -> np.ndarray | None:
     """Compose 의 최종 마스크(bmk_design_patch._final_mask 와 같은 규칙): hand = 손 마스크(없으면 None), hand_else_auto = 손 마스크가
     있으면 손, auto·hand_else_auto = 자동 마스크, 자동 마스크가 없으면 손 마스크. None = 마스크 없음(전체 보임).
     edit = S4 마스크 편집 기록 — 쓸 수 있으면 mask_source 와 상관없이 그 래스터(노드 _plan 처럼 기준 대신, 못 읽으면 기준). 노드는 ★ 에만
@@ -1375,7 +1377,7 @@ def _final_mask_local(root: str, crop: dict, cand: dict, entry: dict | None,
                              "bg": int(hm.get("bg", 0))}, *crop["rect"])
     if mask_source == "hand" or (mask_source == "hand_else_auto" and hand is not None):
         return hand
-    auto = _automask_local(root, entry, crop)
+    auto = None if no_auto else _automask_local(root, entry, crop)  # no_auto = store.solo_cutout(자동 마스크를 쓰지 않는 ★)
     return auto if auto is not None else hand
 
 
@@ -1437,7 +1439,8 @@ def _render_context(root, m, crop, cand, entry, placed, size) -> bytes:
     base = _read_rgb(_open_rel(root, m["base"]))
     region = base[ry0:ry1, rx0:rx1].astype(np.float32)
     rgb, cov = placed
-    mask = _final_mask_local(root, crop, cand, entry, _compose_settings(root, m)["mask_source"], _edit_rec(m, cand["key"]))
+    mask = _final_mask_local(root, crop, cand, entry, _compose_settings(root, m)["mask_source"], _edit_rec(m, cand["key"]),
+                             no_auto=store.solo_cutout(m, cand, root))
     eff = np.ones((h, w), np.float32) if cov is None else cov
     if mask is not None:
         eff = eff * mask
@@ -1611,7 +1614,7 @@ def _composite_sig(root: str, m: dict, pref: dict | None, swap: tuple[str, str, 
         rec = _edit_rec(m, c["key"])
         parts.append(part + [_edit_part(root, rec)] if rec else part)
         if rec and not dmask.contains_rect(rec["rect"], _edit_window(m, c, e, _compose_settings(root, m)["use_registration"], picked=True)):
-            parts[-1].append({"outside_base": dmask.base_fp(c, e, _compose_settings(root, m)["mask_source"])})
+            parts[-1].append({"outside_base": _base_fp(root, m, c, e, _compose_settings(root, m)["mask_source"])})
         adj = store.cand_adjust(m, c["key"])
         if adj:
             adjustments[c["key"]] = store.cand_adjust_effect(adj)
@@ -1941,6 +1944,7 @@ def _mask_target(root: str, m: dict, cand: dict, pref: dict | None, *, recovery:
     i = next(j for j, (_p, _t, it) in enumerate(order) if it["cand"]["key"] == cand["key"])
     it = order[i][2]
     rect = dmask.edit_rect(dpsd.quad_bbox(it["quad"]), (W, H))
+    big = _cand_big(m, cand)
 
     def recovery_fields():
         if recovery:
@@ -1948,7 +1952,7 @@ def _mask_target(root: str, m: dict, cand: dict, pref: dict | None, *, recovery:
             effect = store.cand_adjust_effect(adjust)
             if effect and "dx" in effect:
                 base_rect = dmask.edit_rect(dpsd.quad_bbox(it["base_quad"]), (W, H))
-                if base_rect and (base_rect[2] - base_rect[0]) * (base_rect[3] - base_rect[1]) <= dmask.MAX_PIXELS:
+                if base_rect and (base_rect[2] - base_rect[0]) * (base_rect[3] - base_rect[1]) <= dmask.save_limit(big):
                     return {"adjust": adjust}
         return {}
 
@@ -1956,12 +1960,12 @@ def _mask_target(root: str, m: dict, cand: dict, pref: dict | None, *, recovery:
         raise _Reject(422, "이 ★ 의 패치가 캔버스 밖에 있어 편집할 창이 없습니다",
                       **recovery_fields())
     w, h = rect[2] - rect[0], rect[3] - rect[1]
-    if w * h > dmask.MAX_PIXELS:  # 저장(validate_png)이 늘 거절할 창 — 칠하기 전에 알린다
-        raise _Reject(422, f"편집 창 {w}x{h} 가 4096² 픽셀을 넘어 Studio 에서 편집할 수 없습니다 — PS 그룹 마스크로",
+    if w * h > dmask.save_limit(big):  # 저장(validate_png)이 늘 거절할 창 — 칠하기 전에 알린다
+        raise _Reject(422, f"편집 창 {w}x{h} 가 {dmask.limit_text(big)}을 넘어 Studio 에서 편집할 수 없습니다 — PS 그룹 마스크로",
                       **recovery_fields())
-    fp = dmask.base_fp(cand, it["entry"], cs["mask_source"])
+    fp = _base_fp(root, m, cand, it["entry"], cs["mask_source"])
     bm = it["base_mask"]
-    return {"order": order, "i": i, "it": it, "cs": cs, "warns": warns, "wh": (W, H), "rect": rect, "fp": fp,
+    return {"order": order, "i": i, "it": it, "cs": cs, "warns": warns, "wh": (W, H), "rect": rect, "fp": fp, "big": big,
             "base_sig": _sig("maskbase", rect, fp, None if bm is None else [bm["left"], bm["top"], bm["bg"]])}
 
 
@@ -2293,7 +2297,8 @@ def mask_save(root: str, key, data: bytes, seen, ops, rect) -> dict:
     rk = store.root_key(root)
     pref = _PREF.get(rk)
     cand = _mask_cand(m, key)
-    arr = dmask.validate_png(data)
+    big = _cand_big(m, cand)
+    arr = dmask.validate_png(data, big=big)
     win = _int_list(rect, 4, "rect")
     t = _mask_target(root, m, cand, pref)
     x0, y0, x1, y1 = t["rect"]
@@ -2304,7 +2309,7 @@ def mask_save(root: str, key, data: bytes, seen, ops, rect) -> dict:
         return _edit_window(mm, _cand(mm, key), _entry_for(mm, key, _PREF.get(rk)), bool(_compose_settings(root, mm)["use_registration"]))
 
     rec, rev = dmask.save_edit(root, key, data, seen=_seen(seen), rect=t["rect"], base=t["fp"], ops=ops, placed=placed,
-                              preserve_mask=_brush_mask(root, _edit_rec(m, key), t["it"], t["rect"]))
+                              preserve_mask=_brush_mask(root, _edit_rec(m, key), t["it"], t["rect"]), big=big)
     return {"ok": True, "edit": _edit_view(rk, key, rec, t["fp"], t["rect"]), "rev": rev,
             "composite_sig": _composite_sig(root, store.load_manifest(root), pref)}
 
@@ -2507,7 +2512,7 @@ def mask_ps_import(root: str, data: dict) -> dict:
         dmask._check_rect(rect)
         old_mask = dmask.export_mask(root, snapshot, row, (export.get("options") or {}).get("mask_source"),
                                      use_registration=bool((export.get("compose") or {}).get("use_registration", True)))
-        return {"rect": rect, "quad": it["quad"], "fp": dmask.base_fp(cand, it["entry"], cs["mask_source"]),
+        return {"rect": rect, "quad": it["quad"], "fp": _base_fp(root, m, cand, it["entry"], cs["mask_source"]),
                 "mask": _window_l(it["mask"], rect), "export_mask": _window_l(old_mask, rect),
                 "preserve_mask": _brush_mask(root, _edit_rec(m, cand["key"]), it, rect),
                 "crop": p["crop"]["name"], "group": group}
@@ -2521,7 +2526,7 @@ def mask_ps_import(root: str, data: dict) -> dict:
             current_source = source()
         except (_Reject, OSError) as e:
             raise dmask.MaskConflict(f"PSD·사이드카를 다시 확인할 수 없습니다 — 다시 미리 보기: {e}", "changed") from e
-        if dmask.base_fp(cand, entry, cs["mask_source"]) != fp or current_source != stamp:
+        if _base_fp(root, mm, cand, entry, cs["mask_source"]) != fp or current_source != stamp:
             raise dmask.MaskConflict("기준 마스크 또는 PSD가 바뀌었습니다 — 다시 미리 보기", "changed")
         return _edit_window(mm, cand, entry, bool(cs["use_registration"]))
 
@@ -2554,7 +2559,7 @@ def mask_edit(root: str, data: dict) -> dict:
     edit = None
     if rec is not None:  # 편집 창은 계획 없이(_edit_window — ★ 가 아닌 후보의 기록도 되돌릴 수 있음)
         c, e, cs = _cand(m, key), _entry_for(m, key, pref), _compose_settings(root, m)
-        fp = dmask.base_fp(c, e, cs["mask_source"])
+        fp = _base_fp(root, m, c, e, cs["mask_source"])
         edit = _edit_view(rk, key, rec, fp, _edit_window(m, c, e, bool(cs["use_registration"])), _edit_placement(m, c, e, fp))
     return {"ok": True, "edit": edit, "rev": rev, "composite_sig": _composite_sig(root, m, pref)}
 
@@ -2597,13 +2602,14 @@ def mask_adjust(root: str, data: dict) -> dict:
                 if cr is None or bbox[0] >= cr[2] or bbox[2] <= cr[0] or bbox[1] >= cr[3] or bbox[3] <= cr[1]:
                     raise _Reject(400, "되돌리면 패치가 크롭 밖으로 나갑니다" if op == "undo" else "변형한 패치가 크롭 밖으로 나갑니다")
                 rect = dmask.edit_rect(bbox, m["canvas"])
-                if (rect[2] - rect[0]) * (rect[3] - rect[1]) > dmask.MAX_PIXELS:
-                    raise _Reject(400, "되돌리면 패치의 편집 창이 4096² 픽셀을 넘습니다" if op == "undo" else "변형한 패치의 편집 창이 4096² 픽셀을 넘습니다")
+                limit, limit_text = dmask.save_limit(store.crop_is_full(crop, m["canvas"])), dmask.limit_text(store.crop_is_full(crop, m["canvas"]))
+                if (rect[2] - rect[0]) * (rect[3] - rect[1]) > limit:
+                    raise _Reject(400, f"되돌리면 패치의 편집 창이 {limit_text}을 넘습니다" if op == "undo" else f"변형한 패치의 편집 창이 {limit_text}을 넘습니다")
                 base_bbox = dpsd.quad_bbox(base_quad)
                 render_area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
-                if render_area > dmask.MAX_PIXELS and render_area > (base_bbox[2] - base_bbox[0]) * (base_bbox[3] - base_bbox[1]):
+                if render_area > limit and render_area > (base_bbox[2] - base_bbox[0]) * (base_bbox[3] - base_bbox[1]):
                     subject = "되돌리면 패치가" if op == "undo" else "변형한 패치가"
-                    raise _Reject(400, f"{subject} 너무 커서 렌더할 수 없습니다(4096² 픽셀 초과) — 배율을 줄이세요")
+                    raise _Reject(400, f"{subject} 너무 커서 렌더할 수 없습니다({limit_text} 초과) — 배율을 줄이세요")
             if op == "set":
                 new["base_quad"] = base_quad
         if new is None:
@@ -2675,9 +2681,9 @@ def _stack_final(root, m, cand, pref):
     cs = _compose_settings(root, m)
     entry = _entry_for(m, key, pref)
     rect = _edit_window(m, cand, entry, cs["use_registration"], picked=True)
-    if not rect or (rect[2] - rect[0]) * (rect[3] - rect[1]) > dmask.MAX_PIXELS:
+    if not rect or (rect[2] - rect[0]) * (rect[3] - rect[1]) > dmask.save_limit(_cand_big(m, cand)):
         return None
-    fp = dmask.base_fp(cand, entry, cs["mask_source"])
+    fp = _base_fp(root, m, cand, entry, cs["mask_source"])
     base_sig = _sig("maskbase", rect, fp, _edit_placement(m, cand, entry, fp))
     fx = store.mask_stack_applied(m, key)
     rec = _edit_rec(m, key) if "brush" not in (fx or {}).get("off", ()) else None
@@ -3054,6 +3060,8 @@ def build_state(root: str, since_rev: int | None = None, *, smart_refs: bool = F
                                                "v": _sig(post["at"], post["file"])}
                 if _forge_ratio_changed(root, c, crop["rect"], ck, rep):
                     candidate_flags["ratio_changed"] = True
+                if store.cand_solo(c):  # 단독 인물 추출 틀로 만든 후보(D780) — 그 밖의 후보 줄에는 키가 없다
+                    candidate_flags["solo"] = True
                 cands.append({
                     "key": c["key"], "n": n, "origin": c.get("origin"), "backend": info.get("backend"),
                     **candidate_flags,
@@ -3078,7 +3086,7 @@ def build_state(root: str, since_rev: int | None = None, *, smart_refs: bool = F
                     # S4 마스크 편집(★ 가 아니어도 기록이 있으면 — 다시 ★ 하면 살아남): stale = 기록의 기준 ≠ 지금 기준 지문 또는 편집 창이 바뀜
                     # 또는 _plan 이 편집 파일을 쓰지 못함(없음·깨짐·크기 다름 — Export 는 기준 마스크, 까닭은 K 의 경고)
                     "mask_edit": None if edit is None else {"at": edit["at"], "stale": _edit_stale(
-                        edit, dmask.base_fp(c, e, cs["mask_source"]), _edit_window(m, c, e, bool(cs["use_registration"])))
+                        edit, _base_fp(root, m, c, e, cs["mask_source"]), _edit_window(m, c, e, bool(cs["use_registration"])))
                         or not _edit_usable(root, edit)},
                     "stale_rect": c.get("origin") in ("run", "folder") and dpsd.quad_bbox(c["quad"]) != crop["rect"],
                     "joint": joint,
@@ -3234,6 +3242,7 @@ def _crop_summaries(m: dict, targets: list[dict], calls: list[dict]) -> list[dic
         warnings = list(crop.get("warnings") or [])
         out.append({
             "id": crop["id"], "name": crop.get("name"), "nnn": crop.get("nnn"), "rect": crop["rect"],
+            **({"is_full": True} if store.crop_is_full(crop, m.get("canvas")) else {}),  # 전체 화면 크롭(D756)만
             "tids": [t["tid"] for t in ts], "warnings": warnings,
             "candidates": sum(len(t["candidates"]) for t in ts), "picked_targets": sum(1 for t in ts if t["pick_keys"]),
             "pending": sum(cells.values()), "credits": cost["credits"], "credits_unknown": cost["unknown"],
@@ -3784,6 +3793,7 @@ def layout_state(root: str, since: int | None = None) -> dict:
         out["crops"].append({
             "id": cid, "name": crop["name"], "nnn": parsed["nnn"], "part": parsed["part"], "side": store._name_side(crop["name"]),
             "rect": crop["rect"],
+            **({"is_full": True} if crop.get("is_full") is True else {}),  # 전체 화면 크롭(D756)만 — 일반 크롭의 줄에는 키가 없다
             "targets": [{"tid": t["tid"], "text": t["text"], "box": t.get("box"), "adopted": adopted.get(t["tid"])}
                         for t in crop["targets"]],
             "adopted_only": [{"tid": tid, "text": x} for tid, x in adopted.items() if tid not in tids],
@@ -3939,7 +3949,7 @@ def _unpin_rename(root: str, crop_id: str, name: str | None = None) -> None:
             continue
 
 
-def layout_crop(root: str, rev: int, op: str, data: dict) -> dict:
+def layout_crop(root: str, rev: int, op: str, data: dict, *, full_edit: bool = False) -> dict:
     """POST /layout/crop(§4.4): add {name, rect, targets?, note?, id?, psd_name?, index?} · update {id + 바꿀 것만(name·rect·targets·note·locked)} ·
     delete {id}. 바꾸는 필드만 검사한다 — 이관된 비정상 rect(캔버스 밖·비 > 3)·옛 이름을 가진 크롭도 다른 칸은 고칠 수 있다.
     이름 = store.check_crop_name(레이아웃 안에서 유일), rect = store.check_layout_rect, targets 는 통째로 바꾼다(문구는 _target_text).
@@ -3955,18 +3965,28 @@ def layout_crop(root: str, rev: int, op: str, data: dict) -> dict:
     검사(이관 중복만 허용), 이름 되돌리기는 레퍼런스를 새로 고정하지 않고 그 이름의 자동 고정을 푼다(매니페스트에 그 크롭이 없으면 404).
     locked(선택, update 만 — 배치 3-3) = 크롭 잠금(true 면 layout.json 에 locked true, false 면 키를 뺌). 잠긴 크롭(디스크의 지금 값)에는
     locked 만 바꾸는 update 만 받는다 — 다른 필드·restore_rev·restore_manifest 가 섞인 update 와 delete 는 423(오래된 화면의 쓰기도).
+    is_full(선택 — Wave 2 묶음 2-A D756·D763) = 전체 화면 크롭. add {is_full: true}: name(없으면 store.full_crop_name)·rect(없으면 캔버스 전체,
+    보냈으면 캔버스 전체와 같아야 함)·targets(없으면 A = "full canvas")를 생략할 수 있다. 3:1 제한은 보지 않는다. full_edit(기능 플래그)가 꺼져
+    있으면 400, 이미 전체 화면 크롭이 있으면 409 reason "full_exists". 실행 취소의 되살리기(restore_rev 판의 그 크롭이 전체 화면이고 is_full 을
+    보내지 않음)는 플래그와 무관하게 전체 화면으로 되살린다. update 에서는 is_full 을 바꿀 수 없고(같은 값은 받음) 전체 화면 크롭의 rect 도
+    바꿀 수 없다(400) — 이름·대상·메모·잠금은 일반 크롭과 같다.
     반환 {ok, rev, crop: 그 크롭의 /layout 행 | null(delete), checks: {crop_id: 검사}} — 겹침 등 다른 크롭의 검사도 바뀐다. delete 는
     + index(지운 위치). 쓰기 뒤 응답을 만들지 못하면(쓰기는 됨) crop null·checks {}·warning."""
     if op not in ("add", "update", "delete"):
         raise _Reject(400, "op 는 add, update, delete 중 하나여야 합니다")
     crop_id = _field(data, "id", _CROP_ID_RE, required=op != "add")
     fields = [f for f in ("name", "rect", "targets", "note") if f in data]
-    if op == "add" and not {"name", "rect"} <= set(fields):
+    full_in = data.get("is_full")
+    if full_in is not None and (type(full_in) is not bool or op == "delete"):
+        raise _Reject(400, "is_full 은 true·false — add·update 에만")
+    if op == "add" and full_in is not True and not {"name", "rect"} <= set(fields):
         raise _Reject(400, "add 에는 name 과 rect 가 있어야 합니다")
     locked = data.get("locked")
     if locked is not None and (not isinstance(locked, bool) or op != "update"):
         raise _Reject(400, "locked 는 true·false — update 에만")
     if op == "update" and not fields and locked is None:
+        if full_in is not None:  # is_full 만 보낸 update = 표지를 바꾸려는 쓰기(같은 값이어도 바꿀 것이 없다)
+            raise _Reject(400, "is_full 은 바꿀 수 없습니다 — 크롭을 지우고 다시 추가하세요")
         raise _Reject(400, "update 에 바꿀 것(name·rect·targets·note·locked)이 없습니다")
     restore_rev = _opt_count(data, "restore_rev")
     restore_manifest = data.get("restore_manifest", False)
@@ -3977,7 +3997,7 @@ def layout_crop(root: str, rev: int, op: str, data: dict) -> dict:
     rename = op == "update" and "name" in data
     restored: list[str] = []  # restore_manifest 로 되돌린 이름(쓰기가 커밋되면 이름 바꾸기 자동 고정을 푼다)
 
-    def mutate(lay):
+    def mutate(lay, data=data):
         crops = lay["crops"]
         # 잠긴 크롭(3-3)은 디스크의 지금 값으로 판정 — 저장 안 함(이름 바꾸기 고정은 아래 except 가 되돌림)
         cur = None if op == "add" else _crop_in_layout(lay, crop_id)
@@ -3988,6 +4008,26 @@ def layout_crop(root: str, rev: int, op: str, data: dict) -> dict:
             del crops[at]
             return None, at
         pos, old = _restore_point(root, restore_rev, crop_id)
+        canvas_rect = [0, 0, lay["canvas"][0], lay["canvas"][1]]
+        old_full = bool(old) and old.get("is_full") is True
+        full = op == "add" and (full_in is True or (full_in is None and old_full))  # 이 쓰기가 전체 화면 크롭을 만든다
+        if full:
+            if not (full_edit or old_full):
+                raise _Reject(400, "전체 화면 편집 기능이 꺼져 있어 전체 화면 크롭을 추가할 수 없습니다")
+            if any(c.get("is_full") is True for c in crops):
+                raise _Reject(409, "전체 화면 크롭이 이미 있습니다(프로젝트에 하나만)", reason="full_exists")
+            fill = {}
+            if "name" not in data:
+                fill["name"] = store.full_crop_name([c["name"] for c in crops])
+            if "rect" not in data:
+                fill["rect"] = canvas_rect
+            data = {**data, **fill}
+        elif op == "update":
+            now_full = cur.get("is_full") is True
+            if full_in is not None and full_in != now_full:
+                raise _Reject(400, "is_full 은 바꿀 수 없습니다 — 크롭을 지우고 다시 추가하세요")
+            if now_full and "rect" in data and data["rect"] != cur["rect"]:
+                raise _Reject(400, "전체 화면 크롭의 사각형은 바꿀 수 없습니다(늘 캔버스 전체)")
         mnames: dict = {}  # 매니페스트 crop id → 이름(되돌리는 이름이 지금 다른 크롭과 겹치는지)
         if restore_manifest:
             mcrops = store.load_manifest(root)["crops"]
@@ -4020,16 +4060,25 @@ def layout_crop(root: str, rev: int, op: str, data: dict) -> dict:
                 crop["psd_name"] = crop["name"]  # Studio 에서 만든 크롭(psd_name 없음 = 이름으로 찾음)도 이름을 바꾸면 사전 편집은 처음 이름으로(D3)
             crop["name"] = name
         if "rect" in data:
-            crop["rect"] = data["rect"] if old and data["rect"] == old["rect"] else store.check_layout_rect(data["rect"], lay["canvas"])
+            if full:
+                crop["rect"] = store.check_layout_rect(data["rect"], lay["canvas"], is_full=True)
+            elif op == "update" and crop.get("is_full") is True:
+                pass  # 위에서 지금 값과 같음을 확인했다 — 그대로
+            else:
+                crop["rect"] = data["rect"] if old and data["rect"] == old["rect"] else store.check_layout_rect(data["rect"], lay["canvas"])
         if targets is not None:
             keep = [c for c in (crop if op == "update" else None, old) if c]
             crop["targets"] = [dict(t, text=_target_text(t, keep)) for t in targets]
+        elif full:
+            crop["targets"] = [{"tid": "A", "text": store.FULL_TARGET, "box": None}]
         if "note" in data:
             crop["note"] = data["note"]
         if locked:
             crop["locked"] = True
         elif locked is False:
             crop.pop("locked", None)
+        if full:
+            crop["is_full"] = True
         if op == "add":
             taken = [c["id"] for c in crops]
             crop["id"] = crop_id if crop_id and crop_id not in taken else store.new_layout_id(crop["name"], taken)
@@ -7306,10 +7355,13 @@ async def _png_body(request: web.Request) -> bytes:
     if request.content_type != "image/png":
         raise _Reject(415, "Content-Type 은 image/png 이어야 합니다")
     if request.content_length is not None and request.content_length > _MAX_PNG_BODY:
-        raise _Reject(413, "요청 본문이 너무 큽니다")
-    raw = await request.read()
+        raise _Reject(413, "요청 본문이 너무 큽니다", reason="too_large")
+    try:
+        raw = await request.read()
+    except web.HTTPRequestEntityTooLarge:  # 서버의 client_max_size 를 넘긴 본문(길이 없이 온 것) — 같은 JSON 413 으로
+        raise _Reject(413, "요청 본문이 너무 큽니다", reason="too_large") from None
     if len(raw) > _MAX_PNG_BODY:
-        raise _Reject(413, "요청 본문이 너무 큽니다")
+        raise _Reject(413, "요청 본문이 너무 큽니다", reason="too_large")
     return raw
 
 
@@ -7898,7 +7950,7 @@ async def layout_start_handler(request: web.Request) -> web.StreamResponse:
 async def layout_crop_handler(request: web.Request) -> web.StreamResponse:
     data = await _body(request)
     root = _root_param(data.get("root"))
-    return _json(await asyncio.to_thread(layout_crop, root, _rev(data), data.get("op"), data))
+    return _json(await asyncio.to_thread(layout_crop, root, _rev(data), data.get("op"), data, full_edit=_full_edit_enabled(request)))
 
 
 @_guard
@@ -8620,6 +8672,23 @@ def _smart_refs_enabled(request) -> bool:
     """Wave 1 묶음 1-A(D712): 켜졌을 때만 새 쓰기 op(set_role · set_send_all · add 의 send_all)를 받고 GET /refs 에 새 키를 싣는다.
     저장된 send_all·ref_role 을 반영·생성에 쓰는 길은 이 값을 보지 않는다(켰다 꺼도 계속 쓰인다). 로컬판은 늘 꺼짐."""
     return server_mode() and app_setting(request, SMART_REFS_ENABLED, False) is True
+
+
+def _full_edit_enabled(request) -> bool:
+    """Wave 2 묶음 2-A·2-C(D753): 켜졌을 때만 전체 화면 크롭(is_full)을 새로 추가하고 목적을 extract_solo 로 바꿀 수 있다.
+    이미 저장된 전체 화면 크롭·extract_solo 스펙을 읽고 고치고 반영·생성·합성하는 길은 이 값을 보지 않는다. 로컬판은 늘 꺼짐."""
+    return server_mode() and app_setting(request, FULL_EDIT_ENABLED, False) is True
+
+
+def _cand_big(m: dict, cand: dict) -> bool:
+    """후보의 크롭이 전체 화면 크롭인가 — 마스크 편집 창을 4096² 너머(dmask.MAX_PIXELS 까지) 저장할 수 있는 후보(D760)."""
+    crop = next((c for c in m.get("crops") or [] if c.get("id") == cand.get("crop_id")), None)
+    return store.crop_is_full(crop, m.get("canvas"))
+
+
+def _base_fp(root: str, m: dict, cand: dict, entry: dict | None, mask_source: str) -> dict:
+    """마스크 편집의 기준 지문(dmask.base_fp) — 단독 인물 추출 ★ 에 배경 제거가 켜졌으면 자동 마스크를 뺀 기준(노드 _plan 과 같은 규칙)."""
+    return dmask.base_fp(cand, entry, mask_source, no_auto=store.solo_cutout(m, cand, root))
 
 
 _PROJECT_TITLES = {}
