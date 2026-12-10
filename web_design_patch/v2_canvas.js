@@ -882,6 +882,7 @@ window.DPV2Canvas = (() => {
     if (cmpBtn) cmpBtn.classList.toggle("hidden", !patch.candidates.length);
 
     const settingsBusy = !!(Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy);
+    const styleBusy = !!(Store.state.projectStyle && (Store.state.projectStyle.saving || Store.state.projectStyle.describing));
     const cropGenUnavail = typeof Store.isCropGenUnavailable === "function" && Store.isCropGenUnavailable();
     const ratioBtn = $("fb-ratio-btn");
     if (ratioBtn) {
@@ -931,7 +932,7 @@ window.DPV2Canvas = (() => {
     if (aiBtn) {
       aiBtn.innerHTML = "";
       aiBtn.append(Data.icon("sparkles", 13), Store.state.assistBusy ? "작성 중…" : "AI 작성");
-      aiBtn.disabled = specLocked || !!Store.state.cropGenBusy || settingsBusy;
+      aiBtn.disabled = specLocked || !!Store.state.cropGenBusy || settingsBusy || styleBusy;
     }
 
     const mLabel = $("fb-model-label");
@@ -960,7 +961,7 @@ window.DPV2Canvas = (() => {
     const runBtn = $("fb-run-btn");
     if (runBtn) {
       runBtn.textContent = isMulti ? `${selList.length}개 생성` : "생성";
-      runBtn.disabled = !!(Store.state.S && Store.state.S.running) || !!Store.state.runFlowBusy || !!Store.state.assistBusy || !!Store.state.cropGenBusy || settingsBusy;
+      runBtn.disabled = !!(Store.state.S && Store.state.S.running) || !!Store.state.runFlowBusy || !!Store.state.assistBusy || !!Store.state.cropGenBusy || settingsBusy || styleBusy;
     }
   }
 
@@ -1459,24 +1460,48 @@ window.DPV2Canvas = (() => {
       }
     });
 
-    // 플로팅 바 컨트롤 바인딩
+    // 플로팅 바 컨트롤 바인딩 (BL-60 ①②: 화풍 추출/저장 잠금 · 지시문 포커스 시점 seen 고정)
+    let focusedFbInstPatchId = null;
+    const isStyleBusy = () => !!(Store.state.projectStyle && (Store.state.projectStyle.saving || Store.state.projectStyle.describing));
     const fbInp = $("fb-instruction");
-    if (fbInp) fbInp.addEventListener("input", (e) => {
-      if (Store.state.runFlowBusy || Store.state.assistBusy) return;
-      const p = Store.primaryPatch();
-      if (!p) return;
-      p.meta.user_instruction_ko = e.target.value;
-      Store.markFieldDirty(p.meta, "instruction");
-      const rt = $("inp-instruction");
-      if (rt && document.activeElement !== rt) rt.value = e.target.value;
-      if (window.DPV2Inspector && typeof window.DPV2Inspector.renderRefLimitBanner === "function") {
-        const sel = Store.selectedPatches();
-        window.DPV2Inspector.renderRefLimitBanner(p, sel, sel.length > 1);
-      }
-    });
+    if (fbInp) {
+      fbInp.addEventListener("focus", () => {
+        const p = Store.primaryPatch();
+        if (p && p.meta) {
+          focusedFbInstPatchId = p.id;
+          if (typeof Store.captureFieldFocusSeen === "function") Store.captureFieldFocusSeen(p.meta, "instruction");
+        }
+      });
+      fbInp.addEventListener("blur", () => {
+        const target = (focusedFbInstPatchId && Store.getPatch(focusedFbInstPatchId)) || Store.primaryPatch();
+        focusedFbInstPatchId = null;
+        if (target && target.meta) {
+          if (typeof Store.releaseFieldFocusSeen === "function") Store.releaseFieldFocusSeen(target.meta, "instruction");
+          const dirtyInst = !!((target.meta.dirtyFields && target.meta.dirtyFields.instruction)
+            || (target.meta.dirtySpec && (!target.meta.dirtyFields || (!target.meta.dirtyFields.purpose && !target.meta.dirtyFields.aiAuto))));
+          if (!dirtyInst && target.id === Store.state.primaryId) {
+            const isMulti = Store.selectedPatches().length > 1;
+            fbInp.value = isMulti ? "" : (target.meta.user_instruction_ko || "");
+          }
+        }
+      });
+      fbInp.addEventListener("input", (e) => {
+        if (Store.state.runFlowBusy || Store.state.assistBusy) return;
+        const p = Store.primaryPatch();
+        if (!p) return;
+        p.meta.user_instruction_ko = e.target.value;
+        Store.markFieldDirty(p.meta, "instruction");
+        const rt = $("inp-instruction");
+        if (rt && document.activeElement !== rt) rt.value = e.target.value;
+        if (window.DPV2Inspector && typeof window.DPV2Inspector.renderRefLimitBanner === "function") {
+          const sel = Store.selectedPatches();
+          window.DPV2Inspector.renderRefLimitBanner(p, sel, sel.length > 1);
+        }
+      });
+    }
     const fbAi = $("fb-ai-btn");
     if (fbAi) fbAi.addEventListener("click", () => {
-      if (Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy) return;
+      if (Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy || isStyleBusy()) return;
       if (window.DPV2Inspector) window.DPV2Inspector.runAssistForSelection();
     });
     const fbModel = $("fb-model-btn");
@@ -1487,7 +1512,7 @@ window.DPV2Canvas = (() => {
     });
     const fbRun = $("fb-run-btn");
     if (fbRun) fbRun.addEventListener("click", () => {
-      if (Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy) return;
+      if (Store.state.runFlowBusy || Store.state.assistBusy || Store.state.cropGenBusy || Store.state.pipelineSettingsBusy || Store.state.freeApplyBusy || isStyleBusy()) return;
       if (window.DPV2Inspector) window.DPV2Inspector.runSelectedGeneration(true);
     });
     const fbCmp = $("fb-compare-btn");
@@ -1665,6 +1690,9 @@ window.DPV2Canvas = (() => {
       } else if (reason === "mask-stack") {
         renderCandidateOverlay();
         renderMaskPreview();
+      } else if (reason === "style") {
+        // BL-60 ①: 화풍 추출·저장 시작/종료 시 플로팅 바의 [생성]·[AI 작성] 잠금 상태를 즉시 동기화한다
+        renderFloatingBar();
       }
     });
   }
