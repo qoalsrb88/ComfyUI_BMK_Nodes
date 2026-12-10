@@ -6101,7 +6101,7 @@ def _group_main(value, files: list[str]) -> str | None:
     """요청의 main → 그룹 대표: null = files 의 첫 파일(비었으면 null), 이름이면 files 안의 것(ref_key — 적힌 꼴은 files 의 것)."""
     if value is None:
         return files[0] if files else None
-    k = drefs.ref_key(drefs.check_ref_name(value))
+    k = drefs.ref_key(_group_file_name(value))  # 저장할 수 없는 문자는 여기서 400 — 아래 오류 글에 실리면 응답을 만들다 500 이 된다
     hit = next((f for f in files if drefs.ref_key(f) == k), None)
     if hit is None:
         raise _Reject(400, f"main 은 files 안의 이름이어야 합니다: {value}")

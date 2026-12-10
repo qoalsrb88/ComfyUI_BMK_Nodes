@@ -73571,7 +73571,8 @@ def _w1c_crud(dp, root, folder, apply):
     gk = grp("create", name="정규형", files=[nfd, "hero_a.png"], main=nfd)["group"]
     os.replace(folder / nfd, folder / nfc)
     shown = next(g for g in groups() if g["id"] == gk["id"])
-    if shown["missing"] == [nfd]:  # 이름의 정규형을 구분하는 파일 시스템(NTFS 등)에서만 생기는 상태
+    if not (folder / nfd).exists() and (folder / nfc).exists():  # 이름의 정규형을 구분하는 파일 시스템(NTFS 등) — 디스크로 판정한다
+        check(shown["missing"] == [nfd], f"W1C9 정규형이 바뀐 파일 — 그룹에 남은 옛 꼴은 missing 이다 {shown['missing']}")
         fixed = grp("update", id=gk["id"], files=[nfc, "hero_a.png"])["group"]
         check(fixed["files"] == [nfc, "hero_a.png"] and fixed["main"] == nfc and fixed["missing"] == [],
               f"W1C9 정규형이 바뀐 파일 — 지금 있는 파일을 고르면 그 이름으로 저장되고 대표도 따라간다 {fixed}")
@@ -73885,6 +73886,12 @@ async def _w1c_route_checks(dp, root, request, enabled):
           f"W1C27 16KiB 를 넘는 undo 본문({size}바이트) 200")
     status, undone = await request("POST", "/refs/groups", {"root": key, "rev": wide["rev"], "op": "undo", "links": {crop: None}})
     check(status == 200 and undone["restored"] == [crop], "W1C27 큰 undo 를 다시 되돌림")
+    lone = "a\ud800.png"
+    for label, body in (("create", {"op": "create", "name": "서러게이트", "files": ["hero_a.png"], "main": lone}),
+                        ("update", {"op": "update", "id": made["group"]["id"], "main": lone})):
+        status, ans = await request("POST", "/refs/groups", {"root": key, "rev": undone["rev"], **body})
+        check(status == 400 and "error" in ans and rf.load_refs(root)["rev"] == undone["rev"],
+              f"W1C27 대표(main)에만 저장할 수 없는 문자가 든 {label} → 400(500 아님) {status}")
     huge = {"root": key, "rev": undone["rev"], "op": "undo", "links": {crop: None}, "pad": "x" * dp.board._MAX_GROUP_BODY}
     status, ans = await request("POST", "/refs/groups", huge)
     check(status == 413 and "error" in ans and rf.load_refs(root)["rev"] == undone["rev"], "W1C27 그룹 라우트의 본문 한도(1MiB) 초과 → 413")
