@@ -156,6 +156,23 @@ window.DPV2Data = (() => {
         "기존 조명 방향을 지키면서 하이라이트와 미세 음영 대비만 살짝 강화해줘",
       ],
     },
+    {
+      id: "extract_solo",
+      icon: "solo",
+      color: { dark: "#c084fc", light: "#7e22ce" },
+      label: "단독 추출",
+      short: "단독",
+      recModel: "seedream-5.5",
+      flag: "v2_full_edit",
+      desc: "러프·다인 원화에서 캐릭터 1명만 균일 단색 배경으로 추출",
+      hint: "지정한 캐릭터 1명만 원래 포즈·위치를 유지해 균일한 단색 배경으로 추출합니다 (배경 제거 RMBG 2.0 직결).",
+      placeholder: "예: @참조1 디자인과 @참조2 포즈를 유지해 중앙 캐릭터 1명만 단색 배경으로 추출해줘",
+      presets: [
+        "@참조1 의상 디자인과 @참조2 포즈 구조를 유지해 지정 캐릭터 1명만 균일한 단색 배경으로 추출해줘",
+        "다른 인물과 배경·바닥 그림자를 모두 제거하고 중앙 캐릭터 1명만 원래 비율과 위치 그대로 깔끔하게 분리해줘",
+        "러프 선화를 원화 퀄리티로 완성하면서 지정 인물 1명만 단색 배경에 단독으로 추출해줘",
+      ],
+    },
   ];
 
   // 격자 스냅 단계 선택지 (GPT 128px 권장 · 다중 모델 16/32/64px · 1px 자유)
@@ -248,6 +265,7 @@ window.DPV2Data = (() => {
     remove: [["path", { d: "M20 20H7L3 16a2 2 0 0 1 0-2.8L13.4 2.8a2 2 0 0 1 2.8 0L21 7.6a2 2 0 0 1 0 2.8L11.4 20" }], ["line", { x1: 6, y1: 11, x2: 13, y2: 18 }]],
     vary: [["path", { d: "M12 2a10 10 0 1 0 0 20c1.4 0 2.2-.8 2.2-2 0-.5-.2-1-.5-1.4-.3-.4-.4-.9-.4-1.4 0-1.1.9-2 2-2h2.3A4.4 4.4 0 0 0 22 10.8C22 5.9 17.5 2 12 2z" }], ["circle", { cx: 7.5, cy: 10.5, r: 1, fill: "currentColor" }], ["circle", { cx: 11, cy: 7.5, r: 1, fill: "currentColor" }], ["circle", { cx: 15.5, cy: 8.5, r: 1, fill: "currentColor" }]],
     detail: [["circle", { cx: 11, cy: 11, r: 7 }], ["line", { x1: 21, y1: 21, x2: 16.65, y2: 16.65 }], ["line", { x1: 11, y1: 8, x2: 11, y2: 14 }], ["line", { x1: 8, y1: 11, x2: 14, y2: 11 }]],
+    solo: [["circle", { cx: 12, cy: 7.5, r: 3.5 }], ["path", { d: "M6.5 20a5.5 5.5 0 0 1 11 0" }], ["path", { d: "M4 4h3M4 4v3M20 4h-3M20 4v3M4 20h3M4 20v-3M20 20h-3M20 20v-3" }]],
     brush: [["path", { d: "M18.4 2.6a2.12 2.12 0 0 1 3 3L11 16l-4 1 1-4L18.4 2.6z" }], ["path", { d: "M7 17c-1.5 0-3 1.2-3 3 2.2 0 4-.8 4-2.4" }]],
     eraser: [["path", { d: "M20 20H7L3 16a2 2 0 0 1 0-2.8L13.4 2.8a2 2 0 0 1 2.8 0L21 7.6a2 2 0 0 1 0 2.8L11.4 20" }], ["line", { x1: 6, y1: 11, x2: 13, y2: 18 }]],
     soften: [["path", { d: "M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" }], ["circle", { cx: 12, cy: 14, r: 2.4, "stroke-dasharray": "2 1.5" }]],
@@ -765,6 +783,13 @@ window.DPV2Data = (() => {
     return PURPOSES.find((p) => p.id === id) || PURPOSES[0];
   }
 
+  function visiblePurposes(canFn) {
+    const check = typeof canFn === "function"
+      ? canFn
+      : ((cap) => !!(window.DPEnv && window.DPEnv.can && window.DPEnv.can(cap)));
+    return PURPOSES.filter((p) => !p.flag || check(p.flag));
+  }
+
   function purposeColor(id, mode = "dark") {
     const p = purposeInfo(id);
     const pal = p && p.color ? p.color : { dark: "#60a5fa", light: "#2563eb" };
@@ -900,6 +925,6 @@ window.DPV2Data = (() => {
   return {
     THEMES, POINT_COLORS, LAYOUT_PRESETS, PURPOSES, SNAP_STEPS, REF_ROLES, REF_GROUPS_MAX, REF_GROUP_FILES_MAX, REF_GROUP_NAME_MAX, REF_GROUP_SUBJECT_MAX, REF_GROUP_COLORS, MODEL_GUIDE, RATIO_SIZES, THINKING_LABELS, COMPLEXITY_LABELS, TARGET_ACCEPT,
     el, svgEl, icon, appendSvgIcon, askDialogConfirm, askDialogChoice, showDialogNotice, hexMix, hexToRgba, computeAutoCropFrame,
-    validateTargetFile, validateProjectName, suggestProjectName, projectDisplayName, formatRelativeTime, formatElapsed, trafficLight, buildSwitchUrl, purposeInfo, purposeColor, normalizeRefRole, refRoleInfo, modelCatalog, findModelExact, findModel, formatCandidateModelTag, formatModelSummary,
+    validateTargetFile, validateProjectName, suggestProjectName, projectDisplayName, formatRelativeTime, formatElapsed, trafficLight, buildSwitchUrl, purposeInfo, visiblePurposes, purposeColor, normalizeRefRole, refRoleInfo, modelCatalog, findModelExact, findModel, formatCandidateModelTag, formatModelSummary,
   };
 })();

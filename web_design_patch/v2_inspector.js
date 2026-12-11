@@ -23,8 +23,191 @@ window.DPV2Inspector = (() => {
   let lastRenderedFailureIds = [];
   let lastRetryMismatchSig = "";
   let useStyleBusy = false;
+  let fullAddBusy = false;
   let focusedInstPatchId = null;
   let focusedRawPatchId = null;
+
+  // Wave 2-A·2-C (#C103 · D780 · D781 · Codex #A15-4): 전체 화면 편집 빈 지시문 판정 · 단독 추출 불변 표지(solo:true) RMBG CTA 판정
+  // 이전 AI 작성본(promptSource === "assist")이 body_en 에 남아 있어도 한국어 지시문을 비우면 서버가 stale/blocked 및 400 no_instruction 처리하므로
+  // 수동 원문(promptSource === "manual") 또는 사용자가 직접 편집 중인 원문(rawDirty)만 유효한 직접 입력 원문으로 인정한다.
+  function hasFullManualRaw(patch) {
+    if (!patch || !patch.meta) return false;
+    const m = patch.meta;
+    const raw = String(m.body_en || "").trim();
+    if (!raw) return false;
+    return m.promptSource === "manual" || !!m.rawDirty || !!(m.dirtyFields && m.dirtyFields.raw);
+  }
+
+  function isFullEmptyInstruction(patch) {
+    if (!patch || !patch.isFull || !patch.meta) return false;
+    const inst = String(patch.meta.user_instruction_ko || "").trim();
+    if (inst) return false;
+    return !hasFullManualRaw(patch);
+  }
+
+  function isFullMissingInstForAssist(patch) {
+    if (!patch || !patch.isFull || !patch.meta) return false;
+    const inst = String(patch.meta.user_instruction_ko || "").trim();
+    if (inst) return false;
+    // bmk_design_patch_assist.py:399 — correct·add 목적은 body_en 유무와 무관하게 한국어 지시문이 비면 400 no_instruction
+    if (patch.meta.purpose === "correct" || patch.meta.purpose === "add") return true;
+    return patch.meta.specState === "blocked" && !hasFullManualRaw(patch);
+  }
+
+  function focusFullInstructionInput(patch, opts = {}) {
+    if (!patch) return;
+    if (Store.state.primaryId !== patch.id || Store.state.selectedIds.size > 1) {
+      Store.selectPatch(patch.id);
+    }
+    if (Store.state.rightTab !== "instruct") {
+      setActiveTab("instruct");
+    }
+    if (!opts.preferInstruction && patch.meta && !patch.meta.aiAuto) {
+      const det = $("raw-prompt-details");
+      if (det) det.open = true;
+      const rawEl = $("inp-raw-prompt");
+      if (rawEl && typeof rawEl.focus === "function") {
+        rawEl.focus();
+        pulseCard("#prompt-card");
+        return;
+      }
+    }
+    const instEl = $("inp-instruction");
+    if (instEl && typeof instEl.focus === "function") instEl.focus();
+    pulseCard("#prompt-card");
+  }
+
+  function isCandidateBgRemovalApplied(cand) {
+    if (!cand || typeof cand !== "object") return false;
+    if (cand.post && cand.post.on === true && cand.post.tool === "bg_removal") return true;
+    const candView = Store.getPostprocessCand(cand.key);
+    if (candView && candView.post && candView.post.on === true && candView.post.tool === "bg_removal") return true;
+    return false;
+  }
+
+  function getSoloRmbgCtaTarget(patch, activeCand, allowFallbackPicked = false) {
+    if (!patch) return null;
+    if (!Api.can("v2_postprocess")) return null;
+    let cand = activeCand || null;
+    if ((!cand || !Store.isCandidatePicked(patch, cand)) && allowFallbackPicked && Array.isArray(patch.candidates)) {
+      cand = patch.candidates.find((c) => Store.isCandidatePicked(patch, c)) || null;
+    }
+    if (!cand) return null;
+    // #C78 §9-2 · §12.2 6번: 반드시 GET /state 후보 줄의 불변 표지 solo === true 로만 판정(스펙 purpose 미참조)
+    if (cand.solo !== true) return null;
+    if (!Store.isCandidatePicked(patch, cand)) return null;
+    if (isCandidateBgRemovalApplied(cand)) return null;
+    return cand;
+  }
+
+  function renderSoloRmbgCta(hostEl, patch, activeCand, btnId, allowFallbackPicked = false) {
+    if (!hostEl) return;
+    const targetCand = getSoloRmbgCtaTarget(patch, activeCand, allowFallbackPicked);
+    if (!targetCand) {
+      hostEl.classList.add("hidden");
+      hostEl.innerHTML = "";
+      return;
+    }
+    hostEl.classList.remove("hidden");
+    hostEl.innerHTML = "";
+    const pp = Store.state.postprocess || {};
+    const flowBusy = !!(
+      Store.state.runFlowBusy
+      || Store.state.assistBusy
+      || Store.state.freeApplyBusy
+      || Store.state.cropGenBusy
+      || Store.state.pipelineSettingsBusy
+      || (Store.state.S && Store.state.S.running)
+    );
+    const ppBusy = !!(pp.busy || pp.submitting || pp.running);
+    const candView = Store.getPostprocessCand(targetCand.key);
+    const bgCan = (candView && candView.can && candView.can.bg_removal) || null;
+    const blockedWhy = (bgCan && bgCan.ok === false && bgCan.why) ? String(bgCan.why) : "";
+    const btnText = pp.submitting
+      ? "승인 확인 중…"
+      : (pp.running ? "배경 제거 진행 중…" : "배경 제거 (RMBG 2.0) 실행");
+    hostEl.append(
+      Data.el("div", { className: "solo-rmbg-head" },
+        Data.el("span", { className: "block-label", text: "★ 단독 추출 후보 → 배경 제거 직결" }),
+        Data.el("span", { className: "solo-rmbg-pill", text: "RMBG 2.0" }),
+      ),
+      blockedWhy
+        ? Data.el("div", { className: "solo-rmbg-warn", text: `${blockedWhy} (Seedream 5.5 · 4K 또는 GPT 2.6 사용 권장)` })
+        : Data.el("div", { className: "solo-rmbg-desc", text: "단색 배경을 투명 알파로 분리합니다 (배경 제거 활성 시 자동 마스크 자동 제외)" }),
+      Data.el("button", {
+        type: "button",
+        id: btnId,
+        className: "btn-solo-rmbg",
+        text: btnText,
+        disabled: !!(ppBusy || flowBusy || blockedWhy),
+        title: blockedWhy || "Forge 사용량이 잡힙니다 — 기존 후보정 승인 상자를 거쳐 실행합니다",
+        onClick: () => {
+          Store.runPostprocess({
+            tool: "bg_removal",
+            keys: [targetCand.key],
+            opts: { mask_offset: 0, mask_blur: 0 },
+          });
+        },
+      }),
+    );
+  }
+
+  function syncFullEditHeaderButton(patches) {
+    const canFull = Api.can("v2_full_edit");
+    const addRectBtn = $("btn-add-rect");
+    let fullBtn = $("btn-add-full");
+    if (!canFull) {
+      if (fullBtn) {
+        if (typeof fullBtn.remove === "function") fullBtn.remove();
+        else if (fullBtn.parentNode && typeof fullBtn.parentNode.removeChild === "function") fullBtn.parentNode.removeChild(fullBtn);
+        if (fullBtn.classList) fullBtn.classList.add("hidden");
+      }
+      return;
+    }
+    if (!fullBtn && addRectBtn && addRectBtn.parentNode) {
+      fullBtn = Data.el("button", {
+        type: "button",
+        id: "btn-add-full",
+        className: "mini-btn full-edit-btn",
+        text: "+ 전체 편집",
+      });
+      addRectBtn.parentNode.append(fullBtn);
+    }
+    if (!fullBtn) return;
+    if (fullBtn.classList) fullBtn.classList.remove("hidden");
+    if (!fullBtn.dataset.boundFullAdd) {
+      fullBtn.dataset.boundFullAdd = "1";
+      fullBtn.addEventListener("click", async () => {
+        if (!Api.can("v2_full_edit") || fullAddBusy || Store.state.runFlowBusy || Store.state.assistBusy || Store.state.freeApplyBusy) return;
+        const curPatches = Store.getPatches();
+        if (curPatches.some((x) => x.isFull)) {
+          Store.toast("이미 전체 화면 편집 영역이 추가되어 있습니다 (프로젝트당 최대 1개).");
+          renderPatchList();
+          return;
+        }
+        fullAddBusy = true;
+        renderPatchList();
+        try {
+          const res = await Store.addFullCrop();
+          if (res && res.ok) {
+            Store.toast("전체 화면 편집 영역을 추가했습니다 — 수정 지시문을 입력해 주세요.", "ok");
+          }
+        } catch (err) {
+          Store.toast(`전체 화면 영역 추가 실패: ${(err && err.message) || "요청 실패"}`, "err");
+        } finally {
+          fullAddBusy = false;
+          renderPatchList();
+        }
+      });
+    }
+    const hasFull = Array.isArray(patches) && patches.some((x) => x.isFull);
+    const locked = !!(hasFull || fullAddBusy || Store.state.runFlowBusy || Store.state.assistBusy || Store.state.freeApplyBusy);
+    fullBtn.disabled = locked;
+    fullBtn.textContent = fullAddBusy ? "추가 중…" : "+ 전체 편집";
+    fullBtn.title = hasFull
+      ? "이미 전체 화면 편집 영역이 추가되어 있습니다 (프로젝트당 최대 1개)"
+      : "전체 캔버스 [0, 0, W, H] 광원·무드 통합 편집 영역을 추가합니다";
+  }
 
   // Wave 1-B (#C99 · D745 · BL-60 ②): 프로젝트 화풍 바 로컬 편집 상태 (409 stale·폴링 재조회 시 미저장 입력 보호)
   const styleEditor = {
@@ -462,9 +645,12 @@ window.DPV2Inspector = (() => {
       return;
     }
     Store.invalidateAllSpecs();
-    const okShift = !!(res.roleSaved && !res.roleErr && !res.autoErr);
+    const failErr = res.roleErr || res.autoErr || null;
+    const okShift = !!(res.roleSaved && !failErr);
     const refSync = typeof Store.refreshAfterRefWrite === "function"
-      ? Store.refreshAfterRefWrite(okShift ? { expectedRefsRev: res.lastRev, cropIds: null, allowSelfShift: true } : {})
+      ? Store.refreshAfterRefWrite(okShift
+        ? { expectedRefsRev: res.lastRev, cropIds: null, allowSelfShift: true }
+        : (failErr ? { failedWriteInfo: { kind: "ref_role", reason: (failErr.data && failErr.data.reason) || "write_failed", error: failErr.message || "요청 실패" } } : {}))
       : Store.refreshAll(true);
     if (res.roleSaved) {
       if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(res.roleRes);
@@ -537,7 +723,9 @@ window.DPV2Inspector = (() => {
     Store.invalidateAllSpecs();
     const okShift = !!(res.changed > 0 && !res.err);
     const refSync = typeof Store.refreshAfterRefWrite === "function"
-      ? Store.refreshAfterRefWrite(okShift ? { expectedRefsRev: res.lastRev, cropIds: targetCropIds, allowSelfShift: true } : {})
+      ? Store.refreshAfterRefWrite(okShift
+        ? { expectedRefsRev: res.lastRev, cropIds: targetCropIds, allowSelfShift: true }
+        : (res.err ? { failedWriteInfo: { kind: "ref_send_all", reason: (res.err.data && res.err.data.reason) || "write_failed", error: res.err.message || "요청 실패" } } : {}))
       : Store.refreshAll(true);
     if (res.err) {
       Store.toast(`다중 참조 전송 설정 실패: ${res.err.message}`, "err");
@@ -574,7 +762,7 @@ window.DPV2Inspector = (() => {
     if (err) {
       Store.invalidateAllSpecs();
       const refSync = typeof Store.refreshAfterRefWrite === "function"
-        ? Store.refreshAfterRefWrite()
+        ? Store.refreshAfterRefWrite({ failedWriteInfo: { kind: "ref_main", reason: (err.data && err.data.reason) || "write_failed", error: err.message || "요청 실패" } })
         : Store.refreshAll(true);
       Store.toast(`대표 레퍼런스 지정 실패: ${err.message}`, "err");
       await refSync;
@@ -663,7 +851,9 @@ window.DPV2Inspector = (() => {
       }
       Store.invalidateAllSpecs();
       const refSync = typeof Store.refreshAfterRefWrite === "function"
-        ? Store.refreshAfterRefWrite(!err ? { expectedRefsRev: lastRev, cropIds: linkedCropIds, allowSelfShift: true } : {})
+        ? Store.refreshAfterRefWrite(!err
+          ? { expectedRefsRev: lastRev, cropIds: linkedCropIds, allowSelfShift: true }
+          : { failedWriteInfo: { kind: "ref_link", reason: (err.data && err.data.reason) || "write_failed", error: err.message || "요청 실패" } })
         : Store.refreshAll(true);
       if (!err) {
         const multiNote = autoSendAllCount > 0 ? " (다중 전송 자동 켜짐)" : "";
@@ -682,7 +872,7 @@ window.DPV2Inspector = (() => {
       // 응답 유실 등으로 서버 반영 여부가 불명확한 실패에서도 즉시 최신 /refs 를 다시 읽어 정합을 맞춘다
       Store.invalidateAllSpecs();
       const refSync = typeof Store.refreshAfterRefWrite === "function"
-        ? Store.refreshAfterRefWrite()
+        ? Store.refreshAfterRefWrite({ failedWriteInfo: { kind: "ref_link", reason: (err.data && err.data.reason) || "write_failed", error: err.message || "요청 실패" } })
         : Store.refreshAll(true);
       Store.toast(`레퍼런스 연결 실패: ${err.message}`, "err");
       await refSync;
@@ -711,7 +901,7 @@ window.DPV2Inspector = (() => {
     if (err) {
       Store.invalidateAllSpecs();
       const refSync = typeof Store.refreshAfterRefWrite === "function"
-        ? Store.refreshAfterRefWrite()
+        ? Store.refreshAfterRefWrite({ failedWriteInfo: { kind: "ref_unlink", reason: (err.data && err.data.reason) || "write_failed", error: err.message || "요청 실패" } })
         : Store.refreshAll(true);
       Store.toast(`연결 해제 실패: ${err.message}`, "err");
       await refSync;
@@ -761,7 +951,11 @@ window.DPV2Inspector = (() => {
       : doWrite());
     if (err) {
       Store.toast(`레퍼런스 보류 실패: ${err.message}`, "err");
-      await Store.loadRefs(true);
+      if (typeof Store.refreshAfterRefWrite === "function") {
+        await Store.refreshAfterRefWrite({ failedWriteInfo: { kind: "ref_hold", reason: (err.data && err.data.reason) || "write_failed", error: err.message || "요청 실패" } });
+      } else {
+        await Store.loadRefs(true);
+      }
       Store.emit("selection");
       return { ok: false, error: err.message };
     }
@@ -833,16 +1027,25 @@ window.DPV2Inspector = (() => {
       return { ok: false, reason: "no_selection" };
     }
     const applyMode = mode === "replace" ? "replace" : "append";
+    // BL-69 ②: [기존 연결 교체] 확인 상자 열기 전 rev 스냅샷을 고정해 대기 중 타 창 변경을 409 로 차단한다
+    const reqRoot = Store.state.root;
+    const revBeforeConfirm = Store.state.R ? (Store.state.R.rev ?? null) : null;
     if (applyMode === "replace") {
       const ok = await Data.askDialogConfirm(
         `선택한 ${sel.length}개 영역의 기존 레퍼런스 연결을 그룹 '${group.name}'의 파일로 교체할까요?\n기존에 연결되어 있던 레퍼런스는 이 그룹 파일로 바뀝니다.`,
         { title: "그룹으로 레퍼런스 교체", ok: "교체 적용", cancel: "취소" }
       );
       if (!ok) return { ok: false, cancelled: true, reason: "cancelled" };
+      if (Store.state.root !== reqRoot) return { ok: false, cancelled: true, reason: "root_changed" };
+      if (isRefWriteLocked()) {
+        Store.toast("진행 중인 레퍼런스 작업이 끝난 뒤 다시 시도해 주세요.");
+        return { ok: false, reason: "busy" };
+      }
     }
     const res = await Store.applyRefGroup(group.id, sel.map((p) => p.id), {
       mode: applyMode,
       groupName: group.name,
+      expectedRev: revBeforeConfirm,
     });
     if (res && res.ok) {
       const n = Array.isArray(res.applied) ? res.applied.length : 0;
@@ -853,6 +1056,9 @@ window.DPV2Inspector = (() => {
             ? `그룹 '${group.name}'의 파일(${skipped}개)이 레퍼런스 폴더에 없어 연결하지 않았습니다.`
             : `그룹 '${group.name}'에 적용할 실존 파일이 없습니다.`
         );
+      } else if (res.unchanged) {
+        const skipNote = skipped > 0 ? ` (없는 파일 ${skipped}개 건너뜀)` : "";
+        Store.toast(`그룹 '${group.name}'의 파일이 선택한 ${n}개 영역에 이미 그대로 연결되어 있습니다.${skipNote}`, "ok");
       } else {
         const verb = applyMode === "replace" ? "교체 연결" : "연결";
         const skipNote = skipped > 0 ? ` (없는 파일 ${skipped}개 건너뜀)` : "";
@@ -925,12 +1131,20 @@ window.DPV2Inspector = (() => {
       Store.toast("삭제할 그룹을 찾을 수 없습니다.", "err");
       return { ok: false, reason: "not_found" };
     }
+    // BL-69 ②: 삭제 확인 상자를 열기 전 rev 스냅샷을 고정해 대기 중 타 창 변경을 409 로 차단한다
+    const reqRoot = Store.state.root;
+    const revBeforeConfirm = Store.state.R ? (Store.state.R.rev ?? null) : null;
     const ok = await Data.askDialogConfirm(
       `그룹 '${group.name}'을(를) 삭제할까요?\n그룹 기록만 지워지며 보관함 파일과 영역의 레퍼런스 연결은 그대로 유지됩니다.`,
       { title: "그룹 삭제", ok: "삭제", cancel: "취소", danger: true }
     );
     if (!ok) return { ok: false, cancelled: true, reason: "cancelled" };
-    const res = await Store.deleteRefGroup(group.id);
+    if (Store.state.root !== reqRoot) return { ok: false, cancelled: true, reason: "root_changed" };
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 레퍼런스 작업이 끝난 뒤 다시 시도해 주세요.");
+      return { ok: false, reason: "busy" };
+    }
+    const res = await Store.deleteRefGroup(group.id, { expectedRev: revBeforeConfirm });
     if (res && res.ok) {
       Store.toast(`그룹 '${group.name}'을(를) 삭제했습니다.`, "ok");
     } else if (res && res.reason === "stale") {
@@ -964,6 +1178,9 @@ window.DPV2Inspector = (() => {
     const deselBtn = $("btn-deselect-patch");
     if (deselBtn) deselBtn.disabled = selIds.size === 0;
 
+    // Wave 2-A (#C103 §12.2 1번 · D781): caps.v2_full_edit === true 일 때만 [+ 전체 편집] 버튼을 DOM 에 마운트한다
+    syncFullEditHeaderButton(patches);
+
     listEl.innerHTML = "";
     if (!patches.length) {
       listEl.append(Data.el("li", { className: "vault-empty", text: "아직 수정 영역이 없습니다. 상단 [+ 추가] 또는 M 키로 그려보세요." }));
@@ -979,6 +1196,7 @@ window.DPV2Inspector = (() => {
         className: "patch-item"
           + (isPrimary ? " selected" : "")
           + (multiMode && isSel ? " multi-selected" : "")
+          + (p.isFull ? " is-full-item" : "")
           + (Array.isArray(p.failures) && p.failures.some((x) => x && typeof x === "object") ? " has-failures" : ""),
         draggable: "true",
         dataset: { patchId: p.id },
@@ -1028,6 +1246,7 @@ window.DPV2Inspector = (() => {
       }, Data.icon(purp.icon, 11));
       const nameLine = Data.el("div", { className: "patch-name-line" },
         purpIcoWrap,
+        p.isFull ? Data.el("span", { className: "patch-full-badge", title: "전체 화면 편집 영역 [0, 0, W, H]", text: "전체" }) : null,
         Data.el("span", { className: "patch-name", text: p.name, title: p.name }),
       );
 
@@ -2757,32 +2976,54 @@ window.DPV2Inspector = (() => {
       } else {
         const nameInp = $("inp-patch-name");
         if (nameInp && document.activeElement !== nameInp) nameInp.value = patch.name;
+        const kindBadge = $("patch-kind-badge");
+        if (kindBadge) {
+          kindBadge.textContent = patch.isFull ? "전체 화면" : "부분 수정";
+          kindBadge.classList.toggle("is-full", !!patch.isFull);
+        }
         const [x1, y1, x2, y2] = patch.rect;
         const rw = x2 - x1, rh = y2 - y1;
-        const af = Data.computeAutoCropFrame(patch.rect, Canvas.view.imgW || 1024, Canvas.view.imgH || 1024);
         const infoEl = $("crop-auto-info");
         if (infoEl) {
           infoEl.innerHTML = "";
-          infoEl.append(
-            Data.el("span", { text: `선택 ${rw}×${rh}px · AI 자동 크롭 ${af.w}×${af.h}px` }),
-            Data.el("span", { className: "help-tip", text: "?", title: "원본 훼손 없이 주변 맥락을 함께 보도록 128px 배수로 자동 계산됩니다." }),
-          );
+          if (patch.isFull) {
+            infoEl.append(
+              Data.el("span", { text: `전체 캔버스 ${rw}×${rh}px · [0, 0, ${rw}, ${rh}] 고정` }),
+              Data.el("span", { className: "help-tip", text: "?", title: "원본 전체(Base)를 기준으로 편집합니다 (3:1 비율 제한 면제 · auto_mask·tone 스킵)" }),
+            );
+          } else {
+            const af = Data.computeAutoCropFrame(patch.rect, Canvas.view.imgW || 1024, Canvas.view.imgH || 1024);
+            infoEl.append(
+              Data.el("span", { text: `선택 ${rw}×${rh}px · AI 자동 크롭 ${af.w}×${af.h}px` }),
+              Data.el("span", { className: "help-tip", text: "?", title: "원본 훼손 없이 주변 맥락을 함께 보도록 128px 배수로 자동 계산됩니다." }),
+            );
+          }
         }
       }
 
-      // 5종 작업 목적 그리드 (고유 시맨틱 컬러 연동)
+      // 5종(+ v2_full_edit ON 시 6번째 단독 추출) 작업 목적 그리드 (고유 시맨틱 컬러 연동 · D778 · D784)
       const pg = $("purpose-grid");
       const commonPurp = Store.getCommonOrMixed(selList, (p) => p.meta.purpose);
       const themeMode = Store.activeTheme().mode;
+      const canFullEdit = Api.can("v2_full_edit");
+      const hasSavedSoloOff = !canFullEdit && selList.some((p) => p.meta.purpose === "extract_solo");
+      const roSoloBadge = $("purpose-readonly-solo-badge");
+      const purpSub = $("purpose-card-sub");
+      if (roSoloBadge) roSoloBadge.classList.toggle("hidden", !hasSavedSoloOff);
+      if (purpSub) purpSub.classList.toggle("hidden", hasSavedSoloOff);
       if (pg) {
         pg.innerHTML = "";
-        for (const pr of Data.PURPOSES) {
+        const visiblePurps = typeof Data.visiblePurposes === "function"
+          ? Data.visiblePurposes(Api.can)
+          : Data.PURPOSES.filter((pr) => !pr.flag || Api.can(pr.flag));
+        for (const pr of visiblePurps) {
           const pc = Data.purposeColor(pr.id, themeMode);
           const pSoft = Data.hexToRgba(pc, themeMode === "light" ? 0.12 : 0.17);
           const pBorder = Data.hexToRgba(pc, themeMode === "light" ? 0.55 : 0.62);
           const btn = Data.el("button", {
             type: "button",
             className: "purpose-btn" + (!commonPurp.mixed && commonPurp.value === pr.id ? " on" : ""),
+            dataset: { purpose: pr.id },
             title: pr.hint,
             disabled: specLocked,
             style: `--p-col:${pc};--p-soft:${pSoft};--p-border:${pBorder};`,
@@ -2808,6 +3049,28 @@ window.DPV2Inspector = (() => {
           const mb = Data.el("span", { className: "mixed-badge", text: "목적 혼합됨 · 클릭 시 일괄 적용" });
           mb.style.gridColumn = "1 / -1";
           pg.append(mb);
+        }
+      }
+
+      // Wave 2-C (#C103 · D784): extract_solo 선택 + v2_smart_refs ON 시 포즈+디자인 1줄 팁 · OFF 저장본 읽기 전용 안내
+      const soloTipEl = $("purpose-solo-tip");
+      const isSoloActive = (!commonPurp.mixed && commonPurp.value === "extract_solo")
+        || (!isMulti && patch.meta.purpose === "extract_solo");
+      if (soloTipEl) {
+        if (isSoloActive && Api.can("v2_smart_refs")) {
+          soloTipEl.classList.remove("hidden");
+          soloTipEl.classList.toggle("is-readonly", hasSavedSoloOff);
+          soloTipEl.textContent = hasSavedSoloOff
+            ? "단독 추출(읽기 전용) 유지 중 · 포즈(러프/3D) + 디자인(스탠딩) 레퍼런스를 함께 연결하면 정합도가 높아집니다."
+            : "포즈(러프/3D) + 디자인(스탠딩) 레퍼런스를 함께 연결하면 정합도가 높아집니다.";
+        } else if (hasSavedSoloOff) {
+          soloTipEl.classList.remove("hidden");
+          soloTipEl.classList.add("is-readonly");
+          soloTipEl.textContent = "단독 인물 추출 기능이 꺼져 있어 기존 '단독 추출' 목적이 읽기 전용으로 유지됩니다(지시문 저장 시 목적 유지).";
+        } else {
+          soloTipEl.classList.add("hidden");
+          soloTipEl.classList.remove("is-readonly");
+          soloTipEl.textContent = "";
         }
       }
 
@@ -3098,7 +3361,9 @@ window.DPV2Inspector = (() => {
       const instEl = $("inp-instruction");
       if (instEl) {
         if (document.activeElement !== instEl) instEl.value = patch.meta.user_instruction_ko || "";
-        instEl.placeholder = curPurp.placeholder;
+        instEl.placeholder = (patch.isFull && curPurp.id !== "extract_solo")
+          ? "예: 전체 캔버스에 따뜻한 석양 역광과 바닥 접점 그림자를 자연스럽게 통합해줘"
+          : curPurp.placeholder;
         instEl.disabled = specLocked;
       }
       // Wave 1-C (D740 ②): 연결된 파일이 속한 그룹의 subject_ko 1클릭 삽입 칩
@@ -3129,12 +3394,16 @@ window.DPV2Inspector = (() => {
         blockedEl.classList.toggle("hidden", !showBlocked);
         if (showBlocked) {
           if (patch.meta.needsApplyForSpec) {
-            blockedEl.textContent = "새로 추가한 영역입니다 — 무료 [합성 적용] 후 지시문 저장 및 AI 작성을 사용할 수 있습니다.";
+            blockedEl.textContent = patch.isFull
+              ? "새로 추가한 전체 화면 영역입니다 — 지시문을 적은 뒤 생성하거나 무료 [합성 적용] 후 AI 작성을 사용할 수 있습니다."
+              : "새로 추가한 영역입니다 — 무료 [합성 적용] 후 지시문 저장 및 AI 작성을 사용할 수 있습니다.";
           } else if (patch.meta.rawNeedsConfirm) {
             blockedEl.textContent = "레퍼런스가 바뀌어 저장하지 못한 원문 프롬프트 확인이 필요합니다 — 아래 원문의 그림 번호(@imageN)를 확인한 뒤 [저장]을 눌러 주세요.";
           } else if (assistErr) {
             const baseWhy = (patch.meta.specState === "blocked" && patch.meta.specWhy) ? ` (${patch.meta.specWhy})` : "";
             blockedEl.textContent = `AI 프롬프트 작성 실패: ${assistErr}${baseWhy}`;
+          } else if (isFullEmptyInstruction(patch)) {
+            blockedEl.textContent = patch.meta.specWhy || "전체 화면 편집은 지시문을 적거나 영문 프롬프트를 직접 입력해 주세요.";
           } else {
             blockedEl.textContent = patch.meta.specWhy || "지시문에 맞는 최신 프롬프트가 필요합니다. [AI 스마트 프롬프트 미리 작성] 또는 생성 시 자동 작성됩니다.";
           }
@@ -3349,6 +3618,39 @@ window.DPV2Inspector = (() => {
         }
       }
 
+      // Wave 2-A (#C103 §12.2 4번 · D758): 서버 계산 request_size 상시 1줄 + low_res_warn === true 비차단 배지 (+ request_problem)
+      const fullSizeBox = $("full-request-size-box");
+      if (fullSizeBox) {
+        fullSizeBox.innerHTML = "";
+        const showFullSize = !isMulti && patch.isFull && Array.isArray(patch.requestSize) && patch.requestSize.length === 2;
+        fullSizeBox.classList.toggle("hidden", !showFullSize);
+        if (showFullSize) {
+          const [fx1, fy1, fx2, fy2] = patch.rect;
+          const origW = Math.max(1, Math.round(fx2 - fx1));
+          const origH = Math.max(1, Math.round(fy2 - fy1));
+          const [reqW, reqH] = patch.requestSize;
+          fullSizeBox.append(Data.el("div", {
+            className: "full-req-size-line",
+            id: "full-request-size-info",
+            text: `요청 크기 ${reqW}×${reqH} · 원화 ${origW}×${origH}`,
+          }));
+          if (patch.lowResWarn === true) {
+            fullSizeBox.append(Data.el("div", {
+              className: "full-low-res-warn",
+              id: "full-low-res-warn",
+              text: "고해상도 전체 편집 — Seedream 5.5 · 4K 또는 Ideogram 4.6 권장",
+            }));
+          }
+          if (patch.requestProblem) {
+            fullSizeBox.append(Data.el("div", {
+              className: "full-req-problem",
+              id: "full-request-problem",
+              text: patch.requestProblem,
+            }));
+          }
+        }
+      }
+
       // V2-B 서버 상태 배너 리스트 (반영 필요 · 비율 안 맞음 · 못 쓰는 모델 · 상한 낮춤 · AI 작성본 재작성 · 파일/항목 오류)
       const cgStatusEl = $("crop-gen-status-list");
       if (cgStatusEl) {
@@ -3417,17 +3719,24 @@ window.DPV2Inspector = (() => {
           if (ratioBadList.length) {
             const nearest = ratioBadList.length === 1 && ratioBadList[0].cropGenRatio.nearest
               ? ` (권장 ${ratioBadList[0].cropGenRatio.nearest})` : "";
-            const allLocked = ratioBadList.every((p) => p.locked);
-            const targetIds = ratioBadList.filter((p) => !p.locked).map((p) => p.id);
+            const targetIds = ratioBadList.filter((p) => !p.locked && !p.isFull).map((p) => p.id);
+            const allFull = ratioBadList.every((p) => p.isFull);
+            const allBlocked = targetIds.length === 0;
             banners.push(Data.el("div", { className: "cg-banner warn" },
-              Data.el("span", { text: ratioBadList.length > 1 ? `비율 안 맞음 (${ratioBadList.length}개 영역)` : `비율 안 맞음${nearest} — 생성 전 넓히기가 필요합니다` }),
+              Data.el("span", {
+                text: allFull
+                  ? `전체 화면 비율 안 맞음${nearest} — 캔버스 고정이라 다른 비율 모델을 선택해 주세요`
+                  : (ratioBadList.length > 1 ? `비율 안 맞음 (${ratioBadList.length}개 영역)` : `비율 안 맞음${nearest} — 생성 전 넓히기가 필요합니다`),
+              }),
               Data.el("button", {
                 type: "button",
                 id: "btn-model-ratio-fit",
                 className: "mini-btn accent-outline",
                 text: "모델 비율로 넓히기",
-                disabled: allLocked || modelLocked,
-                title: allLocked ? "영역 잠금을 해제한 뒤 넓힐 수 있습니다" : "해당 패치 효과 모델의 허용 비율에 맞게 영역 넓히기",
+                disabled: allBlocked || modelLocked,
+                title: allFull
+                  ? "전체 화면 편집 영역은 캔버스 전체로 고정되어 비율을 변경할 수 없습니다"
+                  : (allBlocked ? "영역 잠금을 해제한 뒤 넓힐 수 있습니다" : "해당 패치 효과 모델의 허용 비율에 맞게 영역 넓히기"),
                 onClick: async () => {
                   // #C43-6 보강: 각 영역마다 쓰기 큐 내부에서 최신 좌표를 다시 읽고 계산·저장한다
                   for (const cid of targetIds) {
@@ -3553,6 +3862,9 @@ window.DPV2Inspector = (() => {
       if (tlDesc) tlDesc.textContent = tl.detail;
       if (tlFix) tlFix.classList.toggle("hidden", tl.level === "ok" || tl.level === "none");
 
+      // Wave 2-C (#C103 §12.2 6번 · D780): solo:true ★ 후보 + v2_postprocess ON + 배경 제거 미적용 시 RMBG 2.0 1클릭 CTA
+      renderSoloRmbgCta($("compare-solo-rmbg-cta"), patch, activeCand, "btn-compare-solo-rmbg", true);
+
       // 후보 카드 그리드
       const cgrid = $("cand-grid");
       if (cgrid) {
@@ -3566,13 +3878,15 @@ window.DPV2Inspector = (() => {
 
           const candModelTag = Data.formatCandidateModelTag(cand);
           const hasPostOn = !!(cand.post && cand.post.on);
+          const isSoloCand = cand.solo === true;
           const postTitle = hasPostOn ? `후보정 적용 중 (${cand.post.label || cand.post.tool || "후보정"})` : "";
-          const modelRow = (candModelTag || cand.old_cell || hasPostOn)
+          const modelRow = (candModelTag || cand.old_cell || hasPostOn || isSoloCand)
             ? Data.el("div", {
               className: "cand-model-row",
-              title: `${candModelTag || "모델 기록 없음"}${cand.old_cell ? " · 현재 설정과 다른 옛 조건" : ""}${postTitle ? ` · ${postTitle}` : ""}`,
+              title: `${candModelTag || "모델 기록 없음"}${isSoloCand ? " · 단독 인물 추출 후보" : ""}${cand.old_cell ? " · 현재 설정과 다른 옛 조건" : ""}${postTitle ? ` · ${postTitle}` : ""}`,
             },
               candModelTag ? Data.el("span", { className: "cand-model-pill", text: candModelTag }) : null,
+              isSoloCand ? Data.el("span", { className: "cand-solo-badge", text: "단독", title: "단독 인물 추출 틀(dp-body/solo-1)로 생성된 후보" }) : null,
               hasPostOn ? Data.el("span", { className: "cand-post-badge", text: "후보정", title: postTitle }) : null,
               cand.old_cell ? Data.el("span", { className: "cand-old-badge", text: "옛 조건" }) : null,
             )
@@ -3652,7 +3966,12 @@ window.DPV2Inspector = (() => {
             target: "#model-card",
           },
           { label: "참고 레퍼런스", val: `${files.length}장 연결`, target: "#ref-drop-slot" },
-          { label: "수정 지시", val: patch.meta.user_instruction_ko || "(기본 템플릿)", target: "#prompt-card" },
+          {
+            label: "수정 지시",
+            val: patch.meta.user_instruction_ko
+              || (patch.isFull ? (patch.meta.body_en ? "(직접 입력 프롬프트)" : "(지시문 필요)") : "(기본 템플릿)"),
+            target: "#prompt-card",
+          },
         ];
         for (const it of items) {
           sj.append(Data.el("button", {
@@ -3841,6 +4160,7 @@ window.DPV2Inspector = (() => {
     }
 
     // Forge 후처리 도구 섹션 (#C24 8~17 · 다중 선택 중 주 패치에 후보가 없어도 ★ 대상이 있으면 노출)
+    renderSoloRmbgCta($("retouch-solo-rmbg-cta"), canRetouch ? patch : null, canRetouch ? activeCand : null, "btn-retouch-solo-rmbg");
     if (canRetouch || hasBatchPost) {
       renderPostprocessSection(patch, activeCand, activePicked);
     }
@@ -4903,13 +5223,13 @@ window.DPV2Inspector = (() => {
     if (el) el.focus();
   }
 
-  // Wave 1-C (D740 ② · #C100 · Codex #A14-2): 우측 「지시 · 모델」 탭 subject_ko 1클릭 삽입 칩
+  // Wave 1-C (D740 ② · #C100 · Codex #A14-2 · BL-69 ①): 우측 「지시 · 모델」 탭 subject_ko 1클릭 삽입 칩
   // 기존 반영 영역의 최초 GET /spec 완료 전에 빈 칸에 삽입해 서버 지시문을 덮어쓰는 일을 차단한다.
+  // 다중 선택 목적 변경 등으로 dirtySpec 만 켜진 미로드 영역에서도 칩이 열리지 않도록 dirtySpec 예외를 두지 않는다.
   function isSubjectInsertSpecPending(patch) {
     if (!patch || !patch.meta || !Api.can("v2_spec_edit")) return false;
     if (patch.meta.needsApplyForSpec) return false;
     if (patch.meta.specLoaded) return false;
-    if (patch.meta.dirtySpec || (patch.meta.dirtyFields && patch.meta.dirtyFields.instruction)) return false;
     if (typeof patch.meta.lastSpecSeen === "string" && patch.meta.lastSpecSeen) return false;
     return true;
   }
@@ -4919,17 +5239,19 @@ window.DPV2Inspector = (() => {
     if (Store.state.runFlowBusy || Store.state.assistBusy) return;
     const text = String(subjectKo).trim();
     if (!text) return;
+    let didLoadSpec = false;
     if (isSubjectInsertSpecPending(patch)) {
       const reqRoot = Store.state.root;
-      const loaded = await Store.loadSpec(patch.id, false);
+      await Store.loadSpec(patch.id, false);
       if (Store.state.root !== reqRoot || Store.state.primaryId !== patch.id) return;
-      if (!loaded && !patch.meta.specLoaded && !patch.meta.needsApplyForSpec) {
+      if (!patch.meta.needsApplyForSpec && (!patch.meta.specLoaded || patch.meta._lastLoadOk === false)) {
         Store.toast("기존 지시문을 아직 불러오지 못했습니다 — 잠시 후 다시 눌러 주세요.", "err");
         return;
       }
+      didLoadSpec = true;
     }
     const el = $("inp-instruction");
-    const cur = (el && document.activeElement === el)
+    const cur = (el && document.activeElement === el && !didLoadSpec)
       ? el.value
       : (patch.meta.user_instruction_ko || "");
     const sep = cur && !/[\s\n]$/.test(cur) ? " " : "";
@@ -5009,27 +5331,48 @@ window.DPV2Inspector = (() => {
     let retriedApply = false;
     let didApply = false;
     const calledIds = new Set();
+    let focusAfterUnlock = null;
     Store.state.assistBusy = true;
     Store.emit("selection");
     let written = 0;
     let aborted = false;
     const failedAssist = [];
+    const preRefWrites = typeof Store.captureActiveRefWrites === "function" ? Store.captureActiveRefWrites() : null;
     try {
       // #C26-4 · #C30-4: 직전에 줄 서 있던 목적·AI 자동 즉시 저장이 알림 없이 빠지지 않도록 완료를 기다리고,
       // 선행 조회·저장이 실패로 끝난 영역은 서버의 옛 목적/설정으로 작성되지 않도록 이번 클릭의 작성에서 제외한다
       const quickRes = await Store.awaitPendingQuickSpecs();
       const failedQuickIds = new Set((quickRes && Array.isArray(quickRes.failedCropIds)) ? quickRes.failedCropIds : []);
-      // Wave 1-A (D746 · D752 · Codex #1/#5): v2_smart_refs ON 에서만 수동 [AI 프롬프트 미리 작성] 직전
-      // 진행 중 쓰기 대기 + /refs 강제 재조회로 다른 탭의 역할/send_all 변경까지 포착하고,
-      // status === "pending" 이면 먼저 무료 반영한 뒤 최신 /spec 으로 작성한다(플래그 OFF 시 기존 동작 불변).
-      if (force && Api.can("v2_smart_refs")) {
-        if (typeof Store.ensureFreshRefsAfterWrite === "function") {
-          const refsFresh = await Store.ensureFreshRefsAfterWrite({ forceReload: true });
-          if (!refsFresh) {
+      // Wave 1-A (D746 · D752 · Codex #1/#5) · BL-69 ③ · Codex #A15-2:
+      // 수동 [AI 프롬프트 미리 작성](force=true) 직전 진행 중이거나 dirty 인 레퍼런스 쓰기 완료·실패 확인은 플래그와 무관하게 수행하고,
+      // 강제 /refs 재조회 및 스마트 참조 pending 선행 무료 반영만 v2_smart_refs ON 에서 수행한다(플래그 OFF 평상시 불필요한 /refs 0회 유지).
+      const smartRefsOn = Api.can("v2_smart_refs");
+      const hasPendingOrActiveRefWrite = !!(
+        (Array.isArray(preRefWrites) && preRefWrites.length > 0)
+        || (typeof Store.hasActiveRefWrite === "function" && Store.hasActiveRefWrite())
+      );
+      if (force && (smartRefsOn || hasPendingOrActiveRefWrite) && typeof Store.ensureFreshRefsAfterWrite === "function") {
+        const refsRes = await Store.ensureFreshRefsAfterWrite({
+          forceReload: smartRefsOn,
+          preCapturedWrites: preRefWrites,
+          returnDetail: true,
+        });
+        const refsOk = (typeof refsRes === "object" && refsRes !== null) ? !!refsRes.ok : !!refsRes;
+        if (!refsOk) {
+          if (refsRes && refsRes.writeFailed) {
+            Store.toast(
+              refsRes.kind === "group_apply"
+                ? "방금 요청한 그룹 적용이 반영되지 않아 AI 프롬프트 작성을 중단했습니다 — 최신 레퍼런스 연결을 확인한 뒤 다시 눌러 주세요."
+                : "방금 요청한 레퍼런스 변경이 반영되지 않아 AI 프롬프트 작성을 중단했습니다 — 최신 연결을 확인한 뒤 다시 눌러 주세요.",
+              "err"
+            );
+          } else {
             Store.toast("최신 레퍼런스 상태를 읽지 못했습니다 — 잠시 후 다시 눌러 주세요.", "err");
-            return { ok: false, count: 0, attempted: 0, calledIds: [], failed: failedAssist, aborted: true, didApply: false };
           }
+          return { ok: false, count: 0, attempted: 0, calledIds: [], failed: failedAssist, aborted: true, didApply: false };
         }
+      }
+      if (force && Api.can("v2_smart_refs")) {
         if (allowApplyRetry && !retriedApply) {
           const hasPendingSmartRefs = list.some((p) => {
             if (!p || !p.meta || p.meta.needsApplyForSpec) return false;
@@ -5084,6 +5427,13 @@ window.DPV2Inspector = (() => {
           Store.toast(`${p.name}: 직전 설정을 저장하지 못해 이번 AI 프롬프트 작성에서 제외했습니다 — 다시 선택한 뒤 시도해 주세요.`, "err");
           continue;
         }
+        // Codex #A15-3: 미반영 새 전체 화면 영역은 서버 스펙이 없으므로 불필요한 409 GET /spec 전에 로컬 빈 입력을 먼저 차단하고 입력란에 포커스를 준다
+        if (p.isFull && p.meta.needsApplyForSpec && isFullMissingInstForAssist(p)) {
+          focusAfterUnlock = { patch: p, preferInstruction: true };
+          Store.toast("전체 화면 편집은 지시문을 적거나 영문 프롬프트를 직접 입력해 주세요.", "err");
+          aborted = true;
+          break;
+        }
         if (!p.meta.specLoaded || p.meta._lastLoadOk === false) {
           await Store.loadSpec(p.id, true);
           if (!p.meta._lastLoadOk && !p.meta.needsApplyForSpec) {
@@ -5093,7 +5443,19 @@ window.DPV2Inspector = (() => {
           }
         }
         if (p.meta.needsApplyForSpec) {
-          Store.toast(`${p.name}: 새로 추가한 영역입니다 — 먼저 무료 [합성 적용] 후 AI 작성을 사용할 수 있습니다.`, "err");
+          if (p.isFull && isFullMissingInstForAssist(p)) {
+            focusAfterUnlock = { patch: p, preferInstruction: true };
+            Store.toast("전체 화면 편집은 지시문을 적거나 영문 프롬프트를 직접 입력해 주세요.", "err");
+          } else {
+            Store.toast(`${p.name}: 새로 추가한 영역입니다 — 먼저 무료 [합성 적용] 후 AI 작성을 사용할 수 있습니다.`, "err");
+          }
+          aborted = true;
+          break;
+        }
+        // Wave 2-A (#C103 §12.2 3번 · D781 · Codex #A15-4): 전체 화면 크롭의 빈 지시문(이전 AI 작성본 잔류 포함)은 400 no_instruction 전에 안내 + 포커스
+        if (isFullMissingInstForAssist(p)) {
+          focusAfterUnlock = { patch: p, preferInstruction: true };
+          Store.toast("전체 화면 편집은 지시문을 적거나 영문 프롬프트를 직접 입력해 주세요.", "err");
           aborted = true;
           break;
         }
@@ -5270,6 +5632,10 @@ window.DPV2Inspector = (() => {
     } finally {
       Store.state.assistBusy = false;
       Store.emit("selection");
+      if (focusAfterUnlock) {
+        if (focusAfterUnlock.patch) focusFullInstructionInput(focusAfterUnlock.patch, { preferInstruction: !!focusAfterUnlock.preferInstruction });
+        else focusFullInstructionInput(focusAfterUnlock);
+      }
     }
   }
 
@@ -5460,6 +5826,8 @@ window.DPV2Inspector = (() => {
       return false;
     };
 
+    let focusAfterUnlock = null;
+    const preRefWrites = typeof Store.captureActiveRefWrites === "function" ? Store.captureActiveRefWrites() : null;
     Store.state.runFlowBusy = true;
     Store.emit("selection");
     try {
@@ -5473,11 +5841,25 @@ window.DPV2Inspector = (() => {
         Store.toast(`${names}: 직전 설정을 저장하지 못해 생성을 중단했습니다 — 다시 선택한 뒤 시도해 주세요.`, "err");
         return;
       }
-      // #C30-3 · Wave 1-A (Codex #1): 레퍼런스 쓰기 직후 재조회 대기 + 스마트 참조 ON 에서는 타 탭 변경 포착을 위해 /refs 강제 재조회
+      // #C30-3 · Wave 1-A (Codex #1) · BL-69 ③: 레퍼런스·그룹 쓰기 대기 중 선행 쓰기가 409/실패로 끝나면 옛 연결로 승인 상자까지 가지 않게 즉시 중단
       if (typeof Store.ensureFreshRefsAfterWrite === "function") {
-        const refsFresh = await Store.ensureFreshRefsAfterWrite({ forceReload: Api.can("v2_smart_refs") });
-        if (!refsFresh) {
-          Store.toast("최신 레퍼런스 상태를 읽지 못했습니다 — 잠시 후 다시 눌러 주세요.", "err");
+        const refsRes = await Store.ensureFreshRefsAfterWrite({
+          forceReload: Api.can("v2_smart_refs"),
+          preCapturedWrites: preRefWrites,
+          returnDetail: true,
+        });
+        const refsOk = (typeof refsRes === "object" && refsRes !== null) ? !!refsRes.ok : !!refsRes;
+        if (!refsOk) {
+          if (refsRes && refsRes.writeFailed) {
+            Store.toast(
+              refsRes.kind === "group_apply"
+                ? "방금 요청한 그룹 적용이 반영되지 않아 생성을 중단했습니다 — 최신 레퍼런스 연결을 확인한 뒤 다시 눌러 주세요."
+                : "방금 요청한 레퍼런스 변경이 반영되지 않아 생성을 중단했습니다 — 최신 연결을 확인한 뒤 다시 눌러 주세요.",
+              "err"
+            );
+          } else {
+            Store.toast("최신 레퍼런스 상태를 읽지 못했습니다 — 잠시 후 다시 눌러 주세요.", "err");
+          }
           return;
         }
       }
@@ -5522,8 +5904,18 @@ window.DPV2Inspector = (() => {
           return true;
         };
 
+        // Codex #A15-3: 미반영 새 전체 화면 영역(needsApplyForSpec)은 서버에 기존 스펙이 없으므로
+        // 다른 영역의 지시문 저장이나 선행 무료 반영을 실행하기 전에 로컬 빈 입력을 먼저 차단하고 입력란에 포커스를 준다
+        const emptyNewFullTarget = targets.find((p) => p.isFull && p.meta.needsApplyForSpec && isFullEmptyInstruction(p));
+        if (emptyNewFullTarget) {
+          focusAfterUnlock = emptyNewFullTarget;
+          Store.toast("전체 화면 편집은 지시문을 적거나 영문 프롬프트를 직접 입력해 주세요.", "err");
+          return;
+        }
+
         const hasPendingNewWithEdits = targets.some((p) => p.meta.needsApplyForSpec && (
-          p.meta.dirtySpec || p.meta.rawDirty
+          p.isFull
+          || p.meta.dirtySpec || p.meta.rawDirty
           || !!(p.meta.user_instruction_ko || "").trim()
           || p.meta.purpose !== "correct"
           || !p.meta.aiAuto
@@ -5540,6 +5932,15 @@ window.DPV2Inspector = (() => {
           if (!ap.ok) return;
           // 반영 후 모든 대상 영역의 최신 seen·crop_sig·state 수신 (하나라도 조회 실패 시 승인 전 중단 — #C26-3)
           if (!(await reloadTargetSpecs(targets))) return;
+        }
+
+        // Wave 2-A (#C103 §12.2 3번 · D781): 전체 화면 크롭은 지시문과 직접 영문 원문이 모두 비어 있으면
+        // AI 작성 400 no_instruction·승인 상자 전에 안내 토스트 + 입력 칸 포커스로 차단한다
+        const emptyFullTarget = targets.find(isFullEmptyInstruction);
+        if (emptyFullTarget) {
+          focusAfterUnlock = emptyFullTarget;
+          Store.toast("전체 화면 편집은 지시문을 적거나 영문 프롬프트를 직접 입력해 주세요.", "err");
+          return;
         }
 
         if (checkRawConfirmPending()) return;
@@ -5675,6 +6076,10 @@ window.DPV2Inspector = (() => {
     } finally {
       Store.state.runFlowBusy = false;
       Store.emit("selection");
+      if (focusAfterUnlock) {
+        if (focusAfterUnlock.patch) focusFullInstructionInput(focusAfterUnlock.patch, { preferInstruction: !!focusAfterUnlock.preferInstruction });
+        else focusFullInstructionInput(focusAfterUnlock);
+      }
     }
   }
 
@@ -5693,6 +6098,8 @@ window.DPV2Inspector = (() => {
     // Codex #A14-6: 클릭 당시 실패 카드가 실제로 그리고 있던 실패 ID 집합을 고정한다
     const shownIdsAtClick = lastRenderedFailureIds.length ? lastRenderedFailureIds.slice() : initialIds.slice();
 
+    let focusAfterUnlock = null;
+    const preRefWrites = typeof Store.captureActiveRefWrites === "function" ? Store.captureActiveRefWrites() : null;
     Store.state.runFlowBusy = true;
     Store.emit("selection");
     try {
@@ -5726,13 +6133,23 @@ window.DPV2Inspector = (() => {
         return { ok: true };
       };
 
-      // Codex #2 (BL-46·BL-53): 레퍼런스 쓰기(/refs)와 최신 계획 조회 사이 경합이 없도록
-      // 계획 조회 전후의 refsWriteEpoch 를 비교해 도중 시작된 레퍼런스 쓰기까지 대기·재동기화한다
+      // Codex #2 (BL-46·BL-53) · BL-69 ③: 레퍼런스 쓰기(/refs)와 최신 계획 조회 사이 경합이 없도록
+      // 계획 조회 전후의 refsWriteEpoch 를 비교해 도중 시작된 레퍼런스 쓰기까지 대기·재동기화하며, 선행 쓰기 실패 시 즉시 중단한다
       const syncRefsAndPlan = async (allowedIds = null) => {
         for (let round = 0; round < 3; round += 1) {
           if (typeof Store.ensureFreshRefsAfterWrite === "function") {
-            const refsFresh = await Store.ensureFreshRefsAfterWrite();
-            if (!refsFresh) {
+            const refsRes = await Store.ensureFreshRefsAfterWrite({ preCapturedWrites: preRefWrites, returnDetail: true });
+            const refsOk = (typeof refsRes === "object" && refsRes !== null) ? !!refsRes.ok : !!refsRes;
+            if (!refsOk) {
+              if (refsRes && refsRes.writeFailed) {
+                Store.toast(
+                  refsRes.kind === "group_apply"
+                    ? "방금 요청한 그룹 적용이 반영되지 않아 재시도를 중단했습니다 — 최신 레퍼런스 연결을 확인한 뒤 다시 눌러 주세요."
+                    : "방금 요청한 레퍼런스 변경이 반영되지 않아 재시도를 중단했습니다 — 최신 연결을 확인한 뒤 다시 눌러 주세요.",
+                  "err"
+                );
+                return { ok: false, reason: "refs_write_failed" };
+              }
               Store.toast("최신 레퍼런스 상태를 읽지 못했습니다 — 잠시 후 다시 눌러 주세요.", "err");
               return { ok: false, reason: "refs_stale" };
             }
@@ -5855,6 +6272,10 @@ window.DPV2Inspector = (() => {
     } finally {
       Store.state.runFlowBusy = false;
       Store.emit("selection");
+      if (focusAfterUnlock) {
+        if (focusAfterUnlock.patch) focusFullInstructionInput(focusAfterUnlock.patch, { preferInstruction: !!focusAfterUnlock.preferInstruction });
+        else focusFullInstructionInput(focusAfterUnlock);
+      }
     }
   }
 
@@ -6154,9 +6575,12 @@ window.DPV2Inspector = (() => {
             return;
           }
           // 다른 일반 칸(지시문·목적·AI 자동)이 바뀌어 있었다면 그 칸만 원문 없이 저장하고 원문 확인을 안내
+          // D778: 목적을 바꾸지 않았으면 purpose 키를 생략한다
+          const generalFields = ["instruction", "aiAuto"];
+          if (p0.meta.dirtyFields && p0.meta.dirtyFields.purpose) generalFields.unshift("purpose");
           try {
             const res = await Store.savePatchSpec(p0, {
-              fields: ["purpose", "instruction", "aiAuto"],
+              fields: generalFields,
             });
             if (res && res.unsupported) {
               Store.toast(res.reason, "err");
@@ -6728,6 +7152,22 @@ window.DPV2Inspector = (() => {
       if (!el) return;
       const isMaskStackCtrl = typeof stackBuilder === "function";
       const isTransformCtrl = ["dx", "dy", "scale", "rot"].includes(key);
+      // BL-67 ①: 마스크 스택 슬라이더 끌기 시작 시점의 stack.at 을 고정해 드래그 중 타 창 저장이 폴링으로 들어와도 409 없이 덮지 않도록 보호한다
+      let pointerDownSeen = null;
+      if (isMaskStackCtrl) {
+        el.addEventListener("pointerdown", () => {
+          const p = Store.primaryPatch();
+          const cand = Store.currentCandidate(p);
+          if (!p || !cand || !Api.can("v2_mask_stack") || !Store.isCandidatePicked(p, cand)) {
+            pointerDownSeen = null;
+            return;
+          }
+          const entry = Store.getMaskStackState(cand.key);
+          pointerDownSeen = (entry && entry.loaded && !entry.error)
+            ? ((entry.stack && typeof entry.stack.at === "string") ? entry.stack.at : "")
+            : null;
+        });
+      }
       el.addEventListener("input", (e) => {
         const p = Store.primaryPatch();
         const cand = Store.currentCandidate(p);
@@ -6744,6 +7184,22 @@ window.DPV2Inspector = (() => {
         }
         if (isMaskStackCtrl && Store.isCandidatePicked(p, cand)) {
           if (!f._stackDraft) f._stackDraft = {};
+          if (!f._stackDraftSeen) f._stackDraftSeen = {};
+          if (!f._stackDraft[key]) {
+            let baseSeen = pointerDownSeen;
+            const entry = Api.can("v2_mask_stack") ? Store.getMaskStackState(cand.key) : null;
+            if (baseSeen === null && entry && entry.loaded && !entry.error) {
+              baseSeen = (entry.stack && typeof entry.stack.at === "string") ? entry.stack.at : "";
+            }
+            if (typeof baseSeen === "string") {
+              f._stackDraftSeen[key] = baseSeen;
+              if (f._stackDraftNoBase) delete f._stackDraftNoBase[key];
+            } else if (entry && entry.error) {
+              // Codex #A15-5: 첫 조회 오류 상태에서 시작한 드래그는 시작 판이 없으므로 change 시 덮어쓰지 않고 재조회만 수행한다
+              if (!f._stackDraftNoBase) f._stackDraftNoBase = {};
+              f._stackDraftNoBase[key] = true;
+            }
+          }
           f._stackDraft[key] = true;
           if (Canvas && typeof Canvas.ensureMaskSessionForPreview === "function") {
             Canvas.ensureMaskSessionForPreview(p, cand);
@@ -6765,41 +7221,81 @@ window.DPV2Inspector = (() => {
         }
         Store.emit("filters");
       });
-      // #C24-3 · #C24-5: 마스크 필터 스택 슬라이더(페더·4면 페이드·불투명도)는 놓았을 때(change) 바꾼 칸만 1회 저장한다
+      // #C24-3 · #C24-5 · BL-67 ①: 마스크 필터 스택 슬라이더(페더·4면 페이드·불투명도)는 놓았을 때(change) 끌기 시작 at 과 함께 바꾼 칸만 1회 저장한다
       if (isMaskStackCtrl) {
-        const releaseUnchangedDraft = () => {
+        const releaseUnchangedDraft = (isBlur = false) => {
           const p = Store.primaryPatch();
           const cand = Store.currentCandidate(p);
-          if (!p || !cand) return;
+          if (!p || !cand) {
+            if (isBlur) pointerDownSeen = null;
+            return;
+          }
           const f = Store.getCandidateFilters(p, cand);
-          if (!f || !f._stackDraft || !f._stackDraft[key]) return;
+          if (!f || !f._stackDraft || !f._stackDraft[key]) {
+            if (isBlur) pointerDownSeen = null;
+            return;
+          }
           if (!Api.can("v2_mask_stack")) {
+            pointerDownSeen = null;
             delete f._stackDraft[key];
+            if (f._stackDraftSeen) delete f._stackDraftSeen[key];
             if (Canvas && typeof Canvas.renderMaskPreview === "function") Canvas.renderMaskPreview();
             return;
           }
           const entry = Store.getMaskStackState(cand.key);
+          const curAt = (entry && entry.loaded && entry.stack && typeof entry.stack.at === "string") ? entry.stack.at : "";
+          const snapAt = (f._stackDraftSeen && typeof f._stackDraftSeen[key] === "string") ? f._stackDraftSeen[key] : null;
+          // 드래그 중 다른 창이 저장해 stack.at 이 바뀌었으면 change 에서 409 를 내야 하므로 초안 스냅샷을 해제하지 않는다
+          if (snapAt !== null && entry && entry.loaded && curAt !== snapAt) return;
           const savedVal = getSavedStackFieldValue(entry && entry.loaded ? entry.stack : null, key);
           if (savedVal !== null && Math.abs((Number(f[key]) || 0) - savedVal) < 0.05) {
+            pointerDownSeen = null;
             delete f._stackDraft[key];
+            if (f._stackDraftSeen) delete f._stackDraftSeen[key];
             if (Canvas && typeof Canvas.renderMaskPreview === "function") Canvas.renderMaskPreview();
           }
         };
-        el.addEventListener("pointerup", releaseUnchangedDraft);
-        el.addEventListener("blur", releaseUnchangedDraft);
+        el.addEventListener("pointerup", () => releaseUnchangedDraft(false));
+        el.addEventListener("blur", () => releaseUnchangedDraft(true));
         el.addEventListener("change", async (e) => {
           const p = Store.primaryPatch();
           const cand = Store.currentCandidate(p);
+          const downSeen = pointerDownSeen;
+          pointerDownSeen = null;
           if (!p || !cand) return;
           const f = Store.getCandidateFilters(p, cand);
+          const snapSeen = (f && f._stackDraftSeen && typeof f._stackDraftSeen[key] === "string")
+            ? f._stackDraftSeen[key]
+            : (typeof downSeen === "string" ? downSeen : null);
+          const hadNoBaseOnStart = !!(f && f._stackDraftNoBase && f._stackDraftNoBase[key]);
           if (f && f._stackDraft) delete f._stackDraft[key];
+          if (f && f._stackDraftSeen) delete f._stackDraftSeen[key];
+          if (f && f._stackDraftNoBase) delete f._stackDraftNoBase[key];
           if (!Api.can("v2_mask_stack") || !Store.isCandidatePicked(p, cand)) {
+            if (Canvas && typeof Canvas.renderMaskPreview === "function") Canvas.renderMaskPreview();
+            return;
+          }
+          // Codex #A15-5: 첫 조회 실패 등으로 드래그 시작 판(at)을 확보하지 못한 조작은
+          // 최신 at 으로 바로 덮어쓰지 않고 재조회만 수행해 최신 서버 값을 화면에 먼저 반영한다
+          const entryNow = Store.getMaskStackState(cand.key);
+          if (snapSeen === null && (hadNoBaseOnStart || !entryNow || !entryNow.loaded || !!entryNow.error)) {
+            await Store.loadMaskStack(p.id, cand.key, true);
+            const afterEntry = Store.getMaskStackState(cand.key);
+            if (afterEntry && afterEntry.loaded && !afterEntry.error) {
+              Store.syncCandidateFiltersFromStack(p.id, cand.key, afterEntry.stack);
+              Store.toast("최신 마스크 설정을 먼저 불러왔습니다 — 확인 후 다시 조절해 주세요.");
+            } else {
+              Store.toast((afterEntry && afterEntry.error) || "마스크 설정을 먼저 읽지 못해 저장을 중단했습니다.", "err");
+            }
+            Store.emit("filters");
             if (Canvas && typeof Canvas.renderMaskPreview === "function") Canvas.renderMaskPreview();
             return;
           }
           const payload = stackBuilder(Number(e.target.value));
           if (!payload) return;
-          await Store.updateMaskStack(p.id, cand.key, Object.assign({ op: "set" }, payload));
+          const reqBody = Object.assign({ op: "set" }, payload);
+          if (snapSeen !== null) reqBody.seen = snapSeen;
+          await Store.updateMaskStack(p.id, cand.key, reqBody);
         });
       }
     };

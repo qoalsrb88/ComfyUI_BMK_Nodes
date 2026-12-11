@@ -436,7 +436,11 @@ window.DPV2Api = (() => {
     const data = await readJson(res);
     if (res.status === 409 && data) return Object.assign({ conflict: true }, data);
     if (!res.ok || data.unreadable) {
-      throw Object.assign(new Error(data.error || `마스크 저장 실패 (HTTP ${res.status})`), { status: res.status, data });
+      throw Object.assign(new Error(data.error || `마스크 저장 실패 (HTTP ${res.status})`), {
+        status: res.status,
+        reason: data && data.reason,
+        data,
+      });
     }
     return data;
   }
