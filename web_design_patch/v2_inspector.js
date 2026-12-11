@@ -27,9 +27,21 @@ window.DPV2Inspector = (() => {
   let focusedInstPatchId = null;
   let focusedRawPatchId = null;
 
-  // Wave 2-A·2-C (#C103 · D780 · D781 · Codex #A15-4): 전체 화면 편집 빈 지시문 판정 · 단독 추출 불변 표지(solo:true) RMBG CTA 판정
+  // BL-71 (#C113 §15.4 2절 · 민규 확정 1-A·3-A): 사유 코드 없이 서버 고정 문구 기준으로 _project.json 읽기 불가 막힘을 판정한다
+  const PROJECT_STYLE_UNREADABLE_PREFIX = "프로젝트 설정 파일(_project.json)을 읽지 못해";
+
+  function isProjectStyleUnreadableSpec(patch) {
+    if (!patch || !patch.meta) return false;
+    const m = patch.meta;
+    if (m.needsApplyForSpec || m.specState !== "blocked") return false;
+    const why = String(m.specWhy || "").trim();
+    return !!why && why.includes(PROJECT_STYLE_UNREADABLE_PREFIX);
+  }
+
+  // Wave 2-A·2-C (#C103 · D780 · D781 · Codex #A15-4 · BL-72 ①): 전체 화면 편집 빈 지시문 판정 · 단독 추출 불변 표지(solo:true) RMBG CTA 판정
   // 이전 AI 작성본(promptSource === "assist")이 body_en 에 남아 있어도 한국어 지시문을 비우면 서버가 stale/blocked 및 400 no_instruction 처리하므로
-  // 수동 원문(promptSource === "manual") 또는 사용자가 직접 편집 중인 원문(rawDirty)만 유효한 직접 입력 원문으로 인정한다.
+  // 수동 원문(promptSource === "manual") 또는 사용자가 직접 편집 중인 원문(rawDirty)만 유효한 직접 입력 원문으로 인정하되,
+  // BL-72 ①: 이미 저장된 전체 화면 영역이 미수정 상태에서 서버 판정 state === "body" + 유효 작성본을 가진 경우는 생성 진행을 허용한다.
   function hasFullManualRaw(patch) {
     if (!patch || !patch.meta) return false;
     const m = patch.meta;
@@ -38,15 +50,28 @@ window.DPV2Inspector = (() => {
     return m.promptSource === "manual" || !!m.rawDirty || !!(m.dirtyFields && m.dirtyFields.raw);
   }
 
+  function hasFullServerBody(patch) {
+    if (!patch || !patch.meta) return false;
+    const m = patch.meta;
+    if (m.needsApplyForSpec || !m.specLoaded || m.specState !== "body") return false;
+    if (m.dirtySpec || m.rawDirty) return false;
+    const df = m.dirtyFields;
+    if (df && (df.instruction || df.purpose || df.aiAuto || df.raw)) return false;
+    return !!(String(m.body_en || "").trim() || String(m.prompt_en || "").trim());
+  }
+
   function isFullEmptyInstruction(patch) {
     if (!patch || !patch.isFull || !patch.meta) return false;
+    if (isProjectStyleUnreadableSpec(patch)) return false;
     const inst = String(patch.meta.user_instruction_ko || "").trim();
     if (inst) return false;
-    return !hasFullManualRaw(patch);
+    if (hasFullManualRaw(patch)) return false;
+    return !hasFullServerBody(patch);
   }
 
   function isFullMissingInstForAssist(patch) {
     if (!patch || !patch.isFull || !patch.meta) return false;
+    if (isProjectStyleUnreadableSpec(patch)) return false;
     const inst = String(patch.meta.user_instruction_ko || "").trim();
     if (inst) return false;
     // bmk_design_patch_assist.py:399 — correct·add 목적은 body_en 유무와 무관하게 한국어 지시문이 비면 400 no_instruction
@@ -87,7 +112,8 @@ window.DPV2Inspector = (() => {
 
   function getSoloRmbgCtaTarget(patch, activeCand, allowFallbackPicked = false) {
     if (!patch) return null;
-    if (!Api.can("v2_postprocess")) return null;
+    // BL-72 ③: v2_full_edit 기능이 꺼져 있으면 solo:true 채택 후보의 배경 제거 CTA 버튼을 노출하지 않는다
+    if (!Api.can("v2_full_edit") || !Api.can("v2_postprocess")) return null;
     let cand = activeCand || null;
     if ((!cand || !Store.isCandidatePicked(patch, cand)) && allowFallbackPicked && Array.isArray(patch.candidates)) {
       cand = patch.candidates.find((c) => Store.isCandidatePicked(patch, c)) || null;
@@ -185,19 +211,33 @@ window.DPV2Inspector = (() => {
           renderPatchList();
           return;
         }
-        fullAddBusy = true;
-        renderPatchList();
-        try {
-          const res = await Store.addFullCrop();
-          if (res && res.ok) {
-            Store.toast("전체 화면 편집 영역을 추가했습니다 — 수정 지시문을 입력해 주세요.", "ok");
-          }
-        } catch (err) {
-          Store.toast(`전체 화면 영역 추가 실패: ${(err && err.message) || "요청 실패"}`, "err");
-        } finally {
-          fullAddBusy = false;
+        const doAddCurrentFull = async () => {
+          if (fullAddBusy) return;
+          fullAddBusy = true;
           renderPatchList();
+          try {
+            const res = await Store.addFullCrop();
+            if (res && res.ok) {
+              Store.toast("전체 화면 편집 영역을 추가했습니다 — 수정 지시문을 입력해 주세요.", "ok");
+            }
+          } catch (err) {
+            Store.toast(`전체 화면 영역 추가 실패: ${(err && err.message) || "요청 실패"}`, "err");
+          } finally {
+            fullAddBusy = false;
+            renderPatchList();
+          }
+        };
+        // Wave 2-B (#C106 §13.2 3번 · D757 · D781): v2_psd_reimport && v2_full_edit 동시 ON + 로컬 ★ ≥ 1 일 때만 2선택 모달
+        const localPickedCount = curPatches.filter((x) => x && !x.isFull && x.anyPicked).length;
+        if (Api.can("v2_psd_reimport") && localPickedCount > 0
+            && window.DPV2Reimport && typeof window.DPV2Reimport.openFullEditChoiceModal === "function") {
+          window.DPV2Reimport.openFullEditChoiceModal({
+            localPickedCount,
+            onAddCurrent: () => { doAddCurrentFull(); },
+          });
+          return;
         }
+        await doAddCurrentFull();
       });
     }
     const hasFull = Array.isArray(patches) && patches.some((x) => x.isFull);
@@ -297,6 +337,11 @@ window.DPV2Inspector = (() => {
         && typeof ps.seen === "string" && ps.seen && ps.seen !== styleEditor.editBaseSeen) {
       renderProjectStyleCard();
     }
+  }
+
+  function hasUnsavedProjectStyleDraft() {
+    syncStyleEditorRoot();
+    return !!(Api.can("v2_smart_refs") && styleEditor.dirty);
   }
 
   function pulseCard(sel) {
@@ -2235,6 +2280,32 @@ window.DPV2Inspector = (() => {
     renderProjectStyleCard();
   }
 
+  // #C113 (§15.4 1절): POST /style 200 · POST /style/describe status:"written" 응답의 rewrite_needed 안내 조립
+  // - n >= 1: "AI 작성 영역 N곳을 다시 작성해야 합니다" 표시
+  // - 0 또는 키 부재: 생략
+  // - null: 수를 말하지 않는 안내 표시
+  function formatStyleSaveToast(baseMsg, res) {
+    const base = String(baseMsg || "").trim();
+    if (!res || typeof res !== "object") return base;
+    let rn;
+    if (Object.prototype.hasOwnProperty.call(res, "rewrite_needed")) {
+      rn = res.rewrite_needed;
+    } else if (res.res && typeof res.res === "object" && Object.prototype.hasOwnProperty.call(res.res, "rewrite_needed")) {
+      rn = res.res.rewrite_needed;
+    } else {
+      return base;
+    }
+    if (rn === undefined || rn === 0) return base;
+    const stem = base.replace(/\.$/, "");
+    if (Number.isInteger(rn) && rn >= 1) {
+      return `${stem} — AI 작성 영역 ${rn}곳을 다시 작성해야 합니다.`;
+    }
+    if (rn === null) {
+      return `${stem} — AI 작성 영역의 다시 작성 필요 여부를 확인해 주세요.`;
+    }
+    return base;
+  }
+
   async function triggerExtractProjectStyle(refFile, opts = {}) {
     syncStyleEditorRoot();
     if (!Api.can("v2_smart_refs")) return { ok: false, unsupported: true };
@@ -2264,9 +2335,12 @@ window.DPV2Inspector = (() => {
       styleEditor.alertMsg = "";
       styleEditor.alertKind = "";
       Store.toast(
-        res.cached
-          ? "저장된 화풍 기억에서 불러왔습니다 (Forge 호출 0회)."
-          : "이미지에서 프로젝트 화풍을 추출해 적용했습니다.",
+        formatStyleSaveToast(
+          res.cached
+            ? "저장된 화풍 기억에서 불러왔습니다 (Forge 호출 0회)."
+            : "이미지에서 프로젝트 화풍을 추출해 적용했습니다.",
+          res
+        ),
         "ok"
       );
       pulseCard("#project-style-card");
@@ -2323,7 +2397,7 @@ window.DPV2Inspector = (() => {
       styleEditor.mode = "";
       styleEditor.alertMsg = "";
       styleEditor.alertKind = "";
-      Store.toast("프로젝트 화풍을 저장했습니다.", "ok");
+      Store.toast(formatStyleSaveToast("프로젝트 화풍을 저장했습니다.", res), "ok");
       pulseCard("#project-style-card");
     } else if (res && res.stale) {
       // D745 · Codex #1: 409 stale 시 data.style 로 서버 상태·seen 만 갱신하고 사용자가 편집 중이던 미저장 입력은 절대 덮어쓰지 않으며,
@@ -2356,7 +2430,13 @@ window.DPV2Inspector = (() => {
         styleEditor.editBaseSeen = Store.state.projectStyle.seen;
       }
       styleEditor.staleConflict = false;
-      Store.toast(nextActive ? "프로젝트 화풍을 켰습니다." : "프로젝트 화풍을 껐습니다 (문구·기억 보존).", "ok");
+      Store.toast(
+        formatStyleSaveToast(
+          nextActive ? "프로젝트 화풍을 켰습니다." : "프로젝트 화풍을 껐습니다 (문구·기억 보존).",
+          res
+        ),
+        "ok"
+      );
       pulseCard("#project-style-card");
     } else if (res && res.stale) {
       styleEditor.expanded = true;
@@ -2412,7 +2492,7 @@ window.DPV2Inspector = (() => {
       styleEditor.draftKo = "";
       styleEditor.staleConflict = false;
       styleEditor.mode = "";
-      Store.toast("프로젝트 화풍을 해제했습니다 (추출 기억 보존).", "ok");
+      Store.toast(formatStyleSaveToast("프로젝트 화풍을 해제했습니다 (추출 기억 보존).", res), "ok");
     } else if (res && res.stale) {
       styleEditor.staleConflict = !!styleEditor.dirty;
       styleEditor.alertKind = "warn";
@@ -2786,8 +2866,10 @@ window.DPV2Inspector = (() => {
     }
     const anyOverrideOff = list.some((p) => p && p.meta && p.meta.useProjectStyle === false);
     const anyAppliedStyle = list.some((p) => p && p.meta && !!(p.meta.projectStyle && p.meta.projectStyle.trim()));
-    const showRow = !!(ps.active || (ps.style_note_en && ps.style_note_en.trim()) || anyOverrideOff || anyAppliedStyle);
+    const anyStyleUnreadable = list.some(isProjectStyleUnreadableSpec);
+    const showRow = !!(ps.active || (ps.style_note_en && ps.style_note_en.trim()) || anyOverrideOff || anyAppliedStyle || anyStyleUnreadable);
     rowEl.classList.toggle("hidden", !showRow);
+    rowEl.classList.toggle("is-error", anyStyleUnreadable);
     if (!showRow) return;
 
     const locked = !!(specLocked || useStyleBusy || ps.saving || ps.describing);
@@ -2882,6 +2964,8 @@ window.DPV2Inspector = (() => {
       descText = "영역 스펙을 읽지 못했습니다 — 클릭해 다시 읽어 주세요";
     } else if (singleUnloaded) {
       descText = "영역 스펙 확인 중…";
+    } else if (isProjectStyleUnreadableSpec(patch)) {
+      descText = patch.meta.specWhy;
     } else if (effStyle) {
       descText = patch.meta.promptSource === "manual"
         ? `AI 작성 시 적용 (직접 입력 본문 무관): ${effStyle}`
@@ -3386,12 +3470,16 @@ window.DPV2Inspector = (() => {
         aiDraftBtn.disabled = specLocked || !!Store.state.cropGenBusy || !!Store.state.pipelineSettingsBusy || !!Store.state.freeApplyBusy || styleInfo.busy;
       }
 
-      // D503 · #C18-5 · BL-45 (#C76): 차단 상태 · 미저장 충돌 원문 확인 · 미반영 새 크롭 · AI 프롬프트 작성 실패 사유 배너
+      // D503 · #C18-5 · BL-45 (#C76) · BL-71 (#C113 2절): 차단 상태 · 미저장 충돌 원문 확인 · 미반영 새 크롭 · AI 작성 실패 · _project.json 읽기 불가 배너
       const blockedEl = $("spec-blocked-note");
       if (blockedEl) {
         const assistErr = (patch.meta.lastAssistError && String(patch.meta.lastAssistError).trim()) || "";
-        const showBlocked = patch.meta.rawNeedsConfirm || patch.meta.specState === "blocked" || patch.meta.needsApplyForSpec || !!assistErr;
+        const styleUnreadableSel = isMulti ? selList.filter(isProjectStyleUnreadableSpec) : (isProjectStyleUnreadableSpec(patch) ? [patch] : []);
+        const isPrimaryStyleUnreadable = isProjectStyleUnreadableSpec(patch);
+        const showBlocked = patch.meta.rawNeedsConfirm || patch.meta.specState === "blocked"
+          || patch.meta.needsApplyForSpec || !!assistErr || styleUnreadableSel.length > 0;
         blockedEl.classList.toggle("hidden", !showBlocked);
+        blockedEl.classList.toggle("is-style-unreadable", styleUnreadableSel.length > 0);
         if (showBlocked) {
           if (patch.meta.needsApplyForSpec) {
             blockedEl.textContent = patch.isFull
@@ -3400,8 +3488,16 @@ window.DPV2Inspector = (() => {
           } else if (patch.meta.rawNeedsConfirm) {
             blockedEl.textContent = "레퍼런스가 바뀌어 저장하지 못한 원문 프롬프트 확인이 필요합니다 — 아래 원문의 그림 번호(@imageN)를 확인한 뒤 [저장]을 눌러 주세요.";
           } else if (assistErr) {
-            const baseWhy = (patch.meta.specState === "blocked" && patch.meta.specWhy) ? ` (${patch.meta.specWhy})` : "";
+            const specWhyText = (patch.meta.specState === "blocked" && patch.meta.specWhy) ? String(patch.meta.specWhy).trim() : "";
+            const baseWhy = (specWhyText && !assistErr.includes(specWhyText)) ? ` (${specWhyText})` : "";
             blockedEl.textContent = `AI 프롬프트 작성 실패: ${assistErr}${baseWhy}`;
+          } else if (isPrimaryStyleUnreadable) {
+            blockedEl.textContent = patch.meta.specWhy;
+          } else if (styleUnreadableSel.length > 0) {
+            const firstUnreadable = styleUnreadableSel[0];
+            blockedEl.textContent = styleUnreadableSel.length > 1
+              ? `${styleUnreadableSel.length}개 영역: ${firstUnreadable.meta.specWhy}`
+              : `${firstUnreadable.name}: ${firstUnreadable.meta.specWhy}`;
           } else if (isFullEmptyInstruction(patch)) {
             blockedEl.textContent = patch.meta.specWhy || "전체 화면 편집은 지시문을 적거나 영문 프롬프트를 직접 입력해 주세요.";
           } else {
@@ -3757,7 +3853,19 @@ window.DPV2Inspector = (() => {
               }),
             ));
           }
-          const staleList = selList.filter((p) => p.cropGenPromptStale);
+          // BL-71 (#C113 §15.4 2절): _project.json 읽기 불가로 막힌 영역은 prompt_stale 이어도 재작성 안내 대신 서버 why 를 표시한다
+          const styleUnreadableList = selList.filter(isProjectStyleUnreadableSpec);
+          if (styleUnreadableList.length) {
+            const firstWhy = styleUnreadableList[0].meta.specWhy;
+            banners.push(Data.el("div", { className: "cg-banner err is-style-unreadable" },
+              Data.el("span", {
+                text: styleUnreadableList.length > 1
+                  ? `${styleUnreadableList.length}개 영역: ${firstWhy}`
+                  : firstWhy,
+              }),
+            ));
+          }
+          const staleList = selList.filter((p) => p.cropGenPromptStale && !isProjectStyleUnreadableSpec(p));
           if (staleList.length) {
             banners.push(Data.el("div", { className: "cg-banner info" },
               Data.el("span", { text: `AI 작성본 ${staleList.length}개가 다음 생성 시 다시 작성됩니다(경량 LLM 호출)` }),
@@ -3969,7 +4077,11 @@ window.DPV2Inspector = (() => {
           {
             label: "수정 지시",
             val: patch.meta.user_instruction_ko
-              || (patch.isFull ? (patch.meta.body_en ? "(직접 입력 프롬프트)" : "(지시문 필요)") : "(기본 템플릿)"),
+              || (patch.isFull
+                ? (patch.meta.body_en
+                  ? (patch.meta.promptSource === "assist" ? "(AI 작성 프롬프트)" : "(직접 입력 프롬프트)")
+                  : "(지시문 필요)")
+                : "(기본 템플릿)"),
             target: "#prompt-card",
           },
         ];
@@ -5486,8 +5598,8 @@ window.DPV2Inspector = (() => {
             return { ok: false, count: written, attempted: calledIds.size, calledIds: [...calledIds], failed: failedAssist, aborted: true, didApply };
           }
         }
-        // #C13-3: 자동 작성(force=false) 직전에 현재 출처·상태·자동 여부를 다시 확인해 직접 입력 글이나 이미 풀린 패치를 덮어쓰지 않는다
-        if (!force && (p.meta.promptSource === "manual" || p.meta.specState !== "blocked" || !p.meta.aiAuto)) {
+        // #C13-3 · BL-71: 자동 작성(force=false) 직전에 출처·상태·자동 여부 및 _project.json 읽기 불가 여부를 다시 확인한다
+        if (!force && (p.meta.promptSource === "manual" || p.meta.specState !== "blocked" || !p.meta.aiAuto || isProjectStyleUnreadableSpec(p))) {
           continue;
         }
         // #C08-1③: 응답 대기 중 사용자가 원문 칸을 직접 고쳤는지 판별하기 위해 호출 전 스냅샷 보관
@@ -5529,7 +5641,7 @@ window.DPV2Inspector = (() => {
               aborted = true;
               break;
             }
-            if (!force && (p.meta.promptSource === "manual" || p.meta.specState !== "blocked" || !p.meta.aiAuto)) {
+            if (!force && (p.meta.promptSource === "manual" || p.meta.specState !== "blocked" || !p.meta.aiAuto || isProjectStyleUnreadableSpec(p))) {
               continue;
             }
             assistCallSig = Store.getSpecAssistErrorSig(p);
@@ -5555,11 +5667,12 @@ window.DPV2Inspector = (() => {
               Store.setPatchAssistError(p, errMsg, assistCallSig);
               failedAssist.push({ id: p.id, name: p.name, detail: errMsg, reason: reason || "error" });
             }
-            // D520 / §7.3 C1 / #C08-1② / #C18-3: 전송 오류·401·403·429·5xx·timeout·busy·no_backend·apply_needed 및
-            // 자동 작성(!force) 중 모든 409 거절 시 남은 패치와 생성 흐름을 즉시 중단한다
+            // D520 / §7.3 C1 / #C08-1② / #C18-3 / #C116-2: 전송 오류·401·403·429·5xx·timeout·busy·no_backend·apply_needed 및
+            // 자동 작성(!force) 중 409 거절 시 남은 패치와 생성 흐름을 즉시 중단한다
+            // (단, BL-71 style_unreadable 409는 해당 영역만 실패 기록·까닭 표시로 건너뛰고 나머지 정상 영역 생성을 이어간다)
             if (!activeErr.status || activeErr.isTimeout || activeErr.status === 401 || activeErr.status === 403
                 || activeErr.status === 429 || activeErr.status >= 500
-                || (!force && activeErr.status === 409)
+                || (!force && activeErr.status === 409 && reason !== "style_unreadable")
                 || ["busy", "rate_limited", "no_backend", "no_session", "forge_auth", "no_access", "forge_unreachable", "apply_needed"].includes(reason)) {
               aborted = true;
               break;
@@ -5777,6 +5890,7 @@ window.DPV2Inspector = (() => {
       // - 플래그 OFF 기존 영역: body 는 선행 반영, blocked 는 대표 레퍼런스가 바뀐 경우에만 선행 반영.
       if (!p || !p.meta || !p.meta.aiAuto || p.meta.needsApplyForSpec) return false;
       if (p.meta.promptSource === "manual") return false;
+      if (isProjectStyleUnreadableSpec(p)) return false;
       if (p.meta.specState !== "body" && p.meta.specState !== "blocked") return false;
       const latest = Store.getPatch(p.id) || p;
       const rc = latest && latest.refCrop;
@@ -5806,9 +5920,21 @@ window.DPV2Inspector = (() => {
       }
       return true;
     };
+    // BL-71 (민규 확정 1-A·3-A): _project.json 읽기 불가로 막힌 영역은 자동 AI 작성 대상에서 건너뛰어 불필요한 /prompt/assist 호출을 차단한다
     const collectNeedAssist = (list) => list.filter((p) => (
-      p.meta.aiAuto && !p.meta.needsApplyForSpec && p.meta.specState === "blocked" && p.meta.promptSource !== "manual"
+      p.meta.aiAuto && !p.meta.needsApplyForSpec && p.meta.specState === "blocked"
+      && p.meta.promptSource !== "manual"
+      && !isProjectStyleUnreadableSpec(p)
     ));
+    const checkStyleUnreadableBlocked = (list) => {
+      const unreadable = list.filter(isProjectStyleUnreadableSpec);
+      if (!unreadable.length) return false;
+      const first = unreadable[0];
+      const whyMsg = first.meta.specWhy
+        || `${PROJECT_STYLE_UNREADABLE_PREFIX} 프로젝트 화풍을 확인할 수 없습니다 — 파일을 바로잡은 뒤 다시 시도해 주세요`;
+      Store.toast(`${first.name}: ${whyMsg}`, "err");
+      return unreadable.length === list.length;
+    };
     const checkManualBlocked = (list) => {
       const manualBlocked = list.filter((p) =>
         !p.meta.needsApplyForSpec && p.meta.specState === "blocked" && p.meta.promptSource === "manual"
@@ -5864,11 +5990,11 @@ window.DPV2Inspector = (() => {
         }
       }
 
-      // 1) 미로드·직전 조회 실패 패치 스펙 동기화(칸별 dirty 보존) 및 반영 전 새 영역 선행 반영(#C06·#C09-1·#C10·#C30-2)
+      // 1) 미로드·직전 조회 실패·_project.json 읽기 불가 캐시 패치 스펙 동기화(칸별 dirty 보존) 및 반영 전 새 영역 선행 반영(#C06·#C09-1·#C10·#C30-2·BL-71)
       if (Api.can("v2_spec_edit")) {
         for (const p of targets) {
-          if (!p.meta.specLoaded || p.meta._lastLoadOk === false) {
-            const forceReload = p.meta._lastLoadOk === false && !!p.meta.specLoaded;
+          if (!p.meta.specLoaded || p.meta._lastLoadOk === false || isProjectStyleUnreadableSpec(p)) {
+            const forceReload = (p.meta._lastLoadOk === false || isProjectStyleUnreadableSpec(p)) && !!p.meta.specLoaded;
             await Store.loadSpec(p.id, forceReload);
             if (!p.meta._lastLoadOk && !p.meta.needsApplyForSpec) {
               Store.toast(`${p.name}: 최신 지시문 상태를 읽지 못했습니다 — 잠시 후 다시 눌러 주세요.`, "err");
@@ -5951,6 +6077,8 @@ window.DPV2Inspector = (() => {
 
       // #C09-2: 출처가 "manual" 인 직접 입력 글은 레퍼런스 변경 등으로 blocked 가 되어도 AI 작성으로 덮어쓰지 않는다
       if (checkManualBlocked(targets)) return;
+      // BL-71: _project.json 읽기 불가로 막힌 영역은 자동 작성 건너뛰고 why 표시(전원 막힘이면 즉시 중단)
+      if (checkStyleUnreadableBlocked(targets)) return;
 
       // D519 · #C06-4 · #C09-2 · #C21-1 · #C23-1 · #C23-2 · #C26-1~3:
       // 서버 판정 state === "blocked" 이고 aiAuto 켜짐 + manual 출처가 아닌 패치만 자동 작성한다.
@@ -5971,6 +6099,7 @@ window.DPV2Inspector = (() => {
           appliedBeforeAssist = true;
           if (!(await reloadTargetSpecs(targets))) return;
           if (checkManualBlocked(targets)) return;
+          if (checkStyleUnreadableBlocked(targets)) return;
           needAssist = collectNeedAssist(targets);
         }
         if (needAssist.length) {
@@ -5981,6 +6110,7 @@ window.DPV2Inspector = (() => {
           if (ar.didApply && !appliedBeforeAssist) {
             if (!(await reloadTargetSpecs(targets))) return;
             if (checkManualBlocked(targets)) return;
+            if (checkStyleUnreadableBlocked(targets)) return;
             // #C26-2: 이번 클릭에서 이미 호출한 영역은 재호출하지 않고, 예산(8)도 성공 수가 아닌 호출 수 기준으로 계산한다
             const alreadyCalled = new Set(ar.calledIds || []);
             const extraAssist = collectNeedAssist(targets).filter((p) => !alreadyCalled.has(p.id));
@@ -6050,18 +6180,26 @@ window.DPV2Inspector = (() => {
           return;
         }
         if (res && res.ok) {
+          // BL-70 ⑦ (#C111 1번): 생성이 시작되면 그룹 되돌리기 바 숨김 및 잔류 토스트 되돌리기 만료
+          if (typeof Store.clearLastGroupApplyUndo === "function") {
+            Store.clearLastGroupApplyUndo({ reason: "run_started" });
+          }
           Store.toast("생성을 시작했습니다.", "ok");
           await Store.refreshAll(true);
         } else if (res && res.reason === "cancelled") {
           Store.toast("생성을 취소했습니다.");
         } else if (res && res.reason === "nothing_to_approve") {
-          const noJobs = res.summary && Array.isArray(res.summary.no_job) ? res.summary.no_job : [];
+          // BL-73 (민규 확정 2-2A): summary.no_job(프로젝트 전체)을 이번 생성 대상(only)으로 필터링해 미선택 영역 이름 혼입 차단
+          const selectedIdSet = new Set(targets.map((p) => p.id));
+          const rawNoJobs = res.summary && Array.isArray(res.summary.no_job) ? res.summary.no_job : [];
+          const noJobs = rawNoJobs.filter((id) => selectedIdSet.has(id));
           const names = noJobs.map((id) => (Store.getPatch(id)?.name || id)).join(", ");
+          const isDefaultErr = !res.error || res.error === "승인할 것이 없습니다";
           Store.toast(
             names
               ? `승인할 작업이 없습니다 (작업 없음: ${names}) — 지시문 작성 상태를 확인해 주세요.`
-              : (res.error || "승인할 생성 작업이 없습니다."),
-            "err"
+              : (isDefaultErr ? "선택한 영역은 이미 결과가 있어 새로 보낼 작업이 없습니다." : res.error),
+            names ? "err" : ""
           );
           await Store.refreshAll(true);
         } else if (res && (res.reason === "stale" || res.reason === "stale_settings")) {
@@ -6245,6 +6383,10 @@ window.DPV2Inspector = (() => {
         return res;
       }
       if (res && res.ok) {
+        // BL-70 ⑦ (#C111 1번): 실패 재시도 생성이 시작되면 그룹 되돌리기 바 숨김 및 토스트 되돌리기 만료
+        if (typeof Store.clearLastGroupApplyUndo === "function") {
+          Store.clearLastGroupApplyUndo({ reason: "run_started" });
+        }
         Store.toast("선택한 영역의 재시도·생성 요청을 보냈습니다.", "ok");
         await Store.refreshAll(true);
         if (Store.state.planBusyRetry && !(Store.state.S && Store.state.S.running)
@@ -6929,7 +7071,14 @@ window.DPV2Inspector = (() => {
       try {
         const res = await Api.submitStage("reroll", { root: Store.state.root, crop_id: p.id, tid: p.target.tid });
         if (res && res.pendingIntegration) Store.toast(res.message, "accent");
-        else if (res && res.ok) { Store.toast("추가 후보 생성을 시작했습니다.", "ok"); await Store.refreshAll(true); }
+        else if (res && res.ok) {
+          // BL-70 ⑦ (#C111 1번): 추가 후보 생성이 시작되면 그룹 되돌리기 바 숨김 및 토스트 되돌리기 만료
+          if (typeof Store.clearLastGroupApplyUndo === "function") {
+            Store.clearLastGroupApplyUndo({ reason: "run_started" });
+          }
+          Store.toast("추가 후보 생성을 시작했습니다.", "ok");
+          await Store.refreshAll(true);
+        }
         else if (res) {
           const msg = res.reason === "unsupported"
             ? "후보 다시 뽑기는 아직 v2에서 지원되지 않습니다 — 지금은 기존 화면(v1)을 이용해 주세요."
@@ -7872,6 +8021,7 @@ window.DPV2Inspector = (() => {
     changeRefRole,
     toggleSendAllForPatches,
     triggerExtractProjectStyle,
+    hasUnsavedProjectStyleDraft,
     saveStyleFromEditor,
     toggleProjectStyleActive,
     clearProjectStyle,

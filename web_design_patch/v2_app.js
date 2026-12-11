@@ -104,6 +104,10 @@
     if (bSplit) bSplit.classList.toggle("on", !!vf.splitOn);
     if (bGuides) bGuides.classList.toggle("on", !!vf.guidesOn);
     if (bSeams) bSeams.classList.toggle("on", !!vf.seamsOn);
+
+    if (window.DPV2Reimport && typeof window.DPV2Reimport.syncRoundChrome === "function") {
+      window.DPV2Reimport.syncRoundChrome();
+    }
   }
 
   function cycleLayoutPreset() {
@@ -585,6 +589,9 @@
       Canvas.bindEvents();
       Inspector.bindEvents();
       Overlays.bindEvents();
+      if (window.DPV2Reimport && typeof window.DPV2Reimport.bindEvents === "function") {
+        window.DPV2Reimport.bindEvents();
+      }
       bindGlobalEvents();
 
       const params = new URLSearchParams(location.search);

@@ -2086,10 +2086,59 @@ window.DPV2Store = (() => {
   }
 
   // ── 서버 상태 동기화 & 레이아웃 쓰기 큐 ──
+  let layoutWritePendingCount = 0;
+  const activeLayoutWriteEntries = new Set();
+
   function enqueueLayout(fn) {
+    layoutWritePendingCount += 1;
+    const entry = { promise: null, failed: false, error: "" };
     const run = state.layoutQueue.then(fn);
-    state.layoutQueue = run.catch(() => {});
-    return run;
+    const done = run.then((v) => v, (err) => {
+      entry.failed = true;
+      entry.error = (err && (err.userMessage || err.message)) || "영역(레이아웃) 저장 실패";
+      throw err;
+    }).finally(() => {
+      layoutWritePendingCount = Math.max(0, layoutWritePendingCount - 1);
+      activeLayoutWriteEntries.delete(entry);
+    });
+    entry.promise = done;
+    activeLayoutWriteEntries.add(entry);
+    state.layoutQueue = done.catch(() => {});
+    return done;
+  }
+
+  function hasPendingLayoutWrite() {
+    return layoutWritePendingCount > 0;
+  }
+
+  function captureActiveLayoutWrites() {
+    return [...activeLayoutWriteEntries];
+  }
+
+  async function awaitLayoutWrites(opts = {}) {
+    const returnDetail = !!(opts && opts.returnDetail);
+    const waited = [];
+    const seen = new Set();
+    const collect = (e) => {
+      if (e && !seen.has(e)) {
+        seen.add(e);
+        waited.push(e);
+      }
+    };
+    if (opts && Array.isArray(opts.preCaptured)) {
+      for (const e of opts.preCaptured) collect(e);
+    }
+    while (activeLayoutWriteEntries.size > 0) {
+      const batch = [...activeLayoutWriteEntries];
+      for (const e of batch) collect(e);
+      await Promise.allSettled(batch.map((e) => e.promise));
+    }
+    await state.layoutQueue.catch(() => {});
+    if (!returnDetail) return;
+    const failedEntry = waited.find((e) => e && e.failed);
+    return failedEntry
+      ? { ok: false, failed: true, error: failedEntry.error || "영역(레이아웃) 저장 실패" }
+      : { ok: true, failed: false, error: "" };
   }
 
   let lastKnownLayoutRev = null;
@@ -2440,6 +2489,7 @@ window.DPV2Store = (() => {
   }
 
   let groupApplyUndoSeq = 0;
+  let lastGroupApplyUndoClearedReason = "";
 
   function syncStaleGroupUndoToasts() {
     if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
@@ -2456,9 +2506,15 @@ window.DPV2Store = (() => {
     } catch (_) { /* 가상 DOM 무시 */ }
   }
 
-  function clearLastGroupApplyUndo() {
-    if (!state.lastGroupApplyUndo) return;
+  function clearLastGroupApplyUndo(opts = {}) {
+    const nextReason = (opts && typeof opts.reason === "string") ? opts.reason : "";
+    if (!state.lastGroupApplyUndo) {
+      if (nextReason && !lastGroupApplyUndoClearedReason) lastGroupApplyUndoClearedReason = nextReason;
+      syncStaleGroupUndoToasts();
+      return;
+    }
     state.lastGroupApplyUndo = null;
+    lastGroupApplyUndoClearedReason = nextReason;
     syncStaleGroupUndoToasts();
     emit("selection");
   }
@@ -2638,6 +2694,7 @@ window.DPV2Store = (() => {
       // BL-69 ④: 서버가 rev 불변 + 현재 연결을 undo 로 돌려주는 같은 그룹 재적용에서는 기존 lastGroupApplyUndo 를 보존한다
       if (!revUnchanged && res.undo && typeof res.undo === "object" && Object.keys(res.undo).length > 0) {
         groupApplyUndoSeq += 1;
+        lastGroupApplyUndoClearedReason = "";
         state.lastGroupApplyUndo = {
           token: groupApplyUndoSeq,
           root: state.root,
@@ -2740,7 +2797,19 @@ window.DPV2Store = (() => {
     const rec = state.lastGroupApplyUndo;
     const expectedToken = (opts && opts.expectedToken !== undefined && opts.expectedToken !== null) ? opts.expectedToken : null;
     if (!rec || rec.root !== state.root || !rec.links || !Object.keys(rec.links).length) {
-      return { ok: false, reason: expectedToken !== null ? "superseded" : "no_undo", error: "되돌릴 최근 그룹 적용 기록이 없습니다." };
+      syncStaleGroupUndoToasts();
+      if (expectedToken !== null) {
+        const fromRun = lastGroupApplyUndoClearedReason === "run_started";
+        return {
+          ok: false,
+          staleToken: true,
+          reason: fromRun ? "run_started" : "superseded",
+          error: fromRun
+            ? "생성이 시작되어 이전 그룹 적용 되돌리기가 만료되었습니다."
+            : "이전 그룹 적용 되돌리기가 만료되었습니다.",
+        };
+      }
+      return { ok: false, reason: "no_undo", error: "되돌릴 최근 그룹 적용 기록이 없습니다." };
     }
     // Codex #A14-3: 이전 토스트의 [되돌리기] 버튼이 이후 다른 그룹 적용을 잘못 취소하지 않도록 토큰 일치 검증
     if (expectedToken !== null && rec.token !== expectedToken) {
@@ -3123,7 +3192,7 @@ window.DPV2Store = (() => {
 
   function vErrOf(v) {
     if (!v || typeof v !== "object") return null;
-    return v.err || v.roleErr || v.autoErr || null;
+    return v.err || v.roleErr || v.autoErr || v._autoSendAllErr || null;
   }
 
   function trackFailedRefRecovery(promise, info = null, kind = "ref") {
@@ -3153,10 +3222,10 @@ window.DPV2Store = (() => {
       beginSelfSpecShift(opts.cropIds);
     }
     const isNoWrite = typeof opts.isNoWrite === "function" ? opts.isNoWrite : null;
-    // Codex #A15-1: { __err } 뿐 아니라 link/unlink/main/role/send_all 의 { err } · { roleErr } · { autoErr } 도 실패로 통일 기록한다
+    // Codex #A15-1 · BL-72 ②: { __err } 뿐 아니라 link/unlink/main/role/send_all 및 시트 오리기 _autoSendAllErr 도 실패로 통일 기록한다
     const isFailedFn = typeof opts.isFailed === "function"
       ? opts.isFailed
-      : ((v) => !!(v && (v.__err || v.err || v.roleErr || v.autoErr)));
+      : ((v) => !!(v && (v.__err || v.err || v.roleErr || v.autoErr || v._autoSendAllErr)));
     const meta = {
       failed: false,
       reason: "",
@@ -4030,6 +4099,8 @@ window.DPV2Store = (() => {
         state.R = null;
         state.refGroups = [];
         state.lastGroupApplyUndo = null;
+        lastGroupApplyUndoClearedReason = "";
+        syncStaleGroupUndoToasts();
         state.vaultRoleFilter = "all";
         state.plan = null;
         state.P = null;
@@ -4170,22 +4241,65 @@ window.DPV2Store = (() => {
     return !!(ps && (ps.saving || ps.describing));
   }
 
-  function applyStyleResponse(res, opts = {}) {
+  // #C113 (§15.4 1절): POST /style · POST /style/describe 응답의 rewrite_needed 키는 저장 결과 전용이므로
+  // GET /style 상태와 비교·보관할 때 제외하고 순수 스타일 뷰만 추출한다.
+  function pickStyleView(res) {
     if (!res || typeof res !== "object") return null;
+    return {
+      seen: (typeof res.seen === "string" && res.seen) ? res.seen : "null",
+      active: res.active === true,
+      style_note_en: typeof res.style_note_en === "string" ? res.style_note_en : "",
+      summary_ko: typeof res.summary_ko === "string" ? res.summary_ko : "",
+      source: (res.source === "vlm" || res.source === "manual") ? res.source : null,
+      ref_file: (typeof res.ref_file === "string" && res.ref_file) ? res.ref_file : null,
+      stale_ref: res.stale_ref === true,
+      written_at: typeof res.written_at === "string" ? res.written_at : null,
+    };
+  }
+
+  function isSameStyleView(a, b) {
+    const va = pickStyleView(a);
+    const vb = pickStyleView(b);
+    if (!va || !vb) return va === vb;
+    return va.seen === vb.seen
+      && va.active === vb.active
+      && va.style_note_en === vb.style_note_en
+      && va.summary_ko === vb.summary_ko
+      && va.source === vb.source
+      && va.ref_file === vb.ref_file
+      && va.stale_ref === vb.stale_ref
+      && va.written_at === vb.written_at;
+  }
+
+  function extractRewriteNeeded(res, requireWritten = false) {
+    if (!res || typeof res !== "object") return { present: false, value: undefined };
+    if (requireWritten && res.status !== "written") return { present: false, value: undefined };
+    if (!Object.prototype.hasOwnProperty.call(res, "rewrite_needed")) {
+      return { present: false, value: undefined };
+    }
+    const raw = res.rewrite_needed;
+    if (raw === null) return { present: true, value: null };
+    if (Number.isInteger(raw) && raw >= 0) return { present: true, value: raw };
+    return { present: false, value: undefined };
+  }
+
+  function applyStyleResponse(res, opts = {}) {
+    const view = pickStyleView(res);
+    if (!view) return null;
     const ps = state.projectStyle;
     if (opts.fromWrite) styleWriteEpoch += 1;
     ps.loaded = true;
     ps.attemptedOnce = true;
     ps.error = null;
-    ps.seen = (typeof res.seen === "string" && res.seen) ? res.seen : "null";
-    ps.lastLoadedSeen = ps.seen;
-    ps.active = res.active === true;
-    ps.style_note_en = typeof res.style_note_en === "string" ? res.style_note_en : "";
-    ps.summary_ko = typeof res.summary_ko === "string" ? res.summary_ko : "";
-    ps.source = (res.source === "vlm" || res.source === "manual") ? res.source : null;
-    ps.ref_file = (typeof res.ref_file === "string" && res.ref_file) ? res.ref_file : null;
-    ps.stale_ref = res.stale_ref === true;
-    ps.written_at = typeof res.written_at === "string" ? res.written_at : null;
+    ps.seen = view.seen;
+    ps.lastLoadedSeen = view.seen;
+    ps.active = view.active;
+    ps.style_note_en = view.style_note_en;
+    ps.summary_ko = view.summary_ko;
+    ps.source = view.source;
+    ps.ref_file = view.ref_file;
+    ps.stale_ref = view.stale_ref;
+    ps.written_at = view.written_at;
     return ps;
   }
 
@@ -4295,7 +4409,10 @@ window.DPV2Store = (() => {
       await syncAfterStyleChange();
       emit("style");
       emit("selection");
-      return { ok: true, res, seenSent: reqSeen };
+      const rn = extractRewriteNeeded(res, false);
+      const out = { ok: true, res, styleView: pickStyleView(res), seenSent: reqSeen };
+      if (rn.present) out.rewrite_needed = rn.value;
+      return out;
     } catch (err) {
       if (state.root !== reqRoot) return { ok: false, superseded: true };
       if (err && err.status === 409 && err.data && err.data.reason === "stale") {
@@ -4379,12 +4496,16 @@ window.DPV2Store = (() => {
       await syncAfterStyleChange();
       emit("style");
       emit("selection");
-      return {
+      const rn = extractRewriteNeeded(res, true);
+      const out = {
         ok: true,
         res,
+        styleView: pickStyleView(res),
         cached: !!(res && res.cached),
         forge_calls: Number((res && res.forge_calls) || 0),
       };
+      if (rn.present) out.rewrite_needed = rn.value;
+      return out;
     } catch (err) {
       if (state.root !== reqRoot) return { ok: false, superseded: true };
       if (err && err.status === 409 && err.data && err.data.reason === "stale") {
@@ -4602,12 +4723,19 @@ window.DPV2Store = (() => {
       let runningChanged = false;
       if (d.unchanged && prev) {
         const prevTitle = prev.title;
+        const prevRoundInfoSig = prev.round_info ? JSON.stringify(prev.round_info) : "";
         prev.running = d.running;
         prev.drain = d.drain;
         prev.drafting = d.drafting;
         if ("title" in d) prev.title = d.title;
         if ("crop_gen_rev" in d) prev.crop_gen_rev = d.crop_gen_rev;
         if ("style_v" in d) prev.style_v = d.style_v;
+        // Wave 2-B (D775 · D783 · R11): unchanged 응답의 round_info 변화를 병합해 parent_changed 배너를 라이브 갱신한다
+        if ("round_info" in d) {
+          if (d.round_info && typeof d.round_info === "object") prev.round_info = d.round_info;
+          else delete prev.round_info;
+        }
+        const nextRoundInfoSig = prev.round_info ? JSON.stringify(prev.round_info) : "";
         if ("export_state" in d) {
           prev.export_state = d.export_state;
           prev.export_last = d.export_last;
@@ -4617,7 +4745,8 @@ window.DPV2Store = (() => {
           || (!!prev.drain !== prevDrain)
           || (!!prev.drafting !== prevDrafting)
           || (prev.export_state !== prevExport)
-          || (prev.title !== prevTitle);
+          || (prev.title !== prevTitle)
+          || (nextRoundInfoSig !== prevRoundInfoSig);
         if (d.layout_rev !== prevLayoutRevBefore || d.refs_rev !== prevRefsRevBefore
             || d.refs_files_v !== prevRefsFilesVBefore || d.pipeline_rev !== prevPipeRevBefore
             || d.plan_v !== prevPlanVBefore) {
@@ -4686,9 +4815,16 @@ window.DPV2Store = (() => {
             }
           }
           // 다른 창이 후보정 작업을 시작·종료해 S.running 이 바뀌면 rev 변화 전이라도 1회 후보정 상태를 동기화한다(주기 호출 없음)
-          if (runningChanged && Api.can("v2_postprocess") && (state.rightTab === "retouch" || state.postprocess.loaded)) {
+          // Codex #A16-5 (BL-70 ⑦): 그룹 되돌리기 기록이 있을 때 running 이 켜지면 후보정 탭을 연 적이 없어도 후보정 여부를 확인한다
+          const needPostCheck = runningChanged && Api.can("v2_postprocess")
+            && (state.rightTab === "retouch" || state.postprocess.loaded || (!!prev.running && !!state.lastGroupApplyUndo));
+          if (needPostCheck) {
             await loadPostprocess(true);
             statusChanged = true;
+          }
+          // BL-70 ⑦ (#C111 1번): 생성이 시작(running: false → true, 후보정 제외)되면 그룹 되돌리기 바를 숨기고 토스트 되돌리기를 만료시킨다
+          if (runningChanged && prev.running && !(state.postprocess && (state.postprocess.submitting || state.postprocess.running))) {
+            clearLastGroupApplyUndo({ reason: "run_started" });
           }
         }
       }
@@ -4759,11 +4895,18 @@ window.DPV2Store = (() => {
           needStyle ? loadStyle(true) : Promise.resolve(),
           loadPipelineAndPlan({ resetRetry: shouldResetPlanRetry }),
           needCropGen ? loadCropGen() : Promise.resolve(),
-          (Api.can("v2_postprocess") && (state.rightTab === "retouch" || state.postprocess.loaded)
+          (Api.can("v2_postprocess")
+            && (state.rightTab === "retouch" || state.postprocess.loaded
+              || (fullRunningChanged && !!(state.S && state.S.running) && !!state.lastGroupApplyUndo))
             && state.S && (state.S.rev !== state.postprocess.rev || fullRunningChanged || runningChanged))
             ? loadPostprocess(true)
             : Promise.resolve(),
         ]);
+        // BL-70 ⑦ (#C111 1번): 폴링·강제 갱신에서 생성 시작(running: false → true, 후보정 제외) 감지 시 그룹 되돌리기 바 숨김
+        if (fullRunningChanged && state.S && state.S.running
+            && !(state.postprocess && (state.postprocess.submitting || state.postprocess.running))) {
+          clearLastGroupApplyUndo({ reason: "run_started" });
+        }
         await loadSeams();
         // BL-59: 이 창 쓰기·반영의 후속 loadSpec 직전, 실제 서버 refs_rev 가 예상 판과 일치할 때만 전진을 허용하고
         // 불일치(그 사이 다른 창 변경)면 전진 후보를 즉시 취소한다.
@@ -6606,10 +6749,11 @@ window.DPV2Store = (() => {
     pushHistory, undoHistory, redoHistory, jumpHistory,
     loadLayout, loadRefs, setVaultRoleFilter, getPatchRefSummary, notifyRoleDropped, trackRefWrite, captureActiveRefWrites, refreshAfterRefWrite, beginSelfSpecShift, setSelfShiftExpectedRefsRev, syncSelfShiftedSpecs, clearSelfSpecShift, getRefsWriteEpoch, hasActiveRefWrite, ensureFreshRefsAfterWrite, loadPlanOnly, loadPipelineAndPlan, loadSeams, refreshAll,
     getRefGroups, getAllRefFiles, findGroupsContainingFile, buildGroupsDropWarning, notifyGroupsDropped, findGroupsForPatch, clearLastGroupApplyUndo, createRefGroup, updateRefGroup, deleteRefGroup, applyRefGroup, undoLastGroupApply, holdPoolRefFile, deletePoolRefFile,
-    loadStyle, applyStyleResponse, saveProjectStyle, describeProjectStyle, setPatchesUseProjectStyle, getStyleImpactSummary, isProjectStyleBusy,
+    loadStyle, pickStyleView, isSameStyleView, applyStyleResponse, saveProjectStyle, describeProjectStyle, setPatchesUseProjectStyle, getStyleImpactSummary, isProjectStyleBusy,
     applyCropGenResponse, invalidateCropGen, isCropGenUnavailable, loadCropGen, saveProjectPrepare, getDerivedExportIncludeBase, getLastExportIncludeBase, setLastExportIncludeBase, saveExportSettings, buildCropGenModelPatch, genEntryToPatch, buildGroupedChanges, updateCropGen, countCropGenOverrides, countCustomModelOverrides,
     startPolling, stopPolling,
     addCrop, addFullCrop, updateCrop, updateCropFresh, deleteCrop,
+    hasPendingLayoutWrite, captureActiveLayoutWrites, awaitLayoutWrites,
     openMaskSession, closeMaskSession, saveMaskSession, reloadMaskFinal,
     reloadMaskLayersToSession, undoMaskStroke, redoMaskStroke,
     isMaskSwitchAsking: () => maskSwitchAsking,

@@ -17,7 +17,9 @@
   <script defer src="v2_canvas.js"></script>
   <script defer src="v2_inspector.js"></script>
   <script defer src="v2_overlays.js"></script>
+  <script defer src="v2_reimport.js"></script>
   <script defer src="v2_app.js"></script>
+  <script defer src="v2_bridge3d.js"></script>
 </head>
 <body class="layout-standard">
   <!-- 스크립트 로드 실패 대비 비상 탈출구 (#C27-4 · #C36-4 · 정상 부트 완료 시 숨김) -->
@@ -43,6 +45,7 @@
           <button type="button" class="icon-btn" id="btn-home-refresh" title="프로젝트 목록 새로고침"></button>
           <button type="button" class="btn-secondary-sm" id="btn-home-settings">환경설정</button>
           <button type="button" class="btn-secondary-sm" id="btn-home-switch-v1" title="기존 v1 화면으로 전환">기존 화면(v1)</button>
+          <button type="button" class="btn-secondary-sm accent-outline hidden" id="btn-home-3d-bundle" hidden title="3D 번들(.zip)로 새 프로젝트 시작">+ 3D 번들(.zip)</button>
           <button type="button" class="btn-primary-sm" id="btn-home-new">+ 새 프로젝트</button>
         </div>
       </header>
@@ -1091,5 +1094,6 @@
   <input type="file" id="hidden-file-target" class="hidden" accept=".psd,.psb,.png,.jpg,.jpeg,.webp" />
   <input type="file" id="hidden-file-ref" class="hidden" accept="image/*" multiple />
   <input type="file" id="hidden-file-sheet" class="hidden" accept="image/*" />
+  <input type="file" id="hidden-file-3d-bundle" class="hidden" accept=".zip" />
 </body>
 </html>
