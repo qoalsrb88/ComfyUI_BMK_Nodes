@@ -5,6 +5,7 @@ window.DPV2Canvas = (() => {
   const Data = window.DPV2Data;
   const Api = window.DPV2Api;
   const Store = window.DPV2Store;
+  const MP = () => window.DPV2MaskPreview || null;
 
   const view = {
     imgW: 0,
@@ -14,11 +15,22 @@ window.DPV2Canvas = (() => {
     panY: 0,
     fitted: false,
     spaceDown: false,
+    shiftDown: false,
     drag: null, // { type, ... }
     hoverRect: null,
     baseUrlLoaded: "",
     compUrlLoaded: "",
     lastOverlayUrl: "",
+    cursorPt: null,
+    cursorInViewport: false,
+    maskRafId: 0,
+    maskPreviewCache: null,
+    maskCanvasState: null,
+    maskImgPool: Object.create(null),
+    maskScratch: Object.create(null),
+    warpCache: null,
+    autoOpenFailKey: "",
+    brushOffNotifiedKey: "",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -58,6 +70,7 @@ window.DPV2Canvas = (() => {
     if (zBtn) zBtn.textContent = `${Math.round(view.zoom * 100)}%`;
     renderSplitView();
     renderOverlaySvg();
+    updateBrushCursorRing();
   }
 
   function fitToViewport() {
@@ -200,6 +213,12 @@ window.DPV2Canvas = (() => {
     const hasUnsavedTf = !!(touched.dx || touched.dy || touched.rot || touched.scale);
     const stackOn = Api.can("v2_mask_stack");
     const hasActivePost = !!(cand && cand.post && cand.post.on);
+    // 3층 마스크 프리뷰(#mask-canvas)가 활성화된 ★ 후보는 #cand-live-overlay 를 숨겨 사각형 겹침·이중 합성을 방지한다
+    if (!info.previewing && shouldShowMaskCanvas(Store.state.mask, patch, cand)) {
+      ovImg.classList.add("hidden");
+      if (badge) badge.classList.add("hidden");
+      return;
+    }
     if (!info.previewing && (stackOn || hasActivePost) && !hasLocalColor && !hasUnsavedTf) {
       ovImg.classList.add("hidden");
       if (badge) badge.classList.add("hidden");
@@ -691,6 +710,43 @@ window.DPV2Canvas = (() => {
       }
     }
 
+    // 마스크 편집 창 경계 점선 및 미저장 변형 quad 가이드 표시
+    const msActive = Store.state.mask;
+    const primaryCand = primary ? Store.currentCandidate(primary) : null;
+    const primaryPicked = !!(primary && primaryCand && (typeof Store.isCandidatePicked !== "function" || Store.isCandidatePicked(primary, primaryCand)));
+    const vfNow = Store.state.viewFlags || {};
+    const showMaskWindowOutline = !!(
+      msActive && Array.isArray(msActive.win) && msActive.win.length === 4
+      && primaryCand && primaryPicked && msActive.key === primaryCand.key
+      && !vfNow.beforeHeld && !vfNow.splitOn
+      && (
+        isBrushTool(Store.state.tool)
+        || Store.state.rightTab === "retouch"
+        || (vfNow.maskViewMode && vfNow.maskViewMode !== "composite")
+        || vfNow.maskOrigHeld || vfNow.maskOrigPinned || vfNow.maskShowBase || vfNow.maskDiff
+      )
+    );
+    if (showMaskWindowOutline) {
+      const [wx1, wy1, wx2, wy2] = msActive.win;
+      svg.append(Data.svgEl("rect", {
+        x: wx1, y: wy1, width: Math.max(1, wx2 - wx1), height: Math.max(1, wy2 - wy1),
+        fill: "none", stroke: "#38bdf8", "stroke-opacity": 0.85,
+        "stroke-width": strokeW * 1.05, "stroke-dasharray": `${6 * inv} ${4 * inv}`,
+        class: "mask-win-outline", "data-mask-win": "1",
+      }));
+      const pf = Store.getCandidateFilters(primary, primaryCand);
+      const mp = MP();
+      const tq = computeUnsavedTransformTargetQuad(pf, msActive);
+      if (Array.isArray(tq) && tq.length >= 8 && mp) {
+        const pts = [0, 2, 4, 6].map((i) => `${tq[i]},${tq[i + 1]}`).join(" ");
+        svg.append(Data.svgEl("polygon", {
+          points: pts, fill: "none", stroke: accent, "stroke-opacity": 0.9,
+          "stroke-width": strokeW * 1.1, "stroke-dasharray": `${4 * inv} ${3 * inv}`,
+          "data-xform-quad": "1",
+        }));
+      }
+    }
+
     // 드로잉 중인 새 사각형
     if (view.drag && view.drag.type === "draw-rect" && view.drag.tempRect && view.drag.moved) {
       const [x1, y1, x2, y2] = view.drag.tempRect;
@@ -741,7 +797,7 @@ window.DPV2Canvas = (() => {
     if (!fb) return;
     const patch = Store.primaryPatch();
     const tool = Store.state.tool;
-    if (!patch || tool === "brush" || tool === "eraser") {
+    if (!patch || isBrushTool(tool)) {
       fb.classList.add("hidden");
       return;
     }
@@ -965,53 +1021,779 @@ window.DPV2Canvas = (() => {
     }
   }
 
-  // ── 마스크 브러시 실시간 캔버스 프리뷰 ──
+  // ── 마스크 영역 시각화(합성/빨강/단독/흑백 + W/Q/D 비교) · 60fps 비파괴 스택 프리뷰 · 브러시 커서 링 ──
+  const MASK_VIEW_MODES = ["composite", "red", "checker", "bw"];
+  const MASK_VIEW_LABELS = { composite: "합성", red: "빨강", checker: "단독", bw: "흑백" };
+
+  function isBrushTool(toolName) {
+    return toolName === "brush" || toolName === "eraser" || toolName === "soften";
+  }
+
+  function clampMaskByte(v) {
+    const mp = MP();
+    return mp ? mp.quant(v) : Math.floor(Math.min(1, Math.max(0, v)) * 255 + 0.5);
+  }
+
+  function unionMaskRect(a, b) {
+    const mp = MP();
+    if (mp) return mp.unionRect(a, b);
+    if (!a) return b ? b.slice() : null;
+    if (!b) return a;
+    return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
+  }
+
+  function applyMaskStackPreviewRegion(src, w, h, params = {}, dirtyRect = null, dst = null) {
+    const mp = MP();
+    if (mp) return mp.applyMaskStackPreviewRegion(src, w, h, params, dirtyRect, dst, view.maskScratch);
+    const out = (dst && dst.length === w * h) ? dst : new Float32Array(w * h);
+    if (src) out.set(src);
+    return { buf: out, rect: [0, 0, w, h] };
+  }
+
+  function applyMaskStackPreview(src, w, h, params = {}) {
+    return applyMaskStackPreviewRegion(src, w, h, params, null, null).buf;
+  }
+
+  function hasStackDraft(f) {
+    const mp = MP();
+    if (mp) return mp.hasStackDraft(f);
+    return !!(f && f._stackDraft && Object.keys(f._stackDraft).some((k) => f._stackDraft[k]));
+  }
+
+  function hasLocalStackFilters(f) {
+    const mp = MP();
+    if (mp) return mp.hasLocalStackFilters(f);
+    return false;
+  }
+
+  function matchesSavedStack(stack, f) {
+    const mp = MP();
+    if (mp) return mp.matchesSavedStack(stack, f);
+    return true;
+  }
+
+  function computeUnsavedTransformTargetQuad(f, ms = null) {
+    if (!f || f.transformEnabled === false) return null;
+    const touched = f._touched || {};
+    if (!(touched.dx || touched.dy || touched.rot || touched.scale)) return null;
+    const dx = Number(f.dx) || 0;
+    const dy = Number(f.dy) || 0;
+    const rot = Number(f.rot) || 0;
+    const sc = Math.max(0.1, Math.min(4.0, (Number(f.scale) || 100) / 100));
+    const mp = MP();
+    if (ms && mp) {
+      const baseQuad = (ms.info && Array.isArray(ms.info.base_quad) && ms.info.base_quad.length >= 8)
+        ? ms.info.base_quad
+        : mp.rectToQuad(ms.win);
+      const layersQuad = (ms.layers && Array.isArray(ms.layers.quad) && ms.layers.quad.length >= 8)
+        ? ms.layers.quad
+        : ((ms.info && Array.isArray(ms.info.quad) && ms.info.quad.length >= 8) ? ms.info.quad : baseQuad);
+      const targetQuad = mp.xformQuad(baseQuad, { dx, dy, rot, sx: sc, sy: sc });
+      if (layersQuad && targetQuad) {
+        for (let i = 0; i < 8; i++) {
+          if (Math.abs(targetQuad[i] - layersQuad[i]) > 1e-3) return targetQuad;
+        }
+        return null;
+      }
+    }
+    // 세션 미오픈 시 기준 서버 변형(_adjustBase / ms.adjust)과 비교해 [변형 초기화](40→0)도 감지한다
+    const baseAdj = f._adjustBase || (ms && ms.adjust) || null;
+    const baseDx = baseAdj && typeof baseAdj.dx === "number" ? baseAdj.dx : 0;
+    const baseDy = baseAdj && typeof baseAdj.dy === "number" ? baseAdj.dy : 0;
+    const baseRot = baseAdj && typeof baseAdj.rot === "number" ? baseAdj.rot : 0;
+    const baseSx = baseAdj && typeof baseAdj.sx === "number" ? baseAdj.sx : 1;
+    if (Math.abs(dx - baseDx) > 1e-3 || Math.abs(dy - baseDy) > 1e-3
+        || Math.abs(rot - baseRot) > 1e-3 || Math.abs(sc - baseSx) > 1e-3) {
+      return true;
+    }
+    return null;
+  }
+
+  function hasUnsavedTransformForPreview(f, ms = null) {
+    return !!computeUnsavedTransformTargetQuad(f, ms);
+  }
+
+  function hasActiveMaskCompareFlag(vf) {
+    return !!(vf && (vf.maskOrigHeld || vf.maskOrigPinned || vf.maskShowBase || vf.maskDiff));
+  }
+
+  function resolveEffectiveMask(ms, patch, curCand) {
+    const f = Store.getCandidateFilters(patch, curCand);
+    const stackOn = Api.can("v2_mask_stack");
+    const entry = curCand ? Store.getMaskStackState(curCand.key) : null;
+    const savedStack = (entry && entry.loaded) ? entry.stack : ms.stack;
+    const expectedFinal = (entry && entry.loaded) ? entry.final : ms.final;
+    const expectedSig = (expectedFinal && typeof expectedFinal.sig === "string") ? expectedFinal.sig : "";
+
+    // #C24-6 · BL-30 ① · Codex #3: 저장된 상태(!dirty)이고 서명(finalSig === expectedSig)이 현재 서버 final 과 정확히 일치할 때만 finalPx 사용
+    if (!ms.dirty && stackOn && expectedSig && ms.finalSig === expectedSig
+        && ms.finalPx && ms.finalPx.length === ms.w * ms.h
+        && !ms.finalStaleExhausted && !hasStackDraft(f) && matchesSavedStack(savedStack, f)) {
+      ms._lastEffDirtyRect = null;
+      return ms.finalPx;
+    }
+
+    const brushOn = f.brushEnabled !== false;
+    const src = (brushOn || !ms.base) ? ms.m : ms.base;
+    const edgeOn = f.edgeEnabled !== false;
+    const opOn = f.colorEnabled !== false;
+    const feather = edgeOn ? Math.max(0, Math.min(32, Number(f.feather) || 0)) : 0;
+    const fadeTop = edgeOn ? Math.max(0, Math.min(256, Math.round(Number(f.fadeTop) || 0))) : 0;
+    const fadeBottom = edgeOn ? Math.max(0, Math.min(256, Math.round(Number(f.fadeBottom) || 0))) : 0;
+    const fadeLeft = edgeOn ? Math.max(0, Math.min(256, Math.round(Number(f.fadeLeft) || 0))) : 0;
+    const fadeRight = edgeOn ? Math.max(0, Math.min(256, Math.round(Number(f.fadeRight) || 0))) : 0;
+    const opacity = opOn ? Math.max(0, Math.min(100, Math.round(f.opacity ?? 100))) : 100;
+
+    if (feather === 0 && fadeTop === 0 && fadeBottom === 0 && fadeLeft === 0 && fadeRight === 0 && opacity === 100) {
+      ms._lastEffDirtyRect = brushOn && ms._dirtyRect ? ms._dirtyRect.slice() : null;
+      ms._dirtyRect = null;
+      return src;
+    }
+
+    const paramSig = [
+      ms.key, ms.w, ms.h,
+      brushOn ? "m" : "base",
+      feather, fadeTop, fadeBottom, fadeLeft, fadeRight, opacity,
+    ].join("|");
+    const curSeq = brushOn ? (ms.editSeq || 0) : -1;
+    const cache = view.maskPreviewCache;
+    if (cache && cache.paramSig === paramSig && cache.buf.length === ms.w * ms.h) {
+      if (cache.editSeq === curSeq) {
+        ms._lastEffDirtyRect = null;
+        return cache.buf;
+      }
+      // Codex #11: 브러시 획 증분 갱신 — 건드린 사각형 + ceil(3σ) 반경만 재계산
+      if (brushOn && Array.isArray(ms._dirtyRect) && ms._dirtyRect.length === 4) {
+        const res = applyMaskStackPreviewRegion(src, ms.w, ms.h, {
+          edgeEnabled: true, feather, fadeTop, fadeBottom, fadeLeft, fadeRight,
+          colorEnabled: true, opacity,
+        }, ms._dirtyRect, cache.buf);
+        cache.editSeq = curSeq;
+        ms._dirtyRect = null;
+        ms._lastEffDirtyRect = res.rect;
+        return cache.buf;
+      }
+    }
+
+    const buf = applyMaskStackPreview(src, ms.w, ms.h, {
+      edgeEnabled: true, feather, fadeTop, fadeBottom, fadeLeft, fadeRight,
+      colorEnabled: true, opacity,
+    });
+    view.maskPreviewCache = { paramSig, editSeq: curSeq, buf };
+    ms._dirtyRect = null;
+    ms._lastEffDirtyRect = null;
+    return buf;
+  }
+
+  function shouldShowMaskCanvas(ms, patch, curCand) {
+    if (!ms || !curCand || curCand.key !== ms.key) return false;
+    // Codex #4: ★ 채택이 해제된 후보는 마스크 오버레이를 표시하지 않는다
+    if (typeof Store.isCandidatePicked === "function" && !Store.isCandidatePicked(patch, curCand)) return false;
+    const vf = Store.state.viewFlags || {};
+    if (vf.beforeHeld || vf.splitOn) return false;
+    const mode = vf.maskViewMode || "composite";
+    const orig = !!(vf.maskOrigHeld || vf.maskOrigPinned);
+    const diff = !!vf.maskDiff;
+    const showBase = !!vf.maskShowBase;
+    const pureBw = mode === "bw" && !orig && !diff;
+    if (!pureBw && !ms.layers) return false;
+    if (pureBw && (!ms.w || !ms.h)) return false;
+    if (isBrushTool(Store.state.tool)) return true;
+    if (mode !== "composite" || orig || diff || showBase) return true;
+    const f = Store.getCandidateFilters(patch, curCand);
+    if (hasStackDraft(f)) return true;
+    if (hasUnsavedTransformForPreview(f, ms) && ms.layers) return true;
+    if (Api.can("v2_mask_stack")) {
+      const entry = Store.getMaskStackState(curCand.key);
+      if (entry && entry.saving) return true;
+      const savedStack = (entry && entry.loaded) ? entry.stack : ms.stack;
+      if (!matchesSavedStack(savedStack, f)) return true;
+      return false;
+    }
+    return hasLocalStackFilters(f);
+  }
+
+  function needsAutoMaskPreview(patch = null, cand = null) {
+    const p = patch || Store.primaryPatch();
+    const c = cand || Store.currentCandidate(p);
+    if (!p || !c || !c.key) return false;
+    if (typeof Store.isCandidatePicked === "function" && !Store.isCandidatePicked(p, c)) return false;
+    const vf = Store.state.viewFlags || {};
+    const mode = vf.maskViewMode || "composite";
+    if (mode !== "composite" || hasActiveMaskCompareFlag(vf)) return true;
+    if (isBrushTool(Store.state.tool)) return true;
+    const f = Store.getCandidateFilters(p, c);
+    const curMs = (Store.state.mask && Store.state.mask.key === c.key) ? Store.state.mask : null;
+    if (hasStackDraft(f) || hasUnsavedTransformForPreview(f, curMs)) return true;
+    // Codex #9: v2_mask_stack OFF 에서 후보별 로컬 경계/불투명도 필터가 남아 있으면 재선택 시 자동 복원
+    if (!Api.can("v2_mask_stack") && hasLocalStackFilters(f)) return true;
+    return false;
+  }
+
+  function syncMaskViewWithSelection() {
+    const p = Store.primaryPatch();
+    const c = Store.currentCandidate(p);
+    const picked = !!(p && c && (typeof Store.isCandidatePicked !== "function" || Store.isCandidatePicked(p, c)));
+    const vf = Store.state.viewFlags;
+    if (!picked && vf) {
+      let changed = false;
+      if (vf.maskViewMode && vf.maskViewMode !== "composite") { vf.maskViewMode = "composite"; changed = true; }
+      if (vf.maskOrigHeld) { vf.maskOrigHeld = false; changed = true; }
+      if (vf.maskOrigPinned) { vf.maskOrigPinned = false; changed = true; }
+      if (vf.maskShowBase) { vf.maskShowBase = false; changed = true; }
+      if (vf.maskDiff) { vf.maskDiff = false; changed = true; }
+      if (changed) syncMaskViewButtons();
+    }
+  }
+
+  function syncMaskViewButtons() {
+    const vf = Store.state.viewFlags || {};
+    const mode = vf.maskViewMode || "composite";
+    document.querySelectorAll("[data-mask-view]").forEach((b) => {
+      const on = b.dataset.maskView === mode;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    const hudBtn = $("btn-hud-mask-view");
+    if (hudBtn) {
+      hudBtn.textContent = `보기: ${MASK_VIEW_LABELS[mode] || "합성"}`;
+      hudBtn.classList.toggle("is-red", mode === "red");
+      hudBtn.classList.toggle("is-checker", mode === "checker");
+      hudBtn.classList.toggle("is-bw", mode === "bw");
+      hudBtn.setAttribute("aria-pressed", mode !== "composite" ? "true" : "false");
+    }
+    const flagMap = {
+      orig: !!(vf.maskOrigHeld || vf.maskOrigPinned),
+      base: !!vf.maskShowBase,
+      diff: !!vf.maskDiff,
+    };
+    document.querySelectorAll("[data-mask-flag]").forEach((b) => {
+      const fk = b.dataset.maskFlag;
+      const on = !!flagMap[fk];
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  function syncToolButtons() {
+    const toolName = Store.state.tool || "select";
+    document.querySelectorAll(".tool-btn").forEach((b) => {
+      const on = b.dataset.tool === toolName;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    document.querySelectorAll("[data-rt-tool]").forEach((b) => {
+      const on = b.dataset.rtTool === toolName;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  function syncMaskUndoButtons() {
+    const ms = Store.state.mask;
+    const p = Store.primaryPatch();
+    const curCand = Store.currentCandidate(p);
+    const active = !!(ms && curCand && ms.key === curCand.key && !ms.saving && !ms.reopening);
+    const undoLen = active && Array.isArray(ms.undo) ? ms.undo.length : 0;
+    const redoLen = active && Array.isArray(ms.redo) ? ms.redo.length : 0;
+    for (const id of ["btn-hud-mask-undo", "btn-rt-mask-undo"]) {
+      const el = $(id);
+      if (el) {
+        el.disabled = undoLen === 0;
+        el.title = undoLen ? `브러시 획 되돌리기 (${undoLen}단계 · Ctrl+Z)` : "되돌릴 브러시 획이 없습니다";
+      }
+    }
+    for (const id of ["btn-hud-mask-redo", "btn-rt-mask-redo"]) {
+      const el = $(id);
+      if (el) {
+        el.disabled = redoLen === 0;
+        el.title = redoLen ? `브러시 획 다시 실행 (${redoLen}단계 · Ctrl+Shift+Z)` : "다시 실행할 브러시 획이 없습니다";
+      }
+    }
+  }
+
+  function updateBrushCursorRing() {
+    const ring = $("brush-cursor-ring");
+    if (!ring) return;
+    const tool = Store.state.tool;
+    const brushActive = isBrushTool(tool);
+    const vf = Store.state.viewFlags || {};
+    const visible = brushActive && view.cursorInViewport && !!view.cursorPt
+      && !vf.beforeHeld && !vf.splitOn
+      && !view.spaceDown && !(view.drag && view.drag.type === "pan");
+    if (!visible) {
+      ring.classList.add("hidden");
+      return;
+    }
+    const size = (Store.state.mask && typeof Store.state.mask.brushSize === "number")
+      ? Store.state.mask.brushSize
+      : ((Store.state.brushPrefs && Store.state.brushPrefs.size) || 48);
+    const diameter = Math.max(4, Math.round(size * Math.max(0.05, view.zoom) * 10) / 10);
+    const sx = view.panX + view.cursorPt.x * view.zoom;
+    const sy = view.panY + view.cursorPt.y * view.zoom;
+    const effTool = (tool === "soften" || view.shiftDown) ? "soften" : tool;
+    ring.style.width = `${diameter}px`;
+    ring.style.height = `${diameter}px`;
+    ring.style.left = `${Math.round(sx * 10) / 10}px`;
+    ring.style.top = `${Math.round(sy * 10) / 10}px`;
+    ring.dataset.diameter = String(diameter);
+    ring.dataset.tool = effTool;
+    ring.classList.toggle("is-brush", effTool === "brush");
+    ring.classList.toggle("is-eraser", effTool === "eraser");
+    ring.classList.toggle("is-soften", effTool === "soften");
+    ring.classList.remove("hidden");
+  }
+
+  function ensureMaskSessionForPreview(patch = null, cand = null, opts = {}) {
+    const p = patch || Store.primaryPatch();
+    const c = cand || Store.currentCandidate(p);
+    if (!p || !c || !c.key) return null;
+    if (typeof Store.isCandidatePicked === "function" && !Store.isCandidatePicked(p, c)) return null;
+    if (typeof Store.isMaskSwitchAsking === "function" && Store.isMaskSwitchAsking()) return null;
+    if (Store.state.mask && Store.state.mask.key === c.key) return Promise.resolve(Store.state.mask);
+    // 다른 후보에 미저장 브러시 획이 남아 있는 동안은 자동 열기로 확인 상자를 중복 띄우지 않는다
+    if (Store.state.mask && Store.state.mask.dirty && Store.state.mask.key !== c.key) return null;
+    if (!opts.force && view.autoOpenFailKey === c.key) return null;
+    const reqKey = c.key;
+    const reqRoot = Store.state.root;
+    // 명시적으로 방금 조회한 preloadedInfo 만 전달하고, 오래된 entry.lastInfo 로 최신 GET /mask 를 건너뛰지 않는다
+    const preloaded = (opts && opts.preloadedInfo && opts.preloadedInfo.layers) ? opts.preloadedInfo : null;
+    const openOpts = preloaded ? { preloadedInfo: preloaded, silent: !!opts.silent } : { silent: !!opts.silent };
+    return Store.openMaskSession(reqKey, openOpts).then((res) => {
+      if (res) {
+        if (view.autoOpenFailKey === reqKey) view.autoOpenFailKey = "";
+      } else {
+        // Codex #6: 후보 전환으로 정상 취소된 열기 요청은 실패로 기록하지 않고, 동일 후보의 실제 로드 오류일 때만 기록한다
+        const nowCand = Store.currentCandidate();
+        const stillSame = Store.state.root === reqRoot && nowCand && nowCand.key === reqKey;
+        const failed = typeof Store.getMaskOpenErrorKey === "function"
+          ? Store.getMaskOpenErrorKey() === reqKey
+          : stillSame;
+        if (stillSame && failed) {
+          view.autoOpenFailKey = reqKey;
+        }
+      }
+      return res;
+    });
+  }
+
+  function requirePickedMaskCandidate(silent = false, actionLabel = "마스크 보기") {
+    const p = Store.primaryPatch();
+    const cand = Store.currentCandidate(p);
+    if (!cand) {
+      if (!silent) Store.toast("먼저 생성된 후보가 있는 영역을 선택해 주세요.");
+      return null;
+    }
+    if (typeof Store.isCandidatePicked === "function" && !Store.isCandidatePicked(p, cand)) {
+      if (!silent) Store.toast(`먼저 ★ 채택한 후보에서만 ${actionLabel}를 사용할 수 있습니다.`);
+      return null;
+    }
+    return { p, cand };
+  }
+
+  function setMaskViewMode(mode, opts = {}) {
+    const next = MASK_VIEW_MODES.includes(mode) ? mode : "composite";
+    if (!Store.state.viewFlags) Store.state.viewFlags = {};
+    if (next !== "composite") {
+      const target = requirePickedMaskCandidate(!!opts.silent, "마스크 보기");
+      if (!target) {
+        syncMaskViewButtons();
+        return false;
+      }
+      Store.state.viewFlags.maskViewMode = next;
+      view.autoOpenFailKey = "";
+      ensureMaskSessionForPreview(target.p, target.cand, { force: true });
+    } else {
+      Store.state.viewFlags.maskViewMode = "composite";
+    }
+    syncMaskViewButtons();
+    renderCandidateOverlay();
+    renderMaskPreview();
+    renderOverlaySvg();
+    Store.emit("mask-view");
+    return true;
+  }
+
+  function toggleRedMaskOverlay() {
+    const cur = (Store.state.viewFlags && Store.state.viewFlags.maskViewMode) || "composite";
+    const next = cur === "red" ? "composite" : "red";
+    const ok = setMaskViewMode(next);
+    if (ok) Store.toast(`마스크 보기: ${MASK_VIEW_LABELS[next]} (M)`);
+    return ok;
+  }
+
+  function cycleMaskViewMode() {
+    const cur = (Store.state.viewFlags && Store.state.viewFlags.maskViewMode) || "composite";
+    const p = Store.primaryPatch();
+    const cand = Store.currentCandidate(p);
+    const picked = !!(p && cand && (typeof Store.isCandidatePicked !== "function" || Store.isCandidatePicked(p, cand)));
+    // Codex #4: 미채택 상태에서 이미 red/checker/bw 라면 다음 순환이 막히지 않고 composite 로 탈출할 수 있게 한다
+    const idx = MASK_VIEW_MODES.indexOf(cur);
+    const next = (!picked && cur !== "composite") ? "composite" : MASK_VIEW_MODES[(idx + 1) % MASK_VIEW_MODES.length];
+    const ok = setMaskViewMode(next);
+    if (ok) {
+      Store.toast(`마스크 보기: ${MASK_VIEW_LABELS[next]} (K)`);
+    }
+    return ok;
+  }
+
+  function toggleMaskCompareFlag(flag, opts = {}) {
+    if (!["orig", "base", "diff"].includes(flag)) return false;
+    if (!Store.state.viewFlags) Store.state.viewFlags = {};
+    const vf = Store.state.viewFlags;
+    const keyMap = { orig: "maskOrigPinned", base: "maskShowBase", diff: "maskDiff" };
+    const k = keyMap[flag];
+    const next = !vf[k];
+    if (next) {
+      const target = requirePickedMaskCandidate(!!opts.silent, "마스크 비교");
+      if (!target) {
+        syncMaskViewButtons();
+        return false;
+      }
+      if (flag === "orig") vf.maskOrigHeld = false;
+      vf[k] = true;
+      view.autoOpenFailKey = "";
+      ensureMaskSessionForPreview(target.p, target.cand, { force: true });
+    } else {
+      vf[k] = false;
+      if (flag === "orig") vf.maskOrigHeld = false;
+    }
+    syncMaskViewButtons();
+    renderCandidateOverlay();
+    renderMaskPreview();
+    renderOverlaySvg();
+    Store.emit("mask-view");
+    return true;
+  }
+
+  function setMaskOrigHeld(held) {
+    if (!Store.state.viewFlags) Store.state.viewFlags = {};
+    const next = !!held;
+    if (next) {
+      const target = requirePickedMaskCandidate(true, "원본 보기");
+      if (!target) return false;
+      ensureMaskSessionForPreview(target.p, target.cand, { force: false, silent: true });
+    }
+    if (Store.state.viewFlags.maskOrigHeld === next) return true;
+    Store.state.viewFlags.maskOrigHeld = next;
+    syncMaskViewButtons();
+    renderCandidateOverlay();
+    renderMaskPreview();
+    return true;
+  }
+
+  function setShiftDown(down) {
+    const next = !!down;
+    if (view.shiftDown === next) return;
+    view.shiftDown = next;
+    if (isBrushTool(Store.state.tool)) {
+      updateBrushCursorRing();
+    }
+  }
+
+  function nudgeBrush(isUp, isShift = false) {
+    if (!Store.state.brushPrefs) Store.state.brushPrefs = { size: 48, hard: 0.65, flow: 1 };
+    if (isShift) {
+      const curH = (Store.state.mask && typeof Store.state.mask.brushHard === "number")
+        ? Store.state.mask.brushHard : Store.state.brushPrefs.hard;
+      const nextH = Math.round(Math.min(1, Math.max(0, curH + (isUp ? 0.1 : -0.1))) * 100) / 100;
+      Store.state.brushPrefs.hard = nextH;
+      if (Store.state.mask) Store.state.mask.brushHard = nextH;
+      const pct = Math.round(nextH * 100);
+      for (const [inpId, valId] of [["hud-brush-hard", "hud-brush-hard-val"], ["rt-brush-hard", "rt-brush-hard-val"]]) {
+        const el = $(inpId); if (el) el.value = String(pct);
+        const vel = $(valId); if (vel) vel.textContent = `${pct}%`;
+      }
+    } else {
+      const curS = (Store.state.mask && typeof Store.state.mask.brushSize === "number")
+        ? Store.state.mask.brushSize : Store.state.brushPrefs.size;
+      const nextS = Math.min(512, Math.max(4, Math.round(isUp ? Math.max(curS + 1, curS * 1.2) : Math.min(curS - 1, curS / 1.2))));
+      Store.state.brushPrefs.size = nextS;
+      if (Store.state.mask) Store.state.mask.brushSize = nextS;
+      for (const [inpId, valId] of [["hud-brush-size", "hud-brush-size-val"], ["rt-brush-size", "rt-brush-size-val"]]) {
+        const el = $(inpId); if (el) el.value = String(nextS);
+        const vel = $(valId); if (vel) vel.textContent = `${nextS}px`;
+      }
+      updateBrushCursorRing();
+    }
+  }
+
+  function scheduleMaskPreview() {
+    if (typeof requestAnimationFrame !== "function") {
+      renderMaskPreview();
+      return;
+    }
+    if (view.maskRafId) return;
+    view.maskRafId = requestAnimationFrame(() => {
+      view.maskRafId = 0;
+      renderMaskPreview();
+    });
+  }
+
+  // ── 마스크 브러시 · 4모드 오버레이 · 비교(W/Q/D) · 3층 아핀 변형 · 비파괴 스택 60fps 실시간 프리뷰 ──
   function renderMaskPreview() {
+    if (view.maskRafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(view.maskRafId);
+      view.maskRafId = 0;
+    }
     const mc = $("mask-canvas");
     if (!mc) return;
     const ms = Store.state.mask;
-    const curCand = Store.currentCandidate();
-    if (!ms || !ms.layers || !curCand || curCand.key !== ms.key || (Store.state.tool !== "brush" && Store.state.tool !== "eraser")) {
+    const patch = Store.primaryPatch();
+    const curCand = Store.currentCandidate(patch);
+    if (!shouldShowMaskCanvas(ms, patch, curCand)) {
       mc.classList.add("hidden");
+      view.maskCanvasState = null;
       return;
     }
     mc.classList.remove("hidden");
-    const [bx1, by1, bx2, by2] = ms.layers.box;
-    const bw = bx2 - bx1, bh = by2 - by1;
-    if (mc.width !== view.imgW || mc.height !== view.imgH) {
-      mc.width = view.imgW;
-      mc.height = view.imgH;
+    const targetW = view.imgW || (ms.win ? ms.win[2] : ms.w);
+    const targetH = view.imgH || (ms.win ? ms.win[3] : ms.h);
+    const resized = mc.width !== targetW || mc.height !== targetH;
+    if (resized) {
+      mc.width = targetW;
+      mc.height = targetH;
+      view.maskCanvasState = null;
     }
     const ctx = mc.getContext("2d");
-    ctx.clearRect(0, 0, mc.width, mc.height);
-    const out = ctx.createImageData(bw, bh);
-    const { under, patch, over } = ms.layers;
+    const vf = Store.state.viewFlags || {};
+    const mode = vf.maskViewMode || "composite";
+    const isOrig = !!(vf.maskOrigHeld || vf.maskOrigPinned);
+    const isShowBase = !!vf.maskShowBase;
+    const isDiff = !!vf.maskDiff;
+    mc.dataset.maskView = isDiff ? "diff" : (isOrig ? "orig" : (isShowBase ? `${mode}-base` : mode));
+
+    const f = Store.getCandidateFilters(patch, curCand) || {};
+    const effMask = resolveEffectiveMask(ms, patch, curCand);
+    const effDirty = ms._lastEffDirtyRect || null;
+    ms._lastEffDirtyRect = null;
     const [wx1, wy1] = ms.win;
-    // #C24-6 (STUDIO_UX_V2C_SPEC §10.3-6): 저장된 결과(!dirty)이고 서버 final 마스크가 로드됐으면 final 을 마스크 자리에 넣어 ★ 합성과 일치시킨다
-    const maskBuf = (!ms.dirty && Api.can("v2_mask_stack") && ms.finalPx && ms.finalPx.length === ms.w * ms.h)
-      ? ms.finalPx
-      : ms.m;
-    for (let y = 0; y < bh; y++) {
-      for (let x = 0; x < bw; x++) {
-        const i4 = (y * bw + x) * 4;
-        const mx = (bx1 + x) - wx1, my = (by1 + y) - wy1;
-        let a = 0;
-        if (mx >= 0 && mx < ms.w && my >= 0 && my < ms.h) a = maskBuf[my * ms.w + mx];
-        const pa = (patch[i4 + 3] / 255) * a;
-        const oa = over[i4 + 3] / 255;
-        for (let c = 0; c < 3; c++) {
-          const blend = under[i4 + c] + (patch[i4 + c] - under[i4 + c]) * pa;
-          out.data[i4 + c] = Math.round(blend * (1 - oa) + over[i4 + c] * oa);
+    const layersSig = (ms.layers && ms.layers.sig) || "";
+    const bright = (mode === "composite" && !isOrig && !isDiff) ? (Number(f.bright) || 0) : 0;
+    const sat = (mode === "composite" && !isOrig && !isDiff) ? (Number(f.sat) || 0) : 0;
+    const bMul = 1 + bright / 100;
+    const sMul = 1 + sat / 100;
+    const hasColorAdj = bright !== 0 || sat !== 0;
+    const mp = MP();
+    const targetQuadVal = computeUnsavedTransformTargetQuad(f, ms);
+    const hasUnsavedTf = !!targetQuadVal;
+    const tfSig = hasUnsavedTf ? `${f.dx || 0},${f.dy || 0},${f.rot || 0},${f.scale || 100}` : "";
+
+    // 미저장 변형 시 목표 편집 창(targetWin)을 서버 edit_rect(quad_bbox(targetQuad), canvas)와 동일하게 계산해
+    // 이동 전 ms.win 경계에서 패치가 잘리지 않게 하고 새로 포함된 픽셀에 기준 마스크 배경값을 적용한다
+    let activeWin = ms.win;
+    let activeEffMask = effMask;
+    let activeBaseMask = ms.base;
+    let activeRawMask = (f.brushEnabled === false && ms.base) ? ms.base : ms.m;
+    if (hasUnsavedTf && Array.isArray(targetQuadVal) && mp && typeof mp.quadEditRect === "function") {
+      const targetWin = mp.quadEditRect(targetQuadVal, mc.width, mc.height);
+      if (!targetWin) {
+        activeWin = [0, 0, 0, 0];
+        activeBaseMask = new Float32Array(0);
+        activeRawMask = new Float32Array(0);
+        activeEffMask = new Float32Array(0);
+      } else if (targetWin[0] !== ms.win[0] || targetWin[1] !== ms.win[1]
+          || targetWin[2] !== ms.win[2] || targetWin[3] !== ms.win[3]) {
+        activeWin = targetWin;
+        const tw = targetWin[2] - targetWin[0];
+        const th = targetWin[3] - targetWin[1];
+        const bg = mp.inferBaseMaskBg(ms.base, ms.w, ms.h);
+        activeBaseMask = mp.projectMaskToWin(ms.base, ms.win, targetWin, bg);
+        activeRawMask = mp.projectMaskToWin(activeRawMask, ms.win, targetWin, bg);
+        const edgeOn = f.edgeEnabled !== false;
+        const opOn = f.colorEnabled !== false;
+        const feather = edgeOn ? Math.max(0, Math.min(32, Number(f.feather) || 0)) : 0;
+        const fadeTop = edgeOn ? Math.max(0, Math.min(256, Math.round(Number(f.fadeTop) || 0))) : 0;
+        const fadeBottom = edgeOn ? Math.max(0, Math.min(256, Math.round(Number(f.fadeBottom) || 0))) : 0;
+        const fadeLeft = edgeOn ? Math.max(0, Math.min(256, Math.round(Number(f.fadeLeft) || 0))) : 0;
+        const fadeRight = edgeOn ? Math.max(0, Math.min(256, Math.round(Number(f.fadeRight) || 0))) : 0;
+        const opacity = opOn ? Math.max(0, Math.min(100, Math.round(f.opacity ?? 100))) : 100;
+        if (feather === 0 && fadeTop === 0 && fadeBottom === 0 && fadeLeft === 0 && fadeRight === 0 && opacity === 100) {
+          activeEffMask = activeRawMask;
+        } else {
+          activeEffMask = applyMaskStackPreview(activeRawMask, tw, th, {
+            edgeEnabled: true, feather, fadeTop, fadeBottom, fadeLeft, fadeRight,
+            colorEnabled: true, opacity,
+          });
         }
-        out.data[i4 + 3] = 255;
       }
     }
-    ctx.putImageData(out, bx1, by1);
+    const [awx1, awy1, awx2, awy2] = activeWin;
+    const aww = awx2 - awx1;
+    const awh = awy2 - awy1;
+
+    const prevState = view.maskCanvasState;
+    const stateKeyMatch = !resized && !hasUnsavedTf && !!effDirty && !!prevState
+      && prevState.key === ms.key && prevState.mode === mode
+      && prevState.orig === isOrig && prevState.showBase === isShowBase && prevState.diff === isDiff
+      && prevState.layersSig === layersSig && prevState.bright === bright && prevState.sat === sat
+      && prevState.tfSig === tfSig;
+
+    // 1) 흑백 마스크 채널 단독 모드 (원본 W / 차이 D 가 꺼져 있을 때)
+    if (mode === "bw" && !isOrig && !isDiff) {
+      if (aww <= 0 || awh <= 0) {
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, mc.width, mc.height);
+        view.maskCanvasState = {
+          key: ms.key, mode, orig: isOrig, showBase: isShowBase, diff: isDiff,
+          layersSig, bright: 0, sat: 0, tfSig, bwImg: null,
+        };
+        return;
+      }
+      const bwSrc = (isShowBase && activeBaseMask) ? activeBaseMask : activeEffMask;
+      const winImg = mp
+        ? mp.ensureImageData(ctx, view.maskImgPool, "bw", aww, awh)
+        : ctx.createImageData(aww, awh);
+      if (stateKeyMatch && prevState.bwImg === winImg) {
+        const [rx0, ry0, rx1, ry1] = effDirty;
+        const rw = rx1 - rx0, rh = ry1 - ry0;
+        if (rw > 0 && rh > 0) {
+          if (mp) mp.fillBwRegion(bwSrc, aww, winImg.data, rx0, ry0, rx1, ry1);
+          ctx.putImageData(winImg, awx1, awy1, rx0, ry0, rw, rh);
+        }
+      } else {
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, mc.width, mc.height);
+        if (mp) {
+          mp.fillBwRegion(bwSrc, aww, winImg.data, 0, 0, aww, awh);
+        } else {
+          const d = winImg.data;
+          for (let i = 0; i < aww * awh; i++) {
+            const v = clampMaskByte(bwSrc[i]);
+            d[i * 4] = v; d[i * 4 + 1] = v; d[i * 4 + 2] = v; d[i * 4 + 3] = 255;
+          }
+        }
+        ctx.putImageData(winImg, awx1, awy1);
+      }
+      view.maskCanvasState = {
+        key: ms.key, mode, orig: isOrig, showBase: isShowBase, diff: isDiff,
+        layersSig, bright: 0, sat: 0, tfSig, bwImg: winImg,
+      };
+      return;
+    }
+
+    const [bx1, by1, bx2, by2] = ms.layers.box;
+    const bw = bx2 - bx1, bh = by2 - by1;
+
+    // 2) 미저장 변형(dx/dy/rot/scale)이 활성인 경우 3층 patch 를 relativeAffine 으로 아핀 변환(마스크·오버레이·차이 D 일관 지원!)
+    let renderLayers = ms.layers;
+    if (hasUnsavedTf && mp) {
+      const baseQuad = (ms.info && Array.isArray(ms.info.base_quad) && ms.info.base_quad.length >= 8)
+        ? ms.info.base_quad
+        : mp.rectToQuad(ms.win);
+      const layersQuad = (ms.layers && Array.isArray(ms.layers.quad) && ms.layers.quad.length >= 8)
+        ? ms.layers.quad
+        : ((ms.info && Array.isArray(ms.info.quad) && ms.info.quad.length >= 8) ? ms.info.quad : baseQuad);
+      const targetQuad = Array.isArray(targetQuadVal) ? targetQuadVal : mp.xformQuad(baseQuad, {
+        dx: Number(f.dx) || 0,
+        dy: Number(f.dy) || 0,
+        rot: Number(f.rot) || 0,
+        sx: Math.max(0.1, Math.min(4.0, (Number(f.scale) || 100) / 100)),
+        sy: Math.max(0.1, Math.min(4.0, (Number(f.scale) || 100) / 100)),
+      });
+      if (layersQuad && targetQuad) {
+        const warped = mp.warpPatchLayer(ms.layers, layersQuad, targetQuad, view.warpCache);
+        view.warpCache = warped.cache;
+        if (warped.patch && warped.patch !== ms.layers.patch) {
+          renderLayers = Object.assign({}, ms.layers, { patch: warped.patch });
+        }
+      }
+    }
+
+    // 3) 단일 ImageData 풀 재사용 + 더티 사각형 부분 합성/GPU 업로드
+    const boxImg = mp
+      ? mp.ensureImageData(ctx, view.maskImgPool, "box", bw, bh)
+      : ctx.createImageData(bw, bh);
+    const canPartial = stateKeyMatch && prevState.boxImg === boxImg;
+
+    let sx0 = 0, sy0 = 0, sx1 = bw, sy1 = bh;
+    if (canPartial) {
+      sx0 = Math.max(0, (wx1 + effDirty[0]) - bx1);
+      sy0 = Math.max(0, (wy1 + effDirty[1]) - by1);
+      sx1 = Math.min(bw, (wx1 + effDirty[2]) - bx1);
+      sy1 = Math.min(bh, (wy1 + effDirty[3]) - by1);
+      if (sx1 <= sx0 || sy1 <= sy0) return;
+    } else {
+      ctx.clearRect(0, 0, mc.width, mc.height);
+    }
+
+    const viewOpts = {
+      mode,
+      orig: isOrig,
+      showBase: isShowBase,
+      diff: isDiff,
+      rawMask: activeRawMask,
+      hasColorAdj,
+      bMul,
+      sMul,
+    };
+
+    if (mp) {
+      mp.composeRegion(renderLayers, activeWin, activeEffMask, activeBaseMask, boxImg.data, sx0, sy0, sx1, sy1, viewOpts);
+    } else {
+      const { under, patch: pData, over } = renderLayers;
+      for (let by = sy0; by < sy1; by++) {
+        const my = (by1 + by) - awy1;
+        for (let bx = sx0; bx < sx1; bx++) {
+          const i4 = (by * bw + bx) * 4;
+          const mx = (bx1 + bx) - awx1;
+          const a = (mx >= 0 && mx < aww && my >= 0 && my < awh) ? activeEffMask[my * aww + mx] : 0;
+          const pa = (pData[i4 + 3] / 255) * a;
+          const oa = over[i4 + 3] / 255;
+          for (let c = 0; c < 3; c++) {
+            const blend = under[i4 + c] + (pData[i4 + c] - under[i4 + c]) * pa;
+            boxImg.data[i4 + c] = Math.round(blend * (1 - oa) + over[i4 + c] * oa);
+          }
+          boxImg.data[i4 + 3] = 255;
+        }
+      }
+    }
+
+    if (canPartial) {
+      ctx.putImageData(boxImg, bx1, by1, sx0, sy0, sx1 - sx0, sy1 - sy0);
+    } else {
+      ctx.putImageData(boxImg, bx1, by1);
+    }
+
+    view.maskCanvasState = {
+      key: ms.key, mode, orig: isOrig, showBase: isShowBase, diff: isDiff,
+      layersSig, bright, sat, tfSig, boxImg,
+    };
   }
 
-  function paintMaskAt(pt, isErase) {
+  function paintMaskAt(pt, isErase, fromPt = null, strokeKind = null) {
+    const vf = Store.state.viewFlags || {};
+    // Codex #2: 원본/분할 비교로 마스크 캔버스가 숨겨진 상태에서는 보이지 않는 획 입력을 차단한다
+    if (vf.beforeHeld || vf.splitOn) return;
     const ms = Store.state.mask;
     if (!ms || ms.reopening) return;
+    const p = Store.primaryPatch();
+    const curCand = Store.currentCandidate(p);
+    if (typeof Store.isCandidatePicked === "function" && !Store.isCandidatePicked(p, curCand)) return;
+    const f = Store.getCandidateFilters(p, curCand);
+    if (f && f.brushEnabled === false && view.brushOffNotifiedKey !== ms.key) {
+      view.brushOffNotifiedKey = ms.key;
+      Store.toast("브러시 마스크 눈(👁)이 꺼져 있습니다 — 눈을 켜면 그린 내용이 보입니다.");
+    }
+    const mp = MP();
+    const kind = strokeKind || (isErase ? "erase" : "revive");
+    if (mp) {
+      const rad = Math.max(1, (ms.brushSize || 48) / 2);
+      const hard = ms.brushHard ?? 0.65;
+      const flow = ms.brushFlow ?? 1;
+      if (!ms.stroke) {
+        if (fromPt) {
+          mp.beginStroke(ms, kind, fromPt, rad, hard, flow);
+          mp.moveStroke(ms, pt);
+        } else {
+          mp.beginStroke(ms, kind, pt, rad, hard, flow);
+        }
+      } else {
+        mp.moveStroke(ms, pt);
+      }
+      scheduleMaskPreview();
+      return;
+    }
     const [wx1, wy1] = ms.win;
     const cx = pt.x - wx1, cy = pt.y - wy1;
     const rad = Math.max(2, ms.brushSize / 2);
@@ -1023,7 +1805,7 @@ window.DPV2Canvas = (() => {
     const y1 = Math.min(ms.h - 1, Math.ceil(cy + rad));
     for (let y = y0; y <= y1; y++) {
       for (let x = x0; x <= x1; x++) {
-        const d = Math.hypot(x - cx, y - cy) / rad;
+        const d = Math.hypot(x + 0.5 - cx, y + 0.5 - cy) / rad;
         if (d > 1) continue;
         const falloff = d <= hard ? 1 : (1 - (d - hard) / Math.max(0.01, 1 - hard));
         const idx = y * ms.w + x;
@@ -1033,9 +1815,10 @@ window.DPV2Canvas = (() => {
           : Math.min(1, ms.m[idx] + (1 - ms.m[idx]) * w);
       }
     }
+    ms._dirtyRect = unionMaskRect(ms._dirtyRect, [x0, y0, x1 + 1, y1 + 1]);
     ms.dirty = true;
     ms.editSeq = (ms.editSeq || 0) + 1;
-    renderMaskPreview();
+    scheduleMaskPreview();
   }
 
   // ── 히트 테스트 (8핸들 · 모서리 바깥 회전 · 영역 본체) ──
@@ -1100,7 +1883,12 @@ window.DPV2Canvas = (() => {
         infoEl.textContent = `${selList.length}개 영역 동시 선택 중 (일괄 편집 가능 · Esc 선택 해제)`;
       } else if (sel) {
         const [x1, y1, x2, y2] = sel.rect;
-        infoEl.textContent = `선택: ${sel.name} (${x2 - x1}×${y2 - y1}px · 빈 배경 클릭 또는 Esc로 해제)`;
+        const cand = Store.currentCandidate(sel);
+        const f = cand ? Store.getCandidateFilters(sel, cand) : null;
+        const tfOffNote = (Api.can("v2_mask_stack") && cand && typeof Store.isCandidatePicked === "function" && Store.isCandidatePicked(sel, cand) && f && f.transformEnabled === false)
+          ? " · 변형 눈 꺼짐"
+          : "";
+        infoEl.textContent = `선택: ${sel.name} (${x2 - x1}×${y2 - y1}px${tfOffNote} · 빈 배경 클릭 또는 Esc로 해제)`;
       } else {
         infoEl.textContent = "선택 해제됨 (원본 전체 밝게 보기) · 클릭해 선택하거나 M으로 추가";
       }
@@ -1113,12 +1901,31 @@ window.DPV2Canvas = (() => {
     }
   }
 
+  function syncBrushSlidersUi() {
+    const ms = Store.state.mask;
+    const bp = Store.state.brushPrefs || { size: 48, hard: 0.65, flow: 1 };
+    const sz = (ms && typeof ms.brushSize === "number") ? ms.brushSize : (bp.size || 48);
+    const hd = Math.round(((ms && typeof ms.brushHard === "number") ? ms.brushHard : (bp.hard ?? 0.65)) * 100);
+    const fl = Math.round(((ms && typeof ms.brushFlow === "number") ? ms.brushFlow : (bp.flow ?? 1)) * 100);
+    for (const [id, vid, val, txt] of [
+      ["hud-brush-size", "hud-brush-size-val", sz, `${sz}px`],
+      ["rt-brush-size", "rt-brush-size-val", sz, `${sz}px`],
+      ["hud-brush-hard", "hud-brush-hard-val", hd, `${hd}%`],
+      ["rt-brush-hard", "rt-brush-hard-val", hd, `${hd}%`],
+      ["hud-brush-flow", "hud-brush-flow-val", fl, `${fl}%`],
+      ["rt-brush-flow", "rt-brush-flow-val", fl, `${fl}%`],
+    ]) {
+      const el = $(id); if (el) el.value = String(val);
+      const vel = $(vid); if (vel) vel.textContent = txt;
+    }
+  }
+
   function setTool(toolName) {
     if (toolName === "sheet") {
       if (window.DPV2Overlays) window.DPV2Overlays.openSheetOverlay();
       return;
     }
-    const showHud = toolName === "brush" || toolName === "eraser";
+    const showHud = isBrushTool(toolName);
     if (showHud) {
       const p = Store.primaryPatch();
       const cand = Store.currentCandidate(p);
@@ -1129,13 +1936,20 @@ window.DPV2Canvas = (() => {
       }
     }
     Store.state.tool = toolName;
-    document.querySelectorAll(".tool-btn").forEach((b) => b.classList.toggle("on", b.dataset.tool === toolName));
+    syncToolButtons();
     const vp = $("canvas-viewport");
     if (vp) vp.className = `canvas-viewport mode-${toolName}`;
     const hud = $("brush-hud");
     if (hud) hud.classList.toggle("hidden", !showHud);
     const lbl = $("brush-mode-label");
-    if (lbl) lbl.textContent = toolName === "eraser" ? "마스크 지우개" : "마스크 살리기 브러시";
+    if (lbl) {
+      lbl.textContent = toolName === "eraser"
+        ? "마스크 지우개"
+        : (toolName === "soften" ? "흐리기 브러시" : "살리기 브러시");
+    }
+    syncBrushSlidersUi();
+    syncMaskViewButtons();
+    syncMaskUndoButtons();
     if (showHud) {
       const p = Store.primaryPatch();
       const cand = Store.currentCandidate(p);
@@ -1144,11 +1958,15 @@ window.DPV2Canvas = (() => {
         if (Store.state.mask && !Store.state.mask.dirty) Store.closeMaskSession();
         Store.toast("먼저 생성된 후보가 있는 영역을 선택해 주세요.");
       } else if (!Store.state.mask || Store.state.mask.key !== cand.key) {
-        Store.openMaskSession(cand.key);
+        // 재오픈 시 오래된 lastInfo 로 최신 편집 마스크 조회를 건너뛰지 않도록 항상 최신 GET /mask 경로로 연다
+        // (진행 중인 loadMaskStack 이나 layers.sig 3층 버퍼 재사용은 Store.openMaskSession 이 처리)
+        Store.openMaskSession(cand.key, {});
       }
     }
     renderFloatingBar();
     renderMaskPreview();
+    renderOverlaySvg();
+    updateBrushCursorRing();
     Store.emit("tool");
   }
 
@@ -1160,6 +1978,7 @@ window.DPV2Canvas = (() => {
       if (e.button === 1 || Store.state.tool === "pan" || view.spaceDown) {
         view.drag = { type: "pan", sx: e.clientX, sy: e.clientY, panX: view.panX, panY: view.panY };
         vp.classList.add("panning");
+        updateBrushCursorRing();
         vp.setPointerCapture(e.pointerId);
         return;
       }
@@ -1180,7 +1999,13 @@ window.DPV2Canvas = (() => {
         return;
       }
 
-      if (Store.state.tool === "brush" || Store.state.tool === "eraser") {
+      if (isBrushTool(Store.state.tool)) {
+        const vf = Store.state.viewFlags || {};
+        // Codex #2: 원본/분할 비교 중에는 보이지 않는 마스크 붓 입력을 차단한다
+        if (vf.beforeHeld || vf.splitOn) {
+          Store.toast("원본/분할 비교 중에는 마스크를 칠할 수 없습니다 — 비교를 끈 뒤 편집해 주세요.");
+          return;
+        }
         const curPatch = Store.primaryPatch();
         const curCand = Store.currentCandidate(curPatch);
         if (curCand && typeof Store.isCandidatePicked === "function" && !Store.isCandidatePicked(curPatch, curCand)) {
@@ -1189,7 +2014,7 @@ window.DPV2Canvas = (() => {
         }
         if (!curCand || !Store.state.mask || Store.state.mask.key !== curCand.key) {
           if (curCand) {
-            Store.openMaskSession(curCand.key);
+            Store.openMaskSession(curCand.key, {});
             Store.toast("선택한 후보의 마스크를 불러오는 중입니다 — 잠시 후 다시 칠해 주세요.");
           } else {
             if (Store.state.mask && !Store.state.mask.dirty) Store.closeMaskSession();
@@ -1201,8 +2026,14 @@ window.DPV2Canvas = (() => {
           Store.toast("변형에 맞춰 마스크 편집 창을 다시 여는 중입니다 — 잠시 후 다시 칠해 주세요.");
           return;
         }
-        view.drag = { type: "mask" };
-        paintMaskAt(pt, Store.state.tool === "eraser");
+        const strokeKind = (Store.state.tool === "soften" || e.shiftKey)
+          ? "soften"
+          : (Store.state.tool === "eraser" ? "erase" : "revive");
+        view.drag = { type: "mask", strokeKind, lastPt: pt };
+        view.cursorInViewport = true;
+        view.cursorPt = pt;
+        updateBrushCursorRing();
+        paintMaskAt(pt, strokeKind === "erase", null, strokeKind);
         vp.setPointerCapture(e.pointerId);
         return;
       }
@@ -1230,7 +2061,14 @@ window.DPV2Canvas = (() => {
         // #C15-3: 회전 손잡이는 영역 공통 filters 가 아니라 활성 후보별 초안(getCandidateFilters)에 쓴다
         const cand = Store.currentCandidate(hit.patch);
         const filters = Store.getCandidateFilters(hit.patch, cand);
+        const isPicked = !!(cand && (typeof Store.isCandidatePicked !== "function" || Store.isCandidatePicked(hit.patch, cand)));
+        // BL-24: 변형 눈이 꺼져 있는 상태에서는 회전 핸들 드래그를 막고 안내한다
+        if (Api.can("v2_mask_stack") && isPicked && filters.transformEnabled === false) {
+          Store.toast("변형 층 눈(👁)이 꺼져 있습니다 — 후보정 탭에서 변형 눈을 켠 뒤 회전해 주세요.");
+          return;
+        }
         if (!Api.can("v2_mask_stack")) filters.transformEnabled = true;
+        if (isPicked) ensureMaskSessionForPreview(hit.patch, cand, { silent: true });
         view.drag = {
           type: "rotate",
           patch: hit.patch,
@@ -1254,9 +2092,24 @@ window.DPV2Canvas = (() => {
       vp.setPointerCapture(e.pointerId);
     });
 
+    vp.addEventListener("pointerenter", (e) => {
+      view.cursorInViewport = true;
+      view.cursorPt = screenToImage(e.clientX, e.clientY);
+      updateBrushCursorRing();
+    });
+
+    vp.addEventListener("pointerleave", () => {
+      view.cursorInViewport = false;
+      view.cursorPt = null;
+      updateBrushCursorRing();
+    });
+
     vp.addEventListener("pointermove", (e) => {
       const pt = screenToImage(e.clientX, e.clientY);
+      view.cursorInViewport = true;
+      view.cursorPt = pt;
       updateFooterInfo(pt);
+      updateBrushCursorRing();
 
       if (!view.drag) {
         updateHoverCursor(pt);
@@ -1298,7 +2151,8 @@ window.DPV2Canvas = (() => {
       }
 
       if (dg.type === "mask") {
-        paintMaskAt(pt, Store.state.tool === "eraser");
+        paintMaskAt(pt, dg.strokeKind === "erase", dg.lastPt, dg.strokeKind);
+        dg.lastPt = pt;
         return;
       }
 
@@ -1315,6 +2169,8 @@ window.DPV2Canvas = (() => {
           dg.filters._touched.rot = true;
         }
         renderCandidateOverlay();
+        scheduleMaskPreview();
+        renderOverlaySvg();
         Store.emit("filters");
         return;
       }
@@ -1343,12 +2199,35 @@ window.DPV2Canvas = (() => {
       }
     });
 
-    vp.addEventListener("pointerup", async (e) => {
+    const finishPointerDrag = async (e) => {
       if (!view.drag) return;
       const dg = view.drag;
       view.drag = null;
       vp.classList.remove("panning");
       try { vp.releasePointerCapture(e.pointerId); } catch (_) {}
+
+      if (dg.type === "mask") {
+        const mp = MP();
+        if (mp && Store.state.mask && Store.state.mask.stroke) {
+          mp.endStroke(Store.state.mask);
+        }
+        renderMaskPreview();
+        syncMaskUndoButtons();
+        updateBrushCursorRing();
+        Store.emit("mask-undo");
+        return;
+      }
+
+      if (dg.type === "pan") {
+        updateBrushCursorRing();
+        return;
+      }
+
+      if (dg.type === "rotate") {
+        renderOverlaySvg();
+        renderMaskPreview();
+        return;
+      }
 
       if (dg.type === "draw-rect" && dg.moved && dg.tempRect) {
         const [x1, y1, x2, y2] = dg.tempRect;
@@ -1370,7 +2249,9 @@ window.DPV2Canvas = (() => {
           await Store.refreshAll(true);
         }
       }
-    });
+    };
+    vp.addEventListener("pointerup", finishPointerDrag);
+    vp.addEventListener("pointercancel", finishPointerDrag);
 
     // 커서 중심 휠 줌
     vp.addEventListener("wheel", (e) => {
@@ -1402,6 +2283,7 @@ window.DPV2Canvas = (() => {
       rect: ["rectTool", "M"],
       brush: ["brush", "B"],
       eraser: ["eraser", "E"],
+      soften: ["soften", "F"],
       pan: ["hand", "H"],
       sheet: ["scissors", "R"],
     };
@@ -1421,19 +2303,41 @@ window.DPV2Canvas = (() => {
     if (zFit) zFit.addEventListener("click", fitToViewport);
 
     // 브러시 HUD
-    const hudSz = $("hud-brush-size"), hudHd = $("hud-brush-hard");
+    const hudSz = $("hud-brush-size"), hudHd = $("hud-brush-hard"), hudFl = $("hud-brush-flow");
     if (hudSz) hudSz.addEventListener("input", (e) => {
       const v = Number(e.target.value);
       $("hud-brush-size-val").textContent = `${v}px`;
+      if (Store.state.brushPrefs) Store.state.brushPrefs.size = v;
       if (Store.state.mask) Store.state.mask.brushSize = v;
       const rtSz = $("rt-brush-size");
       if (rtSz) { rtSz.value = String(v); $("rt-brush-size-val").textContent = `${v}px`; }
+      updateBrushCursorRing();
     });
     if (hudHd) hudHd.addEventListener("input", (e) => {
       const v = Number(e.target.value);
       $("hud-brush-hard-val").textContent = `${v}%`;
+      if (Store.state.brushPrefs) Store.state.brushPrefs.hard = v / 100;
       if (Store.state.mask) Store.state.mask.brushHard = v / 100;
+      const rtHd = $("rt-brush-hard");
+      if (rtHd) { rtHd.value = String(v); $("rt-brush-hard-val").textContent = `${v}%`; }
     });
+    if (hudFl) hudFl.addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      $("hud-brush-flow-val").textContent = `${v}%`;
+      if (Store.state.brushPrefs) Store.state.brushPrefs.flow = v / 100;
+      if (Store.state.mask) Store.state.mask.brushFlow = v / 100;
+      const rtFl = $("rt-brush-flow");
+      if (rtFl) { rtFl.value = String(v); $("rt-brush-flow-val").textContent = `${v}%`; }
+    });
+    const hudMaskView = $("btn-hud-mask-view");
+    if (hudMaskView) hudMaskView.addEventListener("click", () => cycleMaskViewMode());
+    document.querySelectorAll("[data-mask-flag]").forEach((btn) => {
+      btn.addEventListener("click", () => toggleMaskCompareFlag(btn.dataset.maskFlag));
+    });
+    const hudUndo = $("btn-hud-mask-undo");
+    if (hudUndo) hudUndo.addEventListener("click", () => { if (Store.undoMaskStroke) Store.undoMaskStroke(); });
+    const hudRedo = $("btn-hud-mask-redo");
+    if (hudRedo) hudRedo.addEventListener("click", () => { if (Store.redoMaskStroke) Store.redoMaskStroke(); });
     const hudSave = $("btn-hud-save-mask");
     if (hudSave) hudSave.addEventListener("click", () => Store.saveMaskSession());
     const hudDone = $("btn-hud-done-mask");
@@ -1675,8 +2579,10 @@ window.DPV2Canvas = (() => {
 
     Store.subscribe((reason) => {
       if (reason === "state") {
+        syncMaskViewWithSelection();
         syncCanvasImages();
         updateSnapButton();
+        if (needsAutoMaskPreview()) ensureMaskSessionForPreview();
       } else if (reason === "selection" || reason === "prefs" || reason === "filters") {
         renderOverlaySvg();
         renderCandidateOverlay();
@@ -1685,16 +2591,63 @@ window.DPV2Canvas = (() => {
         updateFooterInfo();
         updateSnapButton();
         if (snapPop && !snapPop.classList.contains("hidden")) renderSnapPopover();
+        if (reason === "filters") {
+          scheduleMaskPreview();
+        } else if (reason === "selection") {
+          view.brushOffNotifiedKey = "";
+          syncMaskViewWithSelection();
+          if (needsAutoMaskPreview()) {
+            ensureMaskSessionForPreview();
+          }
+          syncMaskViewButtons();
+          syncMaskUndoButtons();
+          renderMaskPreview();
+          updateBrushCursorRing();
+        }
       } else if (reason === "mask") {
-        renderMaskPreview();
-      } else if (reason === "mask-stack") {
+        view.maskPreviewCache = null;
+        view.maskCanvasState = null;
+        view.warpCache = null;
         renderCandidateOverlay();
         renderMaskPreview();
+        renderOverlaySvg();
+        syncMaskViewButtons();
+        syncMaskUndoButtons();
+        updateBrushCursorRing();
+      } else if (reason === "mask-stack") {
+        view.maskPreviewCache = null;
+        view.maskCanvasState = null;
+        view.warpCache = null;
+        renderCandidateOverlay();
+        renderMaskPreview();
+        renderOverlaySvg();
+        syncMaskViewButtons();
+      } else if (reason === "mask-switch-done") {
+        syncMaskViewWithSelection();
+        if (needsAutoMaskPreview()) ensureMaskSessionForPreview();
+        syncMaskViewButtons();
+        syncMaskUndoButtons();
+        renderMaskPreview();
+        renderOverlaySvg();
+        updateBrushCursorRing();
+      } else if (reason === "mask-view") {
+        syncMaskViewButtons();
+        renderCandidateOverlay();
+        renderMaskPreview();
+        renderOverlaySvg();
+      } else if (reason === "mask-undo") {
+        syncMaskUndoButtons();
+      } else if (reason === "tool") {
+        syncToolButtons();
+        updateBrushCursorRing();
       } else if (reason === "style") {
         // BL-60 ①: 화풍 추출·저장 시작/종료 시 플로팅 바의 [생성]·[AI 작성] 잠금 상태를 즉시 동기화한다
         renderFloatingBar();
       }
     });
+    syncToolButtons();
+    syncMaskViewButtons();
+    syncMaskUndoButtons();
   }
 
   // 화살표 키 미세 이동 (현재 snapStep 연동 · Ctrl 1px · #C08-8 패치별 독립 디바운스 · #C11-5① 이동 전 원본 좌표 보존)
@@ -1737,14 +2690,33 @@ window.DPV2Canvas = (() => {
   return {
     view,
     resolveCandidateOverlay,
+    applyMaskStackPreview,
+    applyMaskStackPreviewRegion,
+    resolveEffectiveMask,
+    isBrushTool,
     fitToViewport,
     zoomBy,
     setTool,
+    syncToolButtons,
+    setMaskViewMode,
+    toggleRedMaskOverlay,
+    cycleMaskViewMode,
+    toggleMaskCompareFlag,
+    setMaskOrigHeld,
+    setShiftDown,
+    nudgeBrush,
+    syncMaskViewButtons,
+    syncMaskUndoButtons,
+    ensureMaskSessionForPreview,
+    updateBrushCursorRing,
     getBaseImage,
     syncCanvasImages,
     renderOverlaySvg,
     renderSplitView,
     renderCandidateOverlay,
+    renderMaskPreview,
+    scheduleMaskPreview,
+    paintMaskAt,
     renderFloatingBar,
     nudgeSelectedPatch,
     snapResizeRect,

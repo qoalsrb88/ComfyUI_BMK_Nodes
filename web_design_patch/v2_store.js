@@ -100,13 +100,23 @@ window.DPV2Store = (() => {
     selectedTargetByCrop: new Map(), // crop_id -> target.key (다중 타깃 A/B/C 지원)
     selectedCandByTarget: new Map(), // target.key -> cand.key
     rightTab: "instruct",            // instruct | compare | retouch
-    tool: "select",                  // select | rect | brush | eraser | pan
+    tool: "select",                  // select | rect | brush | eraser | soften | pan
+    brushPrefs: {
+      size: 48,
+      hard: 0.65,
+      flow: 1,
+    },
     viewFlags: {
       beforeHeld: false,
       splitOn: false,
       splitRatio: 0.5,
       guidesOn: true,
       seamsOn: false,
+      maskViewMode: "composite",     // composite | red | checker | bw
+      maskOrigHeld: false,           // W 홀드: 이 패치만 뺀 원본 보기
+      maskOrigPinned: false,         // 원본 보기 버튼 고정 토글
+      maskShowBase: false,           // Q: 처음 기준 마스크와 비교
+      maskDiff: false,               // D: 패치와 원본 아래층 색 차이
     },
     prefs: Object.assign({}, DEFAULT_PREFS, {
       historyPanel: Object.assign({}, DEFAULT_PREFS.historyPanel),
@@ -647,25 +657,29 @@ window.DPV2Store = (() => {
   }
 
   // #C24-2 · #C24-4 (STUDIO_UX_V2C_SPEC §10.3-2): 서버 mask_stack 기록(또는 null)을 후보 필터 UI 값에 정확히 동기화한다
-  function syncCandidateFiltersFromStack(cropId, candKey, stack) {
+  // preserveDraft: true 일 때는 슬라이더 드래그(input) 중인 필드를 서버 조회(GET /mask) 응답이 덮어쓰지 않도록 보존한다
+  function syncCandidateFiltersFromStack(cropId, candKey, stack, opts = null) {
     if (!cropId || !candKey) return null;
     const pm = ensurePatchMeta(cropId);
     if (!pm.filtersByCand) pm.filtersByCand = Object.create(null);
     if (!pm.filtersByCand[candKey]) pm.filtersByCand[candKey] = defaultFilters();
     const f = pm.filtersByCand[candKey];
+    const preserveDraft = !!(opts && opts.preserveDraft);
+    const draft = (preserveDraft && f._stackDraft && typeof f._stackDraft === "object") ? f._stackDraft : null;
     const offSet = new Set((stack && Array.isArray(stack.off)) ? stack.off : []);
     const edge = (stack && stack.edge && typeof stack.edge === "object") ? stack.edge : {};
     const fade = (edge.fade && typeof edge.fade === "object") ? edge.fade : {};
-    f.brushEnabled = !offSet.has("brush");
-    f.edgeEnabled = !offSet.has("edge");
+    if (!draft || !draft.brushEnabled) f.brushEnabled = !offSet.has("brush");
+    if (!draft || !draft.edgeEnabled) f.edgeEnabled = !offSet.has("edge");
     f.transformEnabled = !offSet.has("transform");
-    f.colorEnabled = !offSet.has("opacity");
-    f.feather = typeof edge.feather === "number" ? edge.feather : 0;
-    f.fadeTop = typeof fade.top === "number" ? Math.round(fade.top) : 0;
-    f.fadeBottom = typeof fade.bottom === "number" ? Math.round(fade.bottom) : 0;
-    f.fadeLeft = typeof fade.left === "number" ? Math.round(fade.left) : 0;
-    f.fadeRight = typeof fade.right === "number" ? Math.round(fade.right) : 0;
-    f.opacity = typeof (stack && stack.opacity) === "number" ? Math.round(stack.opacity) : 100;
+    if (!draft || !draft.colorEnabled) f.colorEnabled = !offSet.has("opacity");
+    if (!draft || !draft.feather) f.feather = typeof edge.feather === "number" ? edge.feather : 0;
+    if (!draft || !draft.fadeTop) f.fadeTop = typeof fade.top === "number" ? Math.round(fade.top) : 0;
+    if (!draft || !draft.fadeBottom) f.fadeBottom = typeof fade.bottom === "number" ? Math.round(fade.bottom) : 0;
+    if (!draft || !draft.fadeLeft) f.fadeLeft = typeof fade.left === "number" ? Math.round(fade.left) : 0;
+    if (!draft || !draft.fadeRight) f.fadeRight = typeof fade.right === "number" ? Math.round(fade.right) : 0;
+    if (!draft || !draft.opacity) f.opacity = typeof (stack && stack.opacity) === "number" ? Math.round(stack.opacity) : 100;
+    if (!preserveDraft && f._stackDraft) delete f._stackDraft;
     return f;
   }
 
@@ -1593,6 +1607,7 @@ window.DPV2Store = (() => {
   let maskSwitchAsking = false;
   let maskOpenInFlight = null;
   let maskOpenSeq = 0;
+  let maskOpenErrorKey = "";
 
   function clearMaskFinalRetryTimer(ms) {
     if (!ms || !ms.finalRetryTimer) return;
@@ -1641,14 +1656,16 @@ window.DPV2Store = (() => {
   }
 
   function syncMaskWithActiveCandidate(opts = {}) {
-    const cand = currentCandidate();
-    // BL-35: 아직 state.mask 가 생성되기 전(로딩 중)에 다른 후보로 바뀌거나 선택이 풀리면 진행 중 열기 요청을 무효화한다
-    if (maskOpenInFlight && (!cand || cand.key !== maskOpenInFlight.key)) {
+    const patch = primaryPatch();
+    const cand = currentCandidate(patch);
+    const candPicked = !!(cand && isCandidatePicked(patch, cand));
+    // BL-35: 아직 state.mask 가 생성되기 전(로딩 중)에 다른 후보로 바뀌거나 선택이 풀리거나 ★ 해제되면 진행 중 열기 요청을 무효화한다
+    if (maskOpenInFlight && (!cand || !candPicked || cand.key !== maskOpenInFlight.key)) {
       maskOpenSeq += 1;
       maskOpenInFlight = null;
     }
     if (!state.mask) return;
-    if (cand && cand.key === state.mask.key) return;
+    if (cand && candPicked && cand.key === state.mask.key) return;
     // #C13-7 · #C15-5: 미저장 획이 없으면 즉시 닫고, 있으면 명시적 「버리기」나 저장 성공 전까지 편집 판을 유지한다
     //                  Esc/닫기는 「계속 편집(cancel)」으로 처리해 획을 절대 버리지 않는다
     if (!state.mask.dirty) {
@@ -1673,8 +1690,9 @@ window.DPV2Store = (() => {
       const res = await saveMaskSession(pendingMask);
       // 저장이 실제로 성공(dirty 해제)했을 때만 닫는다 — 409 거절·실패·저장 중 추가 획 시 편집 판과 획을 보존하고 선택을 복원한다(BL-26)
       if (res && res.ok && !res.conflict && !pendingMask.dirty) {
-        const latest = currentCandidate();
-        if (state.mask === pendingMask && (!latest || latest.key !== pendingMask.key)) {
+        const latestP = primaryPatch();
+        const latest = currentCandidate(latestP);
+        if (state.mask === pendingMask && (!latest || !isCandidatePicked(latestP, latest) || latest.key !== pendingMask.key)) {
           closeMaskSession();
         }
       } else if (state.mask === pendingMask && pendingMask.dirty) {
@@ -1683,9 +1701,12 @@ window.DPV2Store = (() => {
     }).finally(() => {
       maskSwitchAsking = false;
       if (state.mask && !state.mask.dirty) {
-        const latest = currentCandidate();
-        if (!latest || latest.key !== state.mask.key) closeMaskSession();
+        const latestP = primaryPatch();
+        const latest = currentCandidate(latestP);
+        if (!latest || !isCandidatePicked(latestP, latest) || latest.key !== state.mask.key) closeMaskSession();
       }
+      // Codex #5: 확인창이 끝난 뒤 새 채택 후보로 마스크 미리보기를 자동 복원할 수 있도록 알린다
+      emit("mask-switch-done");
     });
   }
 
@@ -1719,6 +1740,10 @@ window.DPV2Store = (() => {
           : "패치 겹침 순서를 적용했습니다.", res.changed === false ? "" : "ok");
       }
       await refreshAll(true);
+      // Codex #7: 패치 겹침 순서 변경 후 열린 마스크 세션이 있으면 layers.sig(under/over)를 비파괴 갱신한다
+      if (res.changed !== false && state.mask && state.mask.info && state.mask.info.crop_id) {
+        loadMaskStack(state.mask.info.crop_id, state.mask.key, true).catch(() => {});
+      }
       return res;
     } catch (err) {
       toast(`레이어 순서 변경 실패: ${err.message}`, "err");
@@ -4321,15 +4346,20 @@ window.DPV2Store = (() => {
             loadMaskStack(ms.info.crop_id, ms.key, true);
           }, waitMs);
         } else {
+          // BL-30 ①: 상한 도달 시 옛 finalPx 를 확실히 비워 캔버스가 현재 편집 마스크(+실시간 스택)로 즉시 전환되게 한다
+          ms.final = null;
+          ms.finalSig = "";
+          ms.finalPx = null;
           ms.finalStaleExhausted = true;
           ms.finalFailedSig = targetSig;
           emit("mask");
           emit("mask-stack");
           if (!ms.finalStaleNotified) {
             ms.finalStaleNotified = true;
+            const targetKey = ms.key;
             toast("마스크 미리보기를 새로 받지 못했습니다 — 편집 마스크로 표시합니다.", "err", {
               label: "다시 불러오기",
-              onClick: () => { reloadMaskFinal(); },
+              onClick: () => { reloadMaskFinal(targetKey); },
             });
           }
         }
@@ -4338,18 +4368,68 @@ window.DPV2Store = (() => {
     return false;
   }
 
-  async function reloadMaskFinal() {
+  // Codex #7 · BL-40 · BL-34 ③: z-order · 잔여 블러 제거 · 후보정 눈 전환 등으로 layers 가 바뀐 경우
+  // 미저장 브러시 버퍼(ms.m·ms.dirty·ms.undo)를 보존한 채 under/patch/over 3층만 교체한다
+  async function reloadMaskLayersToSession(ms, layersInfo, force = false, quad = null) {
+    if (!ms || state.mask !== ms || !layersInfo) return false;
+    if (!layersInfo.under_url || !layersInfo.patch_url || !layersInfo.over_url) return false;
+    if (!force && ms.layers && layersInfo.sig && ms.layers.sig === layersInfo.sig) return false;
+    ms.layersReqSeq = (ms.layersReqSeq || 0) + 1;
+    const seq = ms.layersReqSeq;
+    const reqRoot = state.root;
+    const fetchOpts = force ? { noStore: true } : null;
+    try {
+      const [under, patch, over] = await Promise.all([
+        Api.fetchImageRgba(layersInfo.under_url, fetchOpts),
+        Api.fetchImageRgba(layersInfo.patch_url, fetchOpts),
+        Api.fetchImageRgba(layersInfo.over_url, fetchOpts),
+      ]);
+      if (state.mask !== ms || state.root !== reqRoot || ms.layersReqSeq !== seq) return false;
+      const nextQuad = Array.isArray(quad)
+        ? quad.slice()
+        : ((ms.layers && ms.layers.quad) || (ms.info && Array.isArray(ms.info.quad) ? ms.info.quad.slice() : null));
+      ms.layers = {
+        box: layersInfo.box,
+        sig: layersInfo.sig || "",
+        quad: nextQuad,
+        under: under.data,
+        patch: patch.data,
+        over: over.data,
+      };
+      emit("mask");
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function reloadMaskFinal(expectedKey = null) {
     const ms = state.mask;
     if (!ms || !ms.info || !ms.info.crop_id || !Api.can("v2_mask_stack")) return false;
-    clearMaskFinalRetryTimer(ms);
-    ms.finalStaleRetries = 0;
-    ms.finalStaleExhausted = false;
-    ms.finalStaleNotified = false;
-    ms.finalFailedSig = "";
-    emit("mask-stack");
-    const entry = await loadMaskStack(ms.info.crop_id, ms.key, true, { skipFinalLoad: true });
-    if (state.mask !== ms || !entry || entry.error || !entry.final) return false;
-    return loadMaskFinalToSession(ms, entry.final);
+    // BL-30 ④: 후보 A 의 알림 버튼을 후보 B 세션에서 눌렀을 때 B 를 덮어 재조회하지 않도록 키를 대조한다
+    if (expectedKey && ms.key !== expectedKey) return false;
+    // BL-30 ⑤: 수동 복구가 중복 실행되지 않도록 잠근다
+    if (ms.finalReloading) return false;
+    ms.finalReloading = true;
+    try {
+      clearMaskFinalRetryTimer(ms);
+      ms.finalStaleRetries = 0;
+      ms.finalStaleExhausted = false;
+      ms.finalStaleNotified = false;
+      ms.finalFailedSig = "";
+      emit("mask-stack");
+      const entry = await loadMaskStack(ms.info.crop_id, ms.key, true, { skipFinalLoad: true });
+      if (state.mask !== ms) return false;
+      if (!entry || entry.error || !entry.final) {
+        // BL-30 ②: 수동 복구 중 GET mask 일시 실패 시 [다시 불러오기] 버튼이 사라지지 않도록 상태를 복원한다
+        ms.finalStaleExhausted = true;
+        emit("mask-stack");
+        return false;
+      }
+      return await loadMaskFinalToSession(ms, entry.final);
+    } finally {
+      ms.finalReloading = false;
+    }
   }
 
   function applyMaskInfoToStackCache(cropId, candKey, info, opts = null) {
@@ -4386,7 +4466,7 @@ window.DPV2Store = (() => {
     syncMaskEntryCombinedRev(entry);
     if (resolvedCropId) {
       if (applyStack && Api.can("v2_mask_stack") && ("stack" in info)) {
-        syncCandidateFiltersFromStack(resolvedCropId, candKey, entry.stack);
+        syncCandidateFiltersFromStack(resolvedCropId, candKey, entry.stack, { preserveDraft: true });
       }
       if (applyAdjust && ("adjust" in info)) {
         // BL-27: 다른 창이 변형을 보정 없음(null)으로 지운 경우 미편집 축을 기본값으로 되돌린다
@@ -4466,6 +4546,7 @@ window.DPV2Store = (() => {
           recordMaskChannelApplied(candKey, mySeq, infoRev, appliedMaskAdjustSeqByKey, appliedMaskAdjustRevByKey, appliedMaskAdjustUnrevSeqByKey, reqRoot);
         }
         applyMaskInfoToStackCache(cropId, candKey, info, { applyStack: canApplyStack, applyAdjust: canApplyAdjust });
+        entry.lastInfo = info;
         updateStaleRevLagCounter();
         if (state.mask && state.mask.key === candKey) {
           if (canApplyStack) {
@@ -4475,15 +4556,37 @@ window.DPV2Store = (() => {
           if (canApplyAdjust && ("adjust" in info)) {
             state.mask.adjust = info.adjust || null;
           }
+          if (state.mask.info) {
+            if (Array.isArray(info.quad)) state.mask.info.quad = info.quad.slice();
+            if (Array.isArray(info.base_quad)) state.mask.info.base_quad = info.base_quad.slice();
+          }
           // BL-49 ① · Codex #3: 최신 GET mask 의 편집 창(rect)이 열린 깨끗한 세션의 win 과 달라졌으면
           // 새 이미지 수신 중 옛 좌표에 획이 그려지지 않도록 reopening 표지를 세운 뒤 즉시 재열기한다
           const rectChanged = Array.isArray(info.rect) && info.rect.length >= 4
             && !sameMaskRect(state.mask.win, info.rect);
           if (rectChanged && !state.mask.dirty) {
             state.mask.reopening = true;
-            openMaskSession(candKey, { forceReopen: true, onlyIfClean: true });
-          } else if (canApplyStack && Api.can("v2_mask_stack") && info.final && !(opts && opts.skipFinalLoad)) {
-            loadMaskFinalToSession(state.mask, info.final);
+            openMaskSession(candKey, { forceReopen: true, onlyIfClean: true, preloadedInfo: info });
+          } else {
+            // Codex #7 · BL-40 · BL-34 ③: z-order·잔여 블러 해제·후보정 눈 변경 시 미저장 붓 버퍼를 보존하며 3층만 갱신한다
+            const forceLayers = !!(opts && opts.forceReloadLayers);
+            const sigChanged = !!(info.layers && info.layers.sig && (!state.mask.layers || state.mask.layers.sig !== info.layers.sig));
+            if (info.layers && (forceLayers || sigChanged)) {
+              reloadMaskLayersToSession(state.mask, info.layers, forceLayers, info.quad || null);
+            }
+            if (canApplyStack && Api.can("v2_mask_stack") && !(opts && opts.skipFinalLoad)) {
+              loadMaskFinalToSession(state.mask, info.final || null);
+            }
+          }
+        } else if (state.rightTab === "retouch"
+            && info.layers && info.layers.under_url && info.layers.patch_url && info.layers.over_url
+            && (!state.mask || !state.mask.dirty) && !maskSwitchAsking
+            && !(opts && opts.skipAutoPreview)) {
+          // 후보정 탭 ★ 후보 선택 시 이미 조회한 info 를 그대로 재사용해(추가 GET /mask 0회) 3층 프리뷰 세션을 자동 준비한다
+          const curP = primaryPatch();
+          const curC = currentCandidate(curP);
+          if (curP && curC && curC.key === candKey && isCandidatePicked(curP, curC)) {
+            openMaskSession(candKey, { preloadedInfo: info, silent: true });
           }
         }
         return entry;
@@ -4527,10 +4630,13 @@ window.DPV2Store = (() => {
     let prevStack = entry.stack;
     const reqRoot = state.root;
     let myPostSeq = 0;
+    const explicitSeenParam = (typeof bodyOrBuilder === "object" && bodyOrBuilder && typeof bodyOrBuilder.seen === "string")
+      ? bodyOrBuilder.seen
+      : null;
     try {
       const curRev = state.S && typeof state.S.rev === "number" ? state.S.rev : null;
       const needsLoad = !entry.loaded || !!entry.error
-        || (curRev !== null && (typeof entry.stackRev !== "number" || entry.stackRev < curRev));
+        || (explicitSeenParam === null && curRev !== null && (typeof entry.stackRev !== "number" || entry.stackRev < curRev));
       if (needsLoad) {
         await loadMaskStack(cropId, candKey, !!entry.error);
         entry = ensureMaskStackEntry(candKey);
@@ -4546,7 +4652,10 @@ window.DPV2Store = (() => {
         return { ok: false, reason: "invalid" };
       }
       const prevOff = Array.isArray(prevStack && prevStack.off) ? prevStack.off : [];
-      const seen = (prevStack && typeof prevStack.at === "string") ? prevStack.at : "";
+      // BL-21: 확인 상자 등에서 스냅샷한 명시적 seen 이 전달되면 폴링으로 바뀐 최신 at 으로 덮어쓰지 않고 그대로 전송해 409 로 보호한다
+      const seen = (typeof body.seen === "string")
+        ? body.seen
+        : ((prevStack && typeof prevStack.at === "string") ? prevStack.at : "");
 
       entry.saving = true;
       emit("mask-stack");
@@ -4579,11 +4688,12 @@ window.DPV2Store = (() => {
         const tfToggled = prevOff.includes("transform") !== nextOff.includes("transform");
         if (state.mask && state.mask.key === candKey) {
           state.mask.stack = entry.stack;
+          state.mask.final = entry.final;
           if (tfToggled && !state.mask.dirty) {
             // 변형 눈이 바뀌면 편집 창(rect)·3층 그림(layers)이 달라지므로 미저장 획이 없을 때만 세션을 재열기한다(#C56 P0-①b)
             openMaskSession(candKey, { forceReopen: true, onlyIfClean: true });
-          } else if (entry.final) {
-            loadMaskFinalToSession(state.mask, entry.final);
+          } else {
+            loadMaskFinalToSession(state.mask, entry.final || null);
           }
         }
       } else if (state.mask && state.mask.key === candKey && !state.mask.dirty
@@ -4647,6 +4757,19 @@ window.DPV2Store = (() => {
   }
 
   let maskRectConfirming = false;
+  // BL-24: 최근 디코드한 3층 RGBA 버퍼를 (root|key) 단위로 최대 4개 보관해 재오픈 시 GET /mask 최신 확인 후 layers.sig 가 같으면 3층 PNG 재다운로드만 생략한다
+  const decodedLayersCache = new Map();
+  function rememberDecodedLayers(root, candKey, layersObj) {
+    if (!root || !candKey || !layersObj || !layersObj.sig) return;
+    const ck = `${root}|${candKey}`;
+    decodedLayersCache.delete(ck);
+    decodedLayersCache.set(ck, layersObj);
+    while (decodedLayersCache.size > 4) {
+      const oldest = decodedLayersCache.keys().next().value;
+      if (oldest === undefined) break;
+      decodedLayersCache.delete(oldest);
+    }
+  }
 
   async function openMaskSession(candKey, opts = {}) {
     if (!state.root || !candKey) {
@@ -4700,9 +4823,12 @@ window.DPV2Store = (() => {
     }
     const mySeq = ++maskOpenSeq;
     const myInfoSeq = nextMaskInfoSeq();
+    const preloadedInfo = (opts && opts.preloadedInfo && typeof opts.preloadedInfo === "object") ? opts.preloadedInfo : null;
+    const silentOpen = !!(opts && opts.silent);
+    maskOpenErrorKey = "";
     const runOpen = async () => {
       try {
-        const info = await Api.getMask(reqRoot, candKey);
+        const info = preloadedInfo || await Api.getMask(reqRoot, candKey);
         const baseImg = await Api.fetchImageRgba(info.base.url);
         const edImg = info.edit ? await Api.fetchImageRgba(info.edit.url) : null;
         const w = info.rect[2] - info.rect[0];
@@ -4716,12 +4842,32 @@ window.DPV2Store = (() => {
         const cur = edImg ? toF32(edImg) : base.slice();
         let layers = null;
         if (info.layers) {
-          const [under, patch, over] = await Promise.all([
-            Api.fetchImageRgba(info.layers.under_url),
-            Api.fetchImageRgba(info.layers.patch_url),
-            Api.fetchImageRgba(info.layers.over_url),
-          ]);
-          layers = { box: info.layers.box, under: under.data, patch: patch.data, over: over.data };
+          // BL-24: 동일 후보·동일 layers.sig 재열기 시 이미 디코드된 3층 RGBA 버퍼를 재사용해 중복 다운로드 방지
+          const prevLayers = (startMask && startMask.key === candKey && startMask.layers)
+            ? startMask.layers
+            : (decodedLayersCache.get(`${reqRoot}|${candKey}`) || null);
+          const reusePrev = !!(prevLayers && info.layers.sig && prevLayers.sig === info.layers.sig
+            && sameMaskRect(prevLayers.box, info.layers.box));
+          if (reusePrev) {
+            layers = Object.assign({}, prevLayers, {
+              quad: Array.isArray(info.quad) ? info.quad.slice() : prevLayers.quad,
+            });
+          } else {
+            const [under, patch, over] = await Promise.all([
+              Api.fetchImageRgba(info.layers.under_url),
+              Api.fetchImageRgba(info.layers.patch_url),
+              Api.fetchImageRgba(info.layers.over_url),
+            ]);
+            layers = {
+              box: info.layers.box,
+              sig: info.layers.sig || "",
+              quad: Array.isArray(info.quad) ? info.quad.slice() : null,
+              under: under.data,
+              patch: patch.data,
+              over: over.data,
+            };
+          }
+          rememberDecodedLayers(reqRoot, candKey, layers);
         }
         // BL-29 · #C56 P0-①(b): 그림 수신 중 세션이 닫혔거나 새 열기가 시작되었거나 프로젝트가 바뀌었으면 구 응답을 버린다
         if (state.root !== reqRoot || mySeq !== maskOpenSeq) {
@@ -4786,9 +4932,13 @@ window.DPV2Store = (() => {
           editSeq: 0,
           saving: false,
           ops: [],
-          brushSize: 48,
-          brushHard: 0.65,
-          brushFlow: 1,
+          undo: [],
+          redo: [],
+          droppedOps: [],
+          stroke: null,
+          brushSize: state.brushPrefs ? state.brushPrefs.size : 48,
+          brushHard: state.brushPrefs ? state.brushPrefs.hard : 0.65,
+          brushFlow: state.brushPrefs ? state.brushPrefs.flow : 1,
         };
         // #C11-3 · #C13-6② · #C15-6 · #C24-2 · BL-37 ② · BL-42 ①②: 각 채널이 최신일 때만 캐시·UI 동기화
         if (canApplyStack) {
@@ -4798,7 +4948,8 @@ window.DPV2Store = (() => {
           recordMaskChannelApplied(candKey, myInfoSeq, infoRev, appliedMaskAdjustSeqByKey, appliedMaskAdjustRevByKey, appliedMaskAdjustUnrevSeqByKey, reqRoot);
         }
         if (canApplyStack || canApplyAdjust) {
-          applyMaskInfoToStackCache(info.crop_id, candKey, info, { applyStack: canApplyStack, applyAdjust: canApplyAdjust });
+          const cachedEntry = applyMaskInfoToStackCache(info.crop_id, candKey, info, { applyStack: canApplyStack, applyAdjust: canApplyAdjust });
+          if (cachedEntry) cachedEntry.lastInfo = info;
         }
         if (Api.can("v2_mask_stack") && resolvedFinal) {
           await loadMaskFinalToSession(state.mask, resolvedFinal);
@@ -4808,7 +4959,8 @@ window.DPV2Store = (() => {
         return state.mask;
       } catch (err) {
         if (state.root === reqRoot && mySeq === maskOpenSeq) {
-          toast(`마스크를 열 수 없습니다: ${err.message}`, "err");
+          maskOpenErrorKey = candKey;
+          if (!silentOpen) toast(`마스크를 열 수 없습니다: ${err.message}`, "err");
         }
         return null;
       } finally {
@@ -4842,15 +4994,21 @@ window.DPV2Store = (() => {
       }
     }
     // BL-25: 저장 시작 시점의 편집 세대(editSeq)와 버퍼 스냅샷을 고정해, 저장 중 추가로 그린 획이 "저장됨"으로 덮이지 않게 한다
+    if (ms.stroke && window.DPV2MaskPreview && typeof window.DPV2MaskPreview.endStroke === "function") {
+      window.DPV2MaskPreview.endStroke(ms);
+    }
     const startEditSeq = ms.editSeq || 0;
     const sentOpsLen = Array.isArray(ms.ops) ? ms.ops.length : 0;
     const sentBuf = ms.m.slice();
     const px = new Uint8Array(ms.w * ms.h);
-    for (let i = 0; i < px.length; i++) px[i] = Math.max(0, Math.min(255, Math.round(sentBuf[i] * 255)));
+    for (let i = 0; i < px.length; i++) px[i] = Math.floor(Math.min(1, Math.max(0, sentBuf[i])) * 255 + 0.5);
     ms.saving = true;
     emit("mask");
     try {
-      const opsText = (ms.ops && ms.ops.length ? ms.ops.join(" · ") : "붓 편집").slice(0, 200);
+      const opsText = (window.DPV2MaskPreview && typeof window.DPV2MaskPreview.formatMaskOpsText === "function"
+        && ((Array.isArray(ms.undo) && ms.undo.length > 0) || (Array.isArray(ms.droppedOps) && ms.droppedOps.length > 0)))
+        ? window.DPV2MaskPreview.formatMaskOpsText(ms)
+        : (ms.ops && ms.ops.length ? ms.ops.join(" · ") : "붓 편집").slice(0, 200);
       const res = await Api.saveMaskPng(state.root, {
         key: ms.key,
         seen: ms.file || "",
@@ -4902,6 +5060,9 @@ window.DPV2Store = (() => {
       } else {
         ms.dirty = false;
         ms.ops = [];
+        ms.undo = [];
+        ms.redo = [];
+        ms.droppedOps = [];
         toast("마스크를 저장했습니다.", "ok");
       }
       emit("mask");
@@ -4917,6 +5078,28 @@ window.DPV2Store = (() => {
       ms.saving = false;
       emit("mask");
     }
+  }
+
+  function undoMaskStroke() {
+    const ms = state.mask;
+    if (!ms || ms.reopening || ms.saving) return false;
+    const MP = window.DPV2MaskPreview;
+    if (!MP || typeof MP.stepStrokeHistory !== "function") return false;
+    const rect = MP.stepStrokeHistory(ms, true);
+    if (!rect) return false;
+    emit("mask");
+    return true;
+  }
+
+  function redoMaskStroke() {
+    const ms = state.mask;
+    if (!ms || ms.reopening || ms.saving) return false;
+    const MP = window.DPV2MaskPreview;
+    if (!MP || typeof MP.stepStrokeHistory !== "function") return false;
+    const rect = MP.stepStrokeHistory(ms, false);
+    if (!rect) return false;
+    emit("mask");
+    return true;
   }
 
   // ── 8.5 V2-C Forge 후보정 브릿지 (#C24 8~17 · STUDIO_UX_V2C_SPEC §10.9) ──
@@ -5060,6 +5243,11 @@ window.DPV2Store = (() => {
       if (state.root === root) {
         await refreshAll(true).catch(() => {});
         await loadPostprocess(true).catch(() => {});
+        // BL-34 ③: 후보정 완료 시 열린 브러시 세션이 있으면 미저장 획을 보존한 채 patch 3층 픽셀을 갱신한다
+        if (state.mask && state.mask.key) {
+          const cid = (state.mask.info && state.mask.info.crop_id) || "";
+          loadMaskStack(cid, state.mask.key, true, { forceReloadLayers: true }).catch(() => {});
+        }
       }
       emit("postprocess");
     }
@@ -5165,6 +5353,11 @@ window.DPV2Store = (() => {
       }
       await refreshAll(true);
       await loadPostprocess(true);
+      // BL-34 ③: 후보정 눈 전환·되돌리기·초기화 후 열린 브러시 세션의 patch 3층 픽셀을 즉시 동기화한다(미저장 획 보존)
+      if (state.root === reqRoot && state.mask && state.mask.key === candKey) {
+        const cid = (state.mask.info && state.mask.info.crop_id) || (curRow && curRow.crop_id) || "";
+        await loadMaskStack(cid, candKey, true, { forceReloadLayers: true }).catch(() => {});
+      }
       return res;
     } catch (err) {
       const status = err && err.status;
@@ -5330,13 +5523,51 @@ window.DPV2Store = (() => {
     if (!state.root || !crop_id || !tid || !key) return { ok: false, reason: "invalid" };
     const bk = pickBusyKey(crop_id, tid, key);
     if (state.pickBusyKeys.has(bk)) return { ok: false, busy: true };
+    const reqRoot = state.root;
+    // 미저장 브러시 획이 있는 후보의 ★를 해제/교체하기 전에 저장·버리기·취소를 먼저 처리한다
+    // (서버에 remove 를 먼저 보내면 이후 [저장하기]가 409 not_picked 로 반드시 실패하므로 선행 처리 필수)
+    const pendingMask = (state.mask && state.mask.dirty) ? state.mask : null;
+    const willUnpickMask = !!(pendingMask && (
+      (mode === "remove" && pendingMask.key === key)
+      || (mode === "set" && pendingMask.key !== key && pendingMask.info && pendingMask.info.crop_id === crop_id)
+    ));
+    if (willUnpickMask) {
+      if (maskSwitchAsking) return { ok: false, busy: true };
+      maskSwitchAsking = true;
+      let proceed = false;
+      try {
+        const choice = await askUnsavedMaskChoice();
+        if (state.root !== reqRoot) return { ok: false, cancelled: true, reason: "root_changed" };
+        if (choice === "save") {
+          const saved = await saveMaskSession(pendingMask);
+          if (!saved || !saved.ok || saved.conflict || pendingMask.dirty) {
+            if (state.mask === pendingMask && pendingMask.dirty) restoreSelectionToMask(pendingMask);
+            return { ok: false, cancelled: true, reason: "save_failed" };
+          }
+          if (state.mask === pendingMask) closeMaskSession();
+          proceed = true;
+        } else if (choice === "discard") {
+          if (state.mask === pendingMask) closeMaskSession();
+          proceed = true;
+        } else {
+          if (state.mask === pendingMask) restoreSelectionToMask(pendingMask);
+          toast("마스크 편집을 유지합니다 — 저장하거나 [버리기]를 선택해 주세요.");
+          return { ok: false, cancelled: true };
+        }
+      } finally {
+        maskSwitchAsking = false;
+      }
+      if (!proceed || state.root !== reqRoot) return { ok: false, cancelled: true };
+    }
     state.pickBusyKeys.add(bk);
     emit("selection");
     try {
-      const res = await Api.pickCandidate(state.root, { crop_id, tid, key, mode });
+      const res = await Api.pickCandidate(reqRoot, { crop_id, tid, key, mode });
+      if (state.root !== reqRoot) return { ok: false, reason: "root_changed" };
       if (selectTargetKey) selectCandidate(selectTargetKey, key);
       if (successToast) toast(successToast, "ok");
       await refreshAll(true);
+      syncMaskWithActiveCandidate({ fromPoll: true });
       return { ok: true, res };
     } catch (err) {
       toast(`채택 실패: ${(err && err.message) || "요청 실패"}`, "err");
@@ -5365,5 +5596,8 @@ window.DPV2Store = (() => {
     startPolling, stopPolling,
     addCrop, updateCrop, updateCropFresh, deleteCrop,
     openMaskSession, closeMaskSession, saveMaskSession, reloadMaskFinal,
+    reloadMaskLayersToSession, undoMaskStroke, redoMaskStroke,
+    isMaskSwitchAsking: () => maskSwitchAsking,
+    getMaskOpenErrorKey: () => maskOpenErrorKey,
   };
 })();

@@ -11,6 +11,7 @@
   <script defer src="layout_geom.js"></script>
   <script defer src="forge_import.js"></script>
   <script defer src="v2_data.js"></script>
+  <script defer src="v2_mask_preview.js"></script>
   <script defer src="v2_api.js"></script>
   <script defer src="v2_store.js"></script>
   <script defer src="v2_canvas.js"></script>
@@ -192,16 +193,24 @@
           <div class="tool-sep"></div>
           <button type="button" class="tool-btn" data-tool="brush" title="마스크 살리기 브러시 (B)"></button>
           <button type="button" class="tool-btn" data-tool="eraser" title="마스크 지우개 (E)"></button>
+          <button type="button" class="tool-btn" data-tool="soften" title="마스크 흐리기 브러시 (F · Shift 홀드)"></button>
           <div class="tool-sep"></div>
           <button type="button" class="tool-btn" data-tool="pan" title="캔버스 이동 · 손 도구 (Space)"></button>
           <button type="button" class="tool-btn" data-tool="sheet" title="레퍼런스 시트 오리기 · 4점 원근 (R)"></button>
         </div>
 
-        <!-- 브러시 / 지우개 HUD -->
+        <!-- 브러시 / 지우개 / 흐리기 HUD -->
         <div class="brush-hud hidden" id="brush-hud">
-          <span class="hud-title" id="brush-mode-label">마스크 브러시</span>
-          <label>크기 <input type="range" id="hud-brush-size" min="8" max="160" value="48" /><span id="hud-brush-size-val">48px</span></label>
+          <span class="hud-title" id="brush-mode-label">살리기 브러시</span>
+          <label>크기 <input type="range" id="hud-brush-size" min="4" max="512" value="48" /><span id="hud-brush-size-val">48px</span></label>
           <label>경도 <input type="range" id="hud-brush-hard" min="0" max="100" value="65" /><span id="hud-brush-hard-val">65%</span></label>
+          <label>흐름 <input type="range" id="hud-brush-flow" min="5" max="100" value="100" /><span id="hud-brush-flow-val">100%</span></label>
+          <button type="button" class="mini-btn hud-mask-view-btn" id="btn-hud-mask-view" title="마스크 보기 전환 (K: 합성 / 빨강 / 단독 / 흑백 · M: 빨강 토글)">보기: 합성</button>
+          <button type="button" class="mini-btn hud-mask-flag-btn" id="btn-hud-mask-orig" data-mask-flag="orig" aria-pressed="false" title="이 패치를 뺀 원본 보기 (W 홀드)">원본 W</button>
+          <button type="button" class="mini-btn hud-mask-flag-btn" id="btn-hud-mask-base" data-mask-flag="base" aria-pressed="false" title="처음 기준 마스크와 비교 (Q)">기준 Q</button>
+          <button type="button" class="mini-btn hud-mask-flag-btn" id="btn-hud-mask-diff" data-mask-flag="diff" aria-pressed="false" title="패치와 원본 아래층 색 차이 (D)">차이 D</button>
+          <button type="button" class="mini-btn" id="btn-hud-mask-undo" title="브러시 획 되돌리기 (Ctrl+Z)" disabled>↩</button>
+          <button type="button" class="mini-btn" id="btn-hud-mask-redo" title="브러시 획 다시 실행 (Ctrl+Shift+Z)" disabled>↪</button>
           <button type="button" class="mini-btn accent-outline" id="btn-hud-save-mask">마스크 저장</button>
           <button type="button" class="mini-btn" id="btn-hud-done-mask">완료</button>
         </div>
@@ -221,6 +230,7 @@
             <canvas id="mask-canvas" class="hidden"></canvas>
             <svg id="overlay-svg" class="overlay-svg"></svg>
           </div>
+          <div id="brush-cursor-ring" class="brush-cursor-ring hidden" aria-hidden="true"></div>
           <div id="split-line" class="split-line hidden" title="좌우로 드래그해 원본과 합성본을 비교하세요"></div>
         </div>
 
@@ -585,6 +595,24 @@
                 </div>
               </div>
 
+              <!-- 마스크 영역 시각화 4단 토글 (합성 / 빨강 / 단독 / 흑백 · 단축키 K·M) + 비교 토글 (W·Q·D) -->
+              <div class="retouch-mask-view-bar" id="retouch-mask-view-bar" role="group" aria-label="마스크 보기 모드">
+                <div class="retouch-mask-view-row">
+                  <span class="retouch-mask-view-label">마스크 보기 <kbd>K</kbd></span>
+                  <div class="retouch-mask-view-seg" id="rt-mask-view-seg">
+                    <button type="button" class="rt-mask-view-btn on" data-mask-view="composite" aria-pressed="true" title="최종 합성 결과 보기 (K)">합성</button>
+                    <button type="button" class="rt-mask-view-btn" data-mask-view="red" aria-pressed="false" title="빨강 루비리스 틴트 + 지운 영역 회색 빗금 (M / K)"><span class="mv-dot mv-dot-red" aria-hidden="true"></span>빨강</button>
+                    <button type="button" class="rt-mask-view-btn" data-mask-view="checker" aria-pressed="false" title="배경 없이 체커보드 위에 현재 패치+마스크만 단독 확인 (K)"><span class="mv-dot mv-dot-checker" aria-hidden="true"></span>단독</button>
+                    <button type="button" class="rt-mask-view-btn" data-mask-view="bw" aria-pressed="false" title="마스크 채널 흑백 보기 0~255 (K)"><span class="mv-dot mv-dot-bw" aria-hidden="true"></span>흑백</button>
+                  </div>
+                </div>
+                <div class="retouch-mask-compare-row" id="rt-mask-compare-row">
+                  <button type="button" class="rt-mask-flag-btn" data-mask-flag="orig" aria-pressed="false" title="이 패치를 뺀 원본 보기 (W 홀드 · 버튼 클릭 시 고정)">원본 <kbd>W</kbd></button>
+                  <button type="button" class="rt-mask-flag-btn" data-mask-flag="base" aria-pressed="false" title="처음 기준 마스크와 비교 (Q)">기준 마스크 <kbd>Q</kbd></button>
+                  <button type="button" class="rt-mask-flag-btn" data-mask-flag="diff" aria-pressed="false" title="패치와 원본 아래층 색 차이 — 정렬 확인 (D)">원본과 차이 <kbd>D</kbd></button>
+                </div>
+              </div>
+
               <!-- 1. 브러시 마스크 -->
               <div class="filter-card" data-filter="brush">
                 <div class="filter-head">
@@ -594,16 +622,29 @@
                 </div>
                 <div class="filter-body">
                   <div class="retouch-tool-row">
-                    <button type="button" class="mini-btn" data-rt-tool="brush">살리기 (B)</button>
-                    <button type="button" class="mini-btn" data-rt-tool="eraser">지우기 (E)</button>
+                    <button type="button" class="mini-btn" data-rt-tool="brush" aria-pressed="false">살리기 (B)</button>
+                    <button type="button" class="mini-btn" data-rt-tool="eraser" aria-pressed="false">지우기 (E)</button>
+                    <button type="button" class="mini-btn" data-rt-tool="soften" aria-pressed="false" title="경계 부드럽게 흐리기 (F · Shift 홀드)">흐리기 (F)</button>
                     <button type="button" class="mini-btn" id="btn-rt-reset-mask">초기화</button>
                   </div>
                   <div class="slider-row">
                     <label>브러시 크기</label>
-                    <input type="range" id="rt-brush-size" min="8" max="160" value="48" />
+                    <input type="range" id="rt-brush-size" min="4" max="512" value="48" />
                     <span id="rt-brush-size-val">48px</span>
                   </div>
+                  <div class="slider-row">
+                    <label>브러시 경도</label>
+                    <input type="range" id="rt-brush-hard" min="0" max="100" value="65" />
+                    <span id="rt-brush-hard-val">65%</span>
+                  </div>
+                  <div class="slider-row">
+                    <label>브러시 흐름</label>
+                    <input type="range" id="rt-brush-flow" min="5" max="100" value="100" />
+                    <span id="rt-brush-flow-val">100%</span>
+                  </div>
                   <div class="retouch-tool-row">
+                    <button type="button" class="mini-btn" id="btn-rt-mask-undo" title="브러시 획 되돌리기 (Ctrl+Z)" disabled>되돌리기</button>
+                    <button type="button" class="mini-btn" id="btn-rt-mask-redo" title="브러시 획 다시 실행 (Ctrl+Shift+Z)" disabled>다시 실행</button>
                     <button type="button" class="mini-btn accent-outline" id="btn-rt-save-mask">마스크 서버 저장</button>
                   </div>
                 </div>
@@ -648,6 +689,7 @@
                   <div class="retouch-tool-row">
                     <button type="button" class="mini-btn accent-outline" id="btn-rt-apply-tf">변형 서버 적용</button>
                   </div>
+                  <div class="retouch-tf-hidden-note hidden" id="rt-tf-hidden-note" role="status">변형 층 눈(👁)이 꺼져 있어 캔버스에 보이지 않습니다 — 눈을 켜면 반영됩니다.</div>
                   <div class="retouch-legacy-blur hidden" id="rt-legacy-blur-row" role="status">
                     <span id="rt-legacy-blur-text">후보 블러 0px 적용 중</span>
                     <button type="button" class="mini-btn" id="btn-rt-clear-blur" title="이전 버전 페더가 남긴 패치 전체 블러(adjust.blur)를 0으로 지웁니다">지우기</button>
