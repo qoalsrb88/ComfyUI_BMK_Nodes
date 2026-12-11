@@ -162,20 +162,35 @@
     const btnHist = $("btn-history-panel");
     if (btnHist) btnHist.addEventListener("click", Overlays.toggleHistoryDrawer);
 
+    const cancelActiveMaskDrag = () => {
+      if (Canvas.view && Canvas.view.drag && Canvas.view.drag.type === "mask") {
+        if (window.DPV2MaskPreview && Store.state.mask && Store.state.mask.stroke) {
+          window.DPV2MaskPreview.endStroke(Store.state.mask);
+        }
+        Canvas.view.drag = null;
+      }
+    };
+
     const btnOrig = $("btn-view-original");
     if (btnOrig) btnOrig.addEventListener("click", () => {
       Store.state.viewFlags.beforeHeld = !Store.state.viewFlags.beforeHeld;
+      cancelActiveMaskDrag();
       updateTopbarState();
       Canvas.renderSplitView();
       Canvas.renderCandidateOverlay();
+      if (typeof Canvas.renderMaskPreview === "function") Canvas.renderMaskPreview();
+      if (typeof Canvas.updateBrushCursorRing === "function") Canvas.updateBrushCursorRing();
     });
     const btnSplit = $("btn-view-split");
     if (btnSplit) btnSplit.addEventListener("click", () => {
       Store.state.viewFlags.splitOn = !Store.state.viewFlags.splitOn;
       Store.state.viewFlags.beforeHeld = false;
+      cancelActiveMaskDrag();
       updateTopbarState();
       Canvas.renderSplitView();
       Canvas.renderCandidateOverlay();
+      if (typeof Canvas.renderMaskPreview === "function") Canvas.renderMaskPreview();
+      if (typeof Canvas.updateBrushCursorRing === "function") Canvas.updateBrushCursorRing();
     });
     const btnGuides = $("btn-view-guides");
     if (btnGuides) btnGuides.addEventListener("click", () => {
@@ -296,14 +311,45 @@
         return;
       }
 
+      const isBrushActive = () => (typeof Canvas.isBrushTool === "function"
+        ? Canvas.isBrushTool(Store.state.tool)
+        : (Store.state.tool === "brush" || Store.state.tool === "eraser" || Store.state.tool === "soften"));
+
+      const isMaskKeyContext = () => {
+        if (!Store.state.root) return false;
+        if (isBrushActive()) return true;
+        if (Store.state.rightTab !== "retouch") return false;
+        const p = Store.primaryPatch();
+        const c = Store.currentCandidate(p);
+        return !!(p && c && (typeof Store.isCandidatePicked !== "function" || Store.isCandidatePicked(p, c)));
+      };
+
       // #C40-1: 모달·Forge 자료함·대화상자가 열려 있는 동안에는 배경 전역 단축키(?, Ctrl+Z, 도구 전환 등)를 모두 차단한다
       if (isModalOpen()) return;
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      if (e.key === "Shift" && !isTyping(document.activeElement)) {
+        if (typeof Canvas.setShiftDown === "function") Canvas.setShiftDown(true);
+      }
+
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "z" || e.key.toLowerCase() === "y")) {
         if (Store.state.root && !isTyping(document.activeElement)) {
+          const isRedo = e.key.toLowerCase() === "y" || e.shiftKey;
+          const ms = Store.state.mask;
+          const curCand = Store.currentCandidate();
+          const hasMatchingSession = !!(ms && curCand && ms.key === curCand.key);
+          const hasMaskSteps = hasMatchingSession && (isRedo
+            ? (Array.isArray(ms.redo) && ms.redo.length > 0)
+            : (Array.isArray(ms.undo) && ms.undo.length > 0));
+          const useMaskHistory = isBrushActive()
+            || (Store.state.rightTab === "retouch" && hasMaskSteps);
           e.preventDefault();
-          if (e.shiftKey) Store.redoHistory();
-          else Store.undoHistory();
+          if (useMaskHistory) {
+            if (isRedo && typeof Store.redoMaskStroke === "function") Store.redoMaskStroke();
+            else if (!isRedo && typeof Store.undoMaskStroke === "function") Store.undoMaskStroke();
+          } else {
+            if (isRedo) Store.redoHistory();
+            else Store.undoHistory();
+          }
         }
         return;
       }
@@ -375,31 +421,68 @@
         Canvas.view.spaceDown = true;
         const vp = $("canvas-viewport");
         if (vp) vp.classList.add("mode-pan");
-      } else if (k === "q" || e.key === "Tab") {
+        if (typeof Canvas.updateBrushCursorRing === "function") Canvas.updateBrushCursorRing();
+      } else if (e.key === "Tab") {
         e.preventDefault();
         $("btn-view-original").click();
+      } else if (k === "q") {
+        e.preventDefault();
+        if (isMaskKeyContext() && typeof Canvas.toggleMaskCompareFlag === "function") {
+          Canvas.toggleMaskCompareFlag("base");
+        } else {
+          $("btn-view-original").click();
+        }
+      } else if (k === "w") {
+        if (isMaskKeyContext() && !e.repeat && typeof Canvas.setMaskOrigHeld === "function") {
+          e.preventDefault();
+          Canvas.setMaskOrigHeld(true);
+        }
       } else if (k === "s") {
         $("btn-view-split").click();
       } else if (k === "o") {
         $("btn-view-guides").click();
       } else if (k === "n") {
         $("btn-view-seams").click();
+      } else if (k === "k") {
+        if (typeof Canvas.cycleMaskViewMode === "function") Canvas.cycleMaskViewMode();
       } else if (k === "h") {
         Overlays.toggleHistoryDrawer();
       } else if (k === "v") {
         Canvas.setTool("select");
       } else if (k === "m") {
-        Canvas.setTool("rect");
+        if (isMaskKeyContext() && typeof Canvas.toggleRedMaskOverlay === "function") {
+          Canvas.toggleRedMaskOverlay();
+        } else {
+          Canvas.setTool("rect");
+        }
       } else if (k === "b") {
         Canvas.setTool("brush");
       } else if (k === "e") {
         Canvas.setTool("eraser");
+      } else if (k === "f") {
+        Canvas.setTool("soften");
+      } else if (k === "x") {
+        if (isBrushActive()) {
+          Canvas.setTool(Store.state.tool === "eraser" ? "brush" : "eraser");
+        }
+      } else if (e.code === "BracketLeft" || e.key === "[" || e.key === "{") {
+        if (isBrushActive() && typeof Canvas.nudgeBrush === "function") {
+          e.preventDefault();
+          Canvas.nudgeBrush(false, e.shiftKey);
+        }
+      } else if (e.code === "BracketRight" || e.key === "]" || e.key === "}") {
+        if (isBrushActive() && typeof Canvas.nudgeBrush === "function") {
+          e.preventDefault();
+          Canvas.nudgeBrush(true, e.shiftKey);
+        }
       } else if (k === "r") {
         Overlays.openSheetOverlay();
       } else if (k === "0") {
         Canvas.fitToViewport();
       } else if (k === "?" || (e.shiftKey && e.key === "/")) {
         Overlays.openShortcutsModal();
+      } else if (k === "d" && isMaskKeyContext() && typeof Canvas.toggleMaskCompareFlag === "function") {
+        Canvas.toggleMaskCompareFlag("diff");
       } else if (k === "a" || k === "d") {
         const list = Store.getPatches();
         if (!list.length) return;
@@ -414,7 +497,19 @@
         Canvas.view.spaceDown = false;
         const vp = $("canvas-viewport");
         if (vp) vp.className = `canvas-viewport mode-${Store.state.tool}`;
+        if (typeof Canvas.updateBrushCursorRing === "function") Canvas.updateBrushCursorRing();
+      } else if (e.key && e.key.toLowerCase() === "w") {
+        if (typeof Canvas.setMaskOrigHeld === "function") Canvas.setMaskOrigHeld(false);
+      } else if (e.key === "Shift") {
+        if (typeof Canvas.setShiftDown === "function") Canvas.setShiftDown(false);
       }
+    });
+
+    window.addEventListener("blur", () => {
+      if (Canvas.view) Canvas.view.spaceDown = false;
+      if (typeof Canvas.setShiftDown === "function") Canvas.setShiftDown(false);
+      if (typeof Canvas.setMaskOrigHeld === "function") Canvas.setMaskOrigHeld(false);
+      if (typeof Canvas.updateBrushCursorRing === "function") Canvas.updateBrushCursorRing();
     });
 
     Store.subscribe(() => updateTopbarState());
