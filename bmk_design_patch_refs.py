@@ -884,7 +884,7 @@ def resolve_refs(refs_dir: Any, crop: dict, doc: dict | None) -> dict:
     - 문서 없음 · doc.refs_dir ≠ refs_dir · crop.id 가 links 에 없음 → refs_auto = 이름 매칭(지금과 같음), refs_main None, linked False.
       refs_dir 불일치인데 이 크롭이 연결돼 있으면 notes 한 줄.
     - 연결됨 → refs_auto = files 중 지금 refs_dir 바로 아래에 있는 것(순서 유지), refs_main = main 이 그 안에 있으면 그것 아니면 None
-      (→ Prepare 가 이름 규칙으로 고름) + notes. 같은 번호인데 files 에 없는 refs_dir 파일은 unlinked·notes 로만(넣지 않음 — 고정의 뜻).
+      (→ Prepare 가 이름 규칙으로 고름 · 전부 보내는(send_all) 연결은 연결 순서대로 보냄 — D824) + notes. 같은 번호인데 files 에 없는 refs_dir 파일은 unlinked·notes 로만(넣지 않음 — 고정의 뜻).
     반환 {"refs_auto", "refs_main", "linked", "notes", "missing"(연결됐는데 없는 파일), "unlinked"}."""
     link = doc["links"].get(crop["id"]) if doc is not None and same_refs_dir(doc["refs_dir"], refs_dir) else None
     if link is None:
@@ -900,7 +900,8 @@ def resolve_refs(refs_dir: Any, crop: dict, doc: dict | None) -> dict:
     unlinked = [f for f in _name_matches(refs_dir, crop) if f.casefold() not in known]
     notes = [f"연결된 레퍼런스 파일이 없음: {f}" for f in missing]
     if link.get("main") and main is None:
-        notes.append(f"대표 파일 없음: {link['main']} — Prepare 가 이름 규칙으로 고름")
+        notes.append(f"대표 파일 없음: {link['main']} — "
+                     + ("전부 보내는 영역이라 연결 순서대로 보냄" if link.get("send_all") is True else "Prepare 가 이름 규칙으로 고름"))
     if unlinked:
         notes.append(f"연결 안 된 파일 {len(unlinked)}개(Studio 에서 연결): {', '.join(unlinked)}")
     return {"refs_auto": here, "refs_main": main, "linked": True, "notes": notes, "missing": missing, "unlinked": unlinked}

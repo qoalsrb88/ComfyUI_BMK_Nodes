@@ -941,6 +941,7 @@
     }
   },
   "style_edit": {
+    "_comment": "저장 응답(POST /style 의 200 · POST /style/describe 의 status written)에만 rewrite_needed 가 실린다 — 이번 저장 때문에 '쓸 수 있던 AI 작성본'이 '다시 작성 필요'가 된 영역 수(0 포함 · 바뀐 것이 없어 쓰지 않은 저장은 0). 판정 재료(실행 설정·영역별 생성 설정·용어집·영역의 스펙 파일)를 읽지 못하면 null(저장은 됐다). GET /style 과 409 stale 의 style 에는 이 키가 없다.",
     "method": "POST",
     "path": "{API}/style",
     "request": {
@@ -958,7 +959,8 @@
       "source": "manual",
       "ref_file": null,
       "stale_ref": false,
-      "written_at": "2026-12-03T08:15:00+00:00"
+      "written_at": "2026-12-03T08:15:00+00:00",
+      "rewrite_needed": 0
     }
   },
   "style_describe": {
@@ -979,6 +981,7 @@
       "ref_file": "ref_style_sample.png",
       "stale_ref": false,
       "written_at": "2026-12-03T08:15:10+00:00",
+      "rewrite_needed": 3,
       "status": "written",
       "cached": false,
       "forge_calls": 1

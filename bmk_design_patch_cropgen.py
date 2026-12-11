@@ -115,19 +115,30 @@ def _apply(entries, changes, rects, project_model, rows):
     return entries
 
 
-def _prompt_inputs(root, m):
-    """매니페스트 잠금 안에서 AI 작성본의 재료를 한 판으로 읽는다."""
+def _assist_inputs(root, m, project=None, unread=None):
+    """매니페스트 잠금 안에서 AI 작성본이 있는 영역의 재료 → {crop_id: (crop, 스펙, _v2, 프로젝트 스펙 | None, 읽지 못함)}.
+    project = (프로젝트 스펙 | None, 읽지 못함) 을 주면 디스크의 프로젝트 스펙을 읽지 않고 그 값으로 본다(화풍 저장 전·후 비교 — D829).
+    주지 않으면 AI 작성본이 하나라도 있을 때 한 번만 읽는다.
+    unread = 목록을 주면 스펙 파일이 있는데 읽지 못한 영역의 id 를 거기에 더한다(그 영역은 재료에서 빠진다 — 파일이 없는 영역과 가른다)."""
     vlm = board._vlm()
     inputs = {}
     for crop in m["crops"]:
         ov, error = vlm._load_spec(root, crop["id"])
+        if error and unread is not None:
+            unread.append(crop["id"])
         if not ov or error or vlm._targets_error(ov):
             continue
         v2 = dprompt.v2_of(ov)
         if v2 and (v2.get("prompt") or {}).get("source") == "assist":
-            if not inputs:
-                project = dprompt.load_style_project(root, vlm)
-            inputs[crop["id"]] = (crop, ov, v2, project)
+            if project is None:
+                project = dprompt.read_style_project(root, vlm)
+            inputs[crop["id"]] = (crop, ov, v2, *project)
+    return inputs
+
+
+def _prompt_inputs(root, m):
+    """매니페스트 잠금 안에서 AI 작성본의 재료를 한 판으로 읽는다."""
+    inputs = _assist_inputs(root, m)
     try:
         glossary = store.project_glossary(root, m) if inputs else {}
     except ValueError:
@@ -136,15 +147,45 @@ def _prompt_inputs(root, m):
 
 
 def _prompt_stale(root, refs_dir, glossary, prompt_input, model):
-    crop, ov, v2, project = prompt_input
+    crop, ov, v2, project, unreadable = prompt_input
     try:
         spec = dprompt.spec_from_manifest(crop, None, refs_dir, glossary, ov)
         roles = dprompt.v2_roles(spec, root)
         style = dprompt.v2_effective_style(project, spec, v2)
+        # 프로젝트 스펙을 읽지 못하는 동안 프로젝트 화풍을 따르는 AI 작성본은 쓰지 않는다(D826 — 반영·GET /spec 과 같은 판정)
         return dprompt.v2_state(v2, model, roles, len(dprompt.render(spec)["images"]), style_note=style,
-                                is_full=crop.get("is_full") is True)["state"] == "blocked"
+                                is_full=crop.get("is_full") is True,
+                                style_unreadable=unreadable and dprompt.v2_follows_project_style(spec, v2))["state"] == "blocked"
     except (ValueError, TypeError, AttributeError, KeyError):
         return False  # 손으로 편집한 스펙의 손상은 다른 크롭의 조회를 막지 않는다.
+
+
+def rewrite_needed(root, before, after):
+    """화풍 저장 때문에 「쓸 수 있던 AI 작성본」이 「다시 작성 필요」가 된 영역 수(D828·D829) — 매니페스트 잠금 안에서 부른다.
+    before·after = 저장 전·후의 프로젝트 스펙 문서(None = 파일 없음). 마지막 반영(매니페스트)의 영역 가운데 AI 작성본이 있는 것마다
+    GET /crop_gen 의 prompt_stale 과 같은 판정(그 영역의 생성 모델 · 마지막 반영의 레퍼런스 구성)을 두 문서로 내, 「전 = 쓸 수 있음 →
+    후 = 막힘」을 센다. 판정 재료(매니페스트·실행 설정·영역별 생성 설정·용어집·영역의 스펙 파일)를 읽지 못하면 None — 저장은 막지 않는다."""
+    try:
+        m = store.load_manifest(root)
+        prepare = board._route_settings(root, m)["settings"]["prepare"]
+        entries = store.load_crop_gen(root)["crops"]
+        glossary = store.project_glossary(root, m)
+        refs_dir = (m.get("source") or {}).get("refs_dir") or ""
+        count, unread = 0, []
+        inputs = _assist_inputs(root, m, (before, False), unread)
+        if unread:
+            return None  # 읽지 못한 영역 스펙에 AI 작성본이 있는지 알 수 없다
+        for cid, (crop, ov, v2, _project, _unreadable) in inputs.items():
+            try:
+                model = models.effective_gen(prepare, entries.get(cid))["model"]
+            except models.GenError:
+                continue  # 영역 설정을 읽지 못한 줄은 GET /crop_gen 도 prompt_stale 을 내지 않는다
+            usable = not _prompt_stale(root, refs_dir, glossary, (crop, ov, v2, before, False), model)
+            if usable and _prompt_stale(root, refs_dir, glossary, (crop, ov, v2, after, False), model):
+                count += 1
+        return count
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError, board._Reject):
+        return None
 
 
 def _job_matches(job, effective, ratio):
