@@ -72121,6 +72121,19 @@ def _w1bc_end_to_end(dp, out):
                 check(api.path.read_bytes() == raw, "W2C5 조회와 충돌 응답 뒤에도 손으로 고친 파일 바이트 보존 " + label)
             api.path.unlink()  # 이 시험에서 만든 프로젝트 스펙
 
+            # 손으로 고친 파일의 active: 1 은 꺼진 화풍이다 — 그것을 켜는 저장은 파이썬 비교로는 「같은 문서」(1 == True)지만
+            # 파일은 실제로 쓰이고 작성본이 낡는다. 세는 조건이 쓰는 조건(정규 비교)과 같아야 한다(리뷰 2차)
+            seeded = await api.edit({"style_note_en": "soft pastel wash", "active": False})
+            doc = api.read()
+            doc["_v2_style"]["active"] = 1
+            api.path.write_bytes(json.dumps(doc, ensure_ascii=True).encode("ascii"))
+            dim_rows = stale_rows()
+            lit = await api.edit({"active": True})
+            check(seeded["rewrite_needed"] == 0 and dim_rows == set() and lit["rewrite_needed"] == 1 and stale_rows() == {api.cid}
+                  and api.read()["_v2_style"]["active"] is True,
+                  "W2C6 손으로 고친 active: 1 을 켜는 저장 — 파일이 쓰이고 작성본이 낡으므로 1")
+            api.path.unlink()  # 위에서 만든 프로젝트 스펙 — 아래 흐름은 파일 없는 상태에서 시작한다
+
             before_rows = stale_rows()
             got = await api.describe()
             note = api.reply["style_note_en"]

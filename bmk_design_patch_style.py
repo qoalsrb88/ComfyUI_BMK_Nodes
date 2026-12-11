@@ -259,7 +259,7 @@ def _save(root, seen, change, before_commit=None):
                     updated[key] = style
                 updated[field] = value
             updated[key] = style
-            if updated != cur:  # 바뀐 것이 없으면 쓰지 않는다 — 다시 작성 대상이 될 영역도 없다
+            if not vlm._eq(updated, cur if cur is not None else {}):  # write_spec 이 쓰지 않는 조건과 같다 — 쓰지 않으면 0
                 rewrite[0] = cropgen.rewrite_needed(root, cur, updated)
         if before_commit:
             before_commit()
