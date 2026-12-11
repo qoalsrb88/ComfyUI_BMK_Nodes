@@ -277,10 +277,13 @@ window.DPV2Api = (() => {
     return postJson("mask/stack", payload);
   }
 
-  async function fetchImageRgba(rel) {
+  async function fetchImageRgba(rel, opts = null) {
     const url = apiUrl(rel);
     if (!url) throw new Error("이미지 주소가 잘못되었습니다");
-    const res = await fetch(url, { cache: "no-store" });
+    // BL-24: 버전 해시(v=)가 포함된 불변 마스크·3층 이미지는 브라우저 HTTP 캐시를 활용해 중복 재다운로드를 완화한다
+    const hasVer = /[?&]v=[^&]+/.test(String(rel || ""));
+    const fetchOpts = (opts && opts.noStore) || !hasVer ? { cache: "no-store" } : {};
+    const res = await fetch(url, fetchOpts);
     if (res.status === 409) {
       let data = null;
       try { data = await res.json(); } catch (_) {}

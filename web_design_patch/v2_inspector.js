@@ -130,7 +130,16 @@ window.DPV2Inspector = (() => {
       const p = Store.primaryPatch();
       const cand = Store.currentCandidate(p);
       if (p && cand && Store.isCandidatePicked(p, cand)) {
+        const entry = Store.getMaskStackState(cand.key);
+        const alreadyLoaded = !!(entry && entry.loaded && !entry.error);
         Store.loadMaskStack(p.id, cand.key, false);
+        // loadMaskStack 이 새 조회를 수행하면 그 신선한 info 로 자동 세션을 연다.
+        // 이미 로드된 캐시가 있고 세션이 닫혀 있으면 오래된 lastInfo 대신 최신 GET /mask 로 재확인한다(3층 PNG 는 sig 일치 시 재사용).
+        if ((!Store.state.mask || Store.state.mask.key !== cand.key)
+            && (alreadyLoaded || !Api.can("v2_mask_stack"))
+            && Canvas && typeof Canvas.ensureMaskSessionForPreview === "function") {
+          Canvas.ensureMaskSessionForPreview(p, cand, { silent: true });
+        }
       }
       if (Api.can("v2_postprocess")) {
         Store.loadPostprocess(false);
@@ -3149,6 +3158,16 @@ window.DPV2Inspector = (() => {
         btnFinalReload.disabled = stackBusy || stackLoading;
       }
 
+      const maskViewBar = $("retouch-mask-view-bar");
+      if (maskViewBar) {
+        maskViewBar.classList.toggle("locked", !isPicked);
+        maskViewBar.querySelectorAll("[data-mask-view], [data-mask-flag]").forEach((btn) => {
+          btn.disabled = !isPicked;
+        });
+      }
+      if (Canvas && typeof Canvas.syncMaskViewButtons === "function") Canvas.syncMaskViewButtons();
+      if (Canvas && typeof Canvas.syncToolButtons === "function") Canvas.syncToolButtons();
+
       const f = Store.getCandidateFilters(patch, activeCand);
       const fadeSum = (f.fadeTop || 0) + (f.fadeBottom || 0) + (f.fadeLeft || 0) + (f.fadeRight || 0);
       const edgeMeta = fadeSum > 0 ? `${f.feather}px · 페이드` : `${f.feather}px`;
@@ -3156,6 +3175,10 @@ window.DPV2Inspector = (() => {
       setFilterCardUI("edge", f.edgeEnabled, edgeMeta);
       setFilterCardUI("transform", f.transformEnabled, f.transformEnabled ? "" : "꺼짐");
       setFilterCardUI("color", f.colorEnabled, f.colorEnabled ? `${f.opacity}%` : "꺼짐");
+      const tfHiddenNote = $("rt-tf-hidden-note");
+      if (tfHiddenNote) {
+        tfHiddenNote.classList.toggle("hidden", !(canMaskStack && isPicked && f.transformEnabled === false));
+      }
 
       const hasMaskSession = !!(Store.state.mask && Store.state.mask.key === activeCand.key);
       // BL-48: 첫 GET mask(adjust)가 아직 끝나지 않았고 열린 마스크 세션도 없으면 변형 입력·적용을 잠가 기준 없는 첫 저장 덮어쓰기를 차단한다
@@ -3175,10 +3198,23 @@ window.DPV2Inspector = (() => {
             || (adjustInitPending && isTransformCtrl);
         });
       });
+      if (Canvas && typeof Canvas.syncMaskUndoButtons === "function") Canvas.syncMaskUndoButtons();
 
       const setRange = (id, v) => { const el = $(id); if (el) el.value = String(v); };
       const setNum = (id, v) => { const el = $(id); if (el && document.activeElement !== el) el.value = String(v); };
       const setTxt = (id, t) => { const el = $(id); if (el) el.textContent = t; };
+      const curBrushSize = (Store.state.mask && typeof Store.state.mask.brushSize === "number")
+        ? Store.state.mask.brushSize
+        : ((Store.state.brushPrefs && Store.state.brushPrefs.size) || 48);
+      const curBrushHard = Math.round((((Store.state.mask && typeof Store.state.mask.brushHard === "number")
+        ? Store.state.mask.brushHard
+        : ((Store.state.brushPrefs && typeof Store.state.brushPrefs.hard === "number") ? Store.state.brushPrefs.hard : 0.65))) * 100);
+      const curBrushFlow = Math.round((((Store.state.mask && typeof Store.state.mask.brushFlow === "number")
+        ? Store.state.mask.brushFlow
+        : ((Store.state.brushPrefs && typeof Store.state.brushPrefs.flow === "number") ? Store.state.brushPrefs.flow : 1))) * 100);
+      setRange("rt-brush-size", curBrushSize); setTxt("rt-brush-size-val", `${curBrushSize}px`);
+      setRange("rt-brush-hard", curBrushHard); setTxt("rt-brush-hard-val", `${curBrushHard}%`);
+      setRange("rt-brush-flow", curBrushFlow); setTxt("rt-brush-flow-val", `${curBrushFlow}%`);
       setRange("rt-feather", f.feather); setTxt("rt-feather-val", `${f.feather}px`);
       setRange("rt-fade-top", f.fadeTop); setTxt("rt-fade-top-val", String(f.fadeTop));
       setRange("rt-fade-bottom", f.fadeBottom); setTxt("rt-fade-bottom-val", String(f.fadeBottom));
@@ -5832,8 +5868,35 @@ window.DPV2Inspector = (() => {
       const p = Store.primaryPatch();
       const cand = Store.currentCandidate(p);
       if (!p || !cand || !Api.can("v2_mask_stack") || !Store.isCandidatePicked(p, cand)) return;
-      const r = await Store.updateMaskStack(p.id, cand.key, { op: "reset" });
+      // BL-21: 되돌릴 수 없는 스택 전체 초기화 전에 DPDialog 확인 상자로 의도를 확인한다
+      // 확인창을 여는 시점의 stack.at 을 스냅샷해 전송함으로써, 열어 둔 사이 다른 창이 저장한 스택·이력을 409 changed 로 보호한다
+      const reqRoot = Store.state.root;
+      const reqKey = cand.key;
+      const snapEntry = Store.getMaskStackState(reqKey);
+      const snapMask = (Store.state.mask && Store.state.mask.key === reqKey) ? Store.state.mask : null;
+      const hasSnapSeen = !!((snapEntry && snapEntry.loaded) || snapMask);
+      const snapStack = (snapEntry && snapEntry.loaded) ? snapEntry.stack : (snapMask ? snapMask.stack : null);
+      const snapSeen = (snapStack && typeof snapStack.at === "string") ? snapStack.at : "";
+      const ok = await Data.askDialogConfirm(
+        "마스크 필터 스택(경계 페더·4면 페이드·불투명도·눈 끄기)을 기본값으로 초기화할까요?\n저장된 스택 되돌리기 이력도 함께 지워집니다.",
+        { title: "마스크 필터 스택 초기화", ok: "초기화", cancel: "취소", danger: true }
+      );
+      if (!ok) return;
+      const nowP = Store.primaryPatch();
+      const nowCand = Store.currentCandidate(nowP);
+      if (Store.state.root !== reqRoot || !nowP || !nowCand || nowCand.key !== reqKey || !Store.isCandidatePicked(nowP, nowCand)) {
+        return;
+      }
+      const r = await Store.updateMaskStack(nowP.id, reqKey, hasSnapSeen ? { op: "reset", seen: snapSeen } : { op: "reset" });
       if (r && r.ok) Store.toast("마스크 필터 스택을 초기화했습니다.", "ok");
+    });
+
+    document.querySelectorAll("[data-mask-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (Canvas && typeof Canvas.setMaskViewMode === "function") {
+          Canvas.setMaskViewMode(btn.dataset.maskView);
+        }
+      });
     });
 
     document.querySelectorAll("[data-toggle-filter]").forEach((btn) => {
@@ -5846,24 +5909,55 @@ window.DPV2Inspector = (() => {
           return;
         }
         const layerKey = btn.dataset.toggleFilter;
+        const map = { brush: "brushEnabled", edge: "edgeEnabled", transform: "transformEnabled", color: "colorEnabled" };
+        const localKey = map[layerKey];
+        const isMaskVisualLayer = layerKey === "brush" || layerKey === "edge" || layerKey === "color";
         // #C24-4 · #C56 P0-②: 플래그 ON 일 때 눈 토글은 서버 스택을 먼저 읽은 뒤 off 목록만 갱신한다
         if (Api.can("v2_mask_stack")) {
           const serverLayer = layerKey === "color" ? "opacity" : layerKey;
           if (!["brush", "edge", "transform", "opacity"].includes(serverLayer)) return;
-          await Store.updateMaskStack(p.id, cand.key, (stack) => {
+          if (Store.state.maskStackBusy) return;
+          if (isMaskVisualLayer && Canvas && typeof Canvas.ensureMaskSessionForPreview === "function") {
+            Canvas.ensureMaskSessionForPreview(p, cand);
+          }
+          const f = Store.getCandidateFilters(p, cand);
+          const prevLocal = localKey ? f[localKey] : null;
+          if (isMaskVisualLayer && localKey) {
+            f[localKey] = !f[localKey];
+            if (!f._stackDraft) f._stackDraft = {};
+            f._stackDraft[localKey] = true;
+            Store.emit("filters");
+          }
+          const res = await Store.updateMaskStack(p.id, cand.key, (stack) => {
             const curOff = new Set(Array.isArray(stack && stack.off) ? stack.off : []);
             if (curOff.has(serverLayer)) curOff.delete(serverLayer);
             else curOff.add(serverLayer);
             const orderedOff = ["brush", "edge", "transform", "opacity"].filter((k) => curOff.has(k));
             return { op: "set", off: orderedOff };
           });
+          // Codex #10: freshStack === false 인 늦은 POST 포함 모든 응답 경로에서 이 토글의 초안 표지를 해제하고 최신 캐시 off 와 동기화한다
+          if (isMaskVisualLayer && localKey) {
+            const latestF = Store.getCandidateFilters(p, cand);
+            if (latestF && latestF._stackDraft) delete latestF._stackDraft[localKey];
+            if (!res || res.reason !== "root_changed") {
+              const latestEntry = Store.getMaskStackState(cand.key);
+              if (latestEntry && latestEntry.loaded) {
+                Store.syncCandidateFiltersFromStack(p.id, cand.key, latestEntry.stack, { preserveDraft: true });
+              } else if (!res || !res.ok) {
+                latestF[localKey] = prevLocal;
+              }
+              Store.emit("filters");
+              renderInspector();
+            }
+          }
           return;
         }
+        if (isMaskVisualLayer && Canvas && typeof Canvas.ensureMaskSessionForPreview === "function") {
+          Canvas.ensureMaskSessionForPreview(p, cand);
+        }
         const f = Store.getCandidateFilters(p, cand);
-        const map = { brush: "brushEnabled", edge: "edgeEnabled", transform: "transformEnabled", color: "colorEnabled" };
-        const k = map[layerKey];
-        if (!k) return;
-        f[k] = !f[k];
+        if (!localKey) return;
+        f[localKey] = !f[localKey];
         Store.emit("filters");
         renderInspector();
       });
@@ -5872,16 +5966,27 @@ window.DPV2Inspector = (() => {
     document.querySelectorAll("[data-rt-tool]").forEach((b) => {
       b.addEventListener("click", () => Canvas.setTool(b.dataset.rtTool));
     });
+    const btnMaskUndo = $("btn-rt-mask-undo");
+    if (btnMaskUndo) btnMaskUndo.addEventListener("click", () => { if (Store.undoMaskStroke) Store.undoMaskStroke(); });
+    const btnMaskRedo = $("btn-rt-mask-redo");
+    if (btnMaskRedo) btnMaskRedo.addEventListener("click", () => { if (Store.redoMaskStroke) Store.redoMaskStroke(); });
     const btnResetMask = $("btn-rt-reset-mask");
     if (btnResetMask) btnResetMask.addEventListener("click", () => {
       const ms = Store.state.mask;
       const activeCand = Store.currentCandidate();
       // BL-35 · BL-26: 현재 선택된 후보와 열린 브러시 세션 키가 같을 때만 초기화한다(타 후보 버퍼 오초기화 방지)
       if (!ms || !activeCand || ms.key !== activeCand.key) return;
-      ms.m.set(ms.base);
-      ms.dirty = true;
-      ms.editSeq = (ms.editSeq || 0) + 1;
+      const mp = window.DPV2MaskPreview;
+      if (mp && typeof mp.recordWholeMaskOp === "function") {
+        mp.recordWholeMaskOp(ms, "처음 마스크로", () => { ms.m.set(ms.base); });
+      } else {
+        ms.m.set(ms.base);
+        ms._dirtyRect = null;
+        ms.dirty = true;
+        ms.editSeq = (ms.editSeq || 0) + 1;
+      }
       Store.emit("mask");
+      Store.emit("mask-undo");
       Store.toast("브러시 마스크를 초기 상태로 되돌렸습니다.");
     });
     const btnSaveMask = $("btn-rt-save-mask");
@@ -5891,24 +5996,68 @@ window.DPV2Inspector = (() => {
     if (rtBrushSz) rtBrushSz.addEventListener("input", (e) => {
       const v = Number(e.target.value);
       $("rt-brush-size-val").textContent = `${v}px`;
+      if (Store.state.brushPrefs) Store.state.brushPrefs.size = v;
       if (Store.state.mask) Store.state.mask.brushSize = v;
       const hud = $("hud-brush-size");
       if (hud) { hud.value = String(v); $("hud-brush-size-val").textContent = `${v}px`; }
+      if (Canvas && typeof Canvas.updateBrushCursorRing === "function") Canvas.updateBrushCursorRing();
     });
+    const rtBrushHd = $("rt-brush-hard");
+    if (rtBrushHd) rtBrushHd.addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      $("rt-brush-hard-val").textContent = `${v}%`;
+      if (Store.state.brushPrefs) Store.state.brushPrefs.hard = v / 100;
+      if (Store.state.mask) Store.state.mask.brushHard = v / 100;
+      const hud = $("hud-brush-hard");
+      if (hud) { hud.value = String(v); $("hud-brush-hard-val").textContent = `${v}%`; }
+    });
+    const rtBrushFl = $("rt-brush-flow");
+    if (rtBrushFl) rtBrushFl.addEventListener("input", (e) => {
+      const v = Number(e.target.value);
+      $("rt-brush-flow-val").textContent = `${v}%`;
+      if (Store.state.brushPrefs) Store.state.brushPrefs.flow = v / 100;
+      if (Store.state.mask) Store.state.mask.brushFlow = v / 100;
+      const hud = $("hud-brush-flow");
+      if (hud) { hud.value = String(v); $("hud-brush-flow-val").textContent = `${v}%`; }
+    });
+
+    const getSavedStackFieldValue = (stack, key) => {
+      const edge = (stack && stack.edge && typeof stack.edge === "object") ? stack.edge : {};
+      const fade = (edge.fade && typeof edge.fade === "object") ? edge.fade : {};
+      if (key === "feather") return typeof edge.feather === "number" ? edge.feather : 0;
+      if (key === "fadeTop") return typeof fade.top === "number" ? Math.round(fade.top) : 0;
+      if (key === "fadeBottom") return typeof fade.bottom === "number" ? Math.round(fade.bottom) : 0;
+      if (key === "fadeLeft") return typeof fade.left === "number" ? Math.round(fade.left) : 0;
+      if (key === "fadeRight") return typeof fade.right === "number" ? Math.round(fade.right) : 0;
+      if (key === "opacity") return typeof (stack && stack.opacity) === "number" ? Math.round(stack.opacity) : 100;
+      return null;
+    };
 
     const bindFilter = (id, key, suffix = "", stackBuilder = null) => {
       const el = $(id);
       if (!el) return;
+      const isMaskStackCtrl = typeof stackBuilder === "function";
+      const isTransformCtrl = ["dx", "dy", "scale", "rot"].includes(key);
       el.addEventListener("input", (e) => {
         const p = Store.primaryPatch();
         const cand = Store.currentCandidate(p);
         if (!p || !cand) return;
         const f = Store.getCandidateFilters(p, cand);
         f[key] = Number(e.target.value);
-        if (["dx", "dy", "scale", "rot"].includes(key)) {
+        if (isTransformCtrl) {
           Store.markTransformDraftTouched(p, cand, [key]);
+          if (Store.isCandidatePicked(p, cand) && Canvas && typeof Canvas.ensureMaskSessionForPreview === "function") {
+            Canvas.ensureMaskSessionForPreview(p, cand, { silent: true });
+          }
         } else if (!f._touched) {
           f._touched = {};
+        }
+        if (isMaskStackCtrl && Store.isCandidatePicked(p, cand)) {
+          if (!f._stackDraft) f._stackDraft = {};
+          f._stackDraft[key] = true;
+          if (Canvas && typeof Canvas.ensureMaskSessionForPreview === "function") {
+            Canvas.ensureMaskSessionForPreview(p, cand);
+          }
         }
         const valEl = $(`${id}-val`);
         if (valEl) {
@@ -5927,11 +6076,37 @@ window.DPV2Inspector = (() => {
         Store.emit("filters");
       });
       // #C24-3 · #C24-5: 마스크 필터 스택 슬라이더(페더·4면 페이드·불투명도)는 놓았을 때(change) 바꾼 칸만 1회 저장한다
-      if (typeof stackBuilder === "function") {
+      if (isMaskStackCtrl) {
+        const releaseUnchangedDraft = () => {
+          const p = Store.primaryPatch();
+          const cand = Store.currentCandidate(p);
+          if (!p || !cand) return;
+          const f = Store.getCandidateFilters(p, cand);
+          if (!f || !f._stackDraft || !f._stackDraft[key]) return;
+          if (!Api.can("v2_mask_stack")) {
+            delete f._stackDraft[key];
+            if (Canvas && typeof Canvas.renderMaskPreview === "function") Canvas.renderMaskPreview();
+            return;
+          }
+          const entry = Store.getMaskStackState(cand.key);
+          const savedVal = getSavedStackFieldValue(entry && entry.loaded ? entry.stack : null, key);
+          if (savedVal !== null && Math.abs((Number(f[key]) || 0) - savedVal) < 0.05) {
+            delete f._stackDraft[key];
+            if (Canvas && typeof Canvas.renderMaskPreview === "function") Canvas.renderMaskPreview();
+          }
+        };
+        el.addEventListener("pointerup", releaseUnchangedDraft);
+        el.addEventListener("blur", releaseUnchangedDraft);
         el.addEventListener("change", async (e) => {
           const p = Store.primaryPatch();
           const cand = Store.currentCandidate(p);
-          if (!p || !cand || !Api.can("v2_mask_stack") || !Store.isCandidatePicked(p, cand)) return;
+          if (!p || !cand) return;
+          const f = Store.getCandidateFilters(p, cand);
+          if (f && f._stackDraft) delete f._stackDraft[key];
+          if (!Api.can("v2_mask_stack") || !Store.isCandidatePicked(p, cand)) {
+            if (Canvas && typeof Canvas.renderMaskPreview === "function") Canvas.renderMaskPreview();
+            return;
+          }
           const payload = stackBuilder(Number(e.target.value));
           if (!payload) return;
           await Store.updateMaskStack(p.id, cand.key, Object.assign({ op: "set" }, payload));
@@ -6208,6 +6383,9 @@ window.DPV2Inspector = (() => {
         await Store.refreshAll(true);
         if (Store.state.mask && Store.state.mask.key === cand.key && !Store.state.mask.dirty) {
           await Store.openMaskSession(cand.key, { forceReopen: true, onlyIfClean: true });
+        } else if (Store.state.mask && Store.state.mask.key === cand.key && Store.state.mask.dirty) {
+          // BL-40: 미저장 브러시 획이 남아 있는 상태에서도 잔여 블러 제거 결과를 반영한 새 patch 레이어만 비파괴 재적재한다
+          await Store.loadMaskStack(p.id, cand.key, true, { forceReloadLayers: true });
         } else {
           await Store.loadMaskStack(p.id, cand.key, true);
         }
@@ -6430,6 +6608,10 @@ window.DPV2Inspector = (() => {
         if (reason === "prefs") renderPatchList();
         renderInspector();
         if (reason === "postprocess") renderRunDock();
+      } else if (reason === "tool" || reason === "mask-view" || reason === "mask-undo" || reason === "mask") {
+        if (Canvas && typeof Canvas.syncToolButtons === "function") Canvas.syncToolButtons();
+        if (Canvas && typeof Canvas.syncMaskViewButtons === "function") Canvas.syncMaskViewButtons();
+        if (Canvas && typeof Canvas.syncMaskUndoButtons === "function") Canvas.syncMaskUndoButtons();
       } else if (reason === "style") {
         // Wave 1-B: 백그라운드 loadStyle(emit("style")) 시 화풍 바·영역 화풍 줄·추출 버튼 상태만 부분 갱신해
         // 열려 있는 역할 팝오버(#ref-role-popover)와 연결 목록 DOM 이 불필요하게 닫히지 않도록 보호한다
