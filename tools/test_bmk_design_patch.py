@@ -72167,8 +72167,28 @@ def _w1bc_end_to_end(dp, out):
                 check(unread["rewrite_needed"] is None and unread["summary_ko"] == "요약만 고침" == api.read()["_v2_style"]["summary_ko"]
                       and (await api.edit({"summary_ko": "요약만 고침"}))["rewrite_needed"] == 0,
                       "W2C6 판정 재료(용어집)를 읽지 못하면 null — 저장은 된다 · 쓰지 않은 저장은 그때도 0")
+                # 같은 그림을 다시 뽑는 길(기억 적중)은 같은 초 안에서 문서가 그대로면 쓰지 않는다 — 그때도 0 이다(리뷰 1차 4번)
+                with patch.object(api.style, "_now", return_value="2026-01-02T03:04:05+00:00"):
+                    recalled = await api.describe()
+                    idle_raw = api.path.read_bytes()
+                    idle = await api.describe()
+                check(recalled["rewrite_needed"] is None and recalled["forge_calls"] == 0
+                      and idle["rewrite_needed"] == 0 and api.path.read_bytes() == idle_raw,
+                      "W2C6 기억 적중 추출: 쓴 저장은 null · 같은 초의 쓰지 않은 저장은 0(파일 바이트 그대로)")
             finally:
                 glossary.unlink()  # 이 시험이 만든 깨진 용어집
+            # 영역 스펙을 읽지 못하면 그 영역의 작성본을 판정할 수 없다 — 0 이 아니라 null(리뷰 1차 2번)
+            area_spec = api.path.parent / f"{api.cid}.json"
+            area_raw = area_spec.read_bytes()
+            area_spec.write_bytes(b"{")
+            try:
+                blind = await api.edit({"active": False})
+            finally:
+                area_spec.write_bytes(area_raw)
+            check(blind["rewrite_needed"] is None and blind["active"] is False and stale_rows() == {api.cid},
+                  "W2C6 영역 스펙을 읽지 못하는 동안의 저장은 null — 저장은 되고, 파일이 돌아오면 그 작성본은 낡음으로 보인다")
+            check((await api.edit({"active": True}))["rewrite_needed"] == 0 and stale_rows() == set(),
+                  "W2C6 영역 스펙이 돌아온 뒤 다시 켜는 저장은 0")
 
             edited = await api.edit({"style_note_en": "flat gouache, visible paper grain"})
             moved = await spec()
@@ -72835,7 +72855,8 @@ async def _w1bs_extraction(api):
         check((await api.describe(status=409))["reason"] == "no_backend", "W2S3 mock 우선 프로젝트")
     count = len(api.fake.calls)
     stale = await api.describe(changes={"seen": "old", "force": True}, status=409)
-    check(dict(stale["style"], rewrite_needed=0) == cleared and "rewrite_needed" not in stale and stale["reason"] == "stale"
+    check("rewrite_needed" not in stale["style"] and dict(stale["style"], rewrite_needed=0) == cleared
+          and "rewrite_needed" not in stale and stale["reason"] == "stale"
           and len(api.fake.calls) == count, "W2S3 Forge 전 stale")
 
 

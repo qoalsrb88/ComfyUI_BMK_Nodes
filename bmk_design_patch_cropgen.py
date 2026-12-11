@@ -115,14 +115,17 @@ def _apply(entries, changes, rects, project_model, rows):
     return entries
 
 
-def _assist_inputs(root, m, project=None):
+def _assist_inputs(root, m, project=None, unread=None):
     """매니페스트 잠금 안에서 AI 작성본이 있는 영역의 재료 → {crop_id: (crop, 스펙, _v2, 프로젝트 스펙 | None, 읽지 못함)}.
     project = (프로젝트 스펙 | None, 읽지 못함) 을 주면 디스크의 프로젝트 스펙을 읽지 않고 그 값으로 본다(화풍 저장 전·후 비교 — D829).
-    주지 않으면 AI 작성본이 하나라도 있을 때 한 번만 읽는다."""
+    주지 않으면 AI 작성본이 하나라도 있을 때 한 번만 읽는다.
+    unread = 목록을 주면 스펙 파일이 있는데 읽지 못한 영역의 id 를 거기에 더한다(그 영역은 재료에서 빠진다 — 파일이 없는 영역과 가른다)."""
     vlm = board._vlm()
     inputs = {}
     for crop in m["crops"]:
         ov, error = vlm._load_spec(root, crop["id"])
+        if error and unread is not None:
+            unread.append(crop["id"])
         if not ov or error or vlm._targets_error(ov):
             continue
         v2 = dprompt.v2_of(ov)
@@ -161,15 +164,18 @@ def rewrite_needed(root, before, after):
     """화풍 저장 때문에 「쓸 수 있던 AI 작성본」이 「다시 작성 필요」가 된 영역 수(D828·D829) — 매니페스트 잠금 안에서 부른다.
     before·after = 저장 전·후의 프로젝트 스펙 문서(None = 파일 없음). 마지막 반영(매니페스트)의 영역 가운데 AI 작성본이 있는 것마다
     GET /crop_gen 의 prompt_stale 과 같은 판정(그 영역의 생성 모델 · 마지막 반영의 레퍼런스 구성)을 두 문서로 내, 「전 = 쓸 수 있음 →
-    후 = 막힘」을 센다. 판정 재료(매니페스트·실행 설정·영역별 생성 설정·용어집)를 읽지 못하면 None — 저장은 막지 않는다."""
+    후 = 막힘」을 센다. 판정 재료(매니페스트·실행 설정·영역별 생성 설정·용어집·영역의 스펙 파일)를 읽지 못하면 None — 저장은 막지 않는다."""
     try:
         m = store.load_manifest(root)
         prepare = board._route_settings(root, m)["settings"]["prepare"]
         entries = store.load_crop_gen(root)["crops"]
         glossary = store.project_glossary(root, m)
         refs_dir = (m.get("source") or {}).get("refs_dir") or ""
-        count = 0
-        for cid, (crop, ov, v2, _project, _unreadable) in _assist_inputs(root, m, (before, False)).items():
+        count, unread = 0, []
+        inputs = _assist_inputs(root, m, (before, False), unread)
+        if unread:
+            return None  # 읽지 못한 영역 스펙에 AI 작성본이 있는지 알 수 없다
+        for cid, (crop, ov, v2, _project, _unreadable) in inputs.items():
             try:
                 model = models.effective_gen(prepare, entries.get(cid))["model"]
             except models.GenError:

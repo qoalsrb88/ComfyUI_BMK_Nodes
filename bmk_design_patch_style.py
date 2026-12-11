@@ -259,7 +259,8 @@ def _save(root, seen, change, before_commit=None):
                     updated[key] = style
                 updated[field] = value
             updated[key] = style
-            rewrite[0] = cropgen.rewrite_needed(root, cur, updated)
+            if updated != cur:  # 바뀐 것이 없으면 쓰지 않는다 — 다시 작성 대상이 될 영역도 없다
+                rewrite[0] = cropgen.rewrite_needed(root, cur, updated)
         if before_commit:
             before_commit()
         return vlm.MergeResult(updated, updated is not None and updated != cur, [], False, False, [])
