@@ -14,9 +14,14 @@ window.DPV2Inspector = (() => {
   let refRolePopoverScope = ""; // "vault" | "attached"
   let refRolePopoverPatchId = "";
   let refRolePopoverOpenedAt = 0;
+  let groupApplyPopoverAnchor = null;
+  let groupApplyPopoverId = "";
+  let groupApplyPopoverOpenedAt = 0;
   let draggedPatchId = null;
   let lastAutoOpenRawKey = "";
   const expandedFailureMoreKeys = new Set();
+  let lastRenderedFailureIds = [];
+  let lastRetryMismatchSig = "";
   let useStyleBusy = false;
   let focusedInstPatchId = null;
   let focusedRawPatchId = null;
@@ -166,6 +171,78 @@ window.DPV2Inspector = (() => {
     refRolePopoverPatchId = "";
   }
 
+  function closeGroupApplyPopover() {
+    const pop = $("ref-group-apply-popover");
+    if (pop) pop.classList.add("hidden");
+    groupApplyPopoverAnchor = null;
+    groupApplyPopoverId = "";
+  }
+
+  function openGroupApplyPopover(anchorEl, group) {
+    const pop = $("ref-group-apply-popover");
+    if (!pop || !Api.can("v2_smart_refs") || !group || !group.id) return;
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 레퍼런스 작업이 끝난 뒤 다시 시도해 주세요.");
+      return;
+    }
+    if (!pop.classList.contains("hidden") && groupApplyPopoverAnchor === anchorEl && groupApplyPopoverId === group.id) {
+      closeGroupApplyPopover();
+      return;
+    }
+    closeRefRolePopover();
+    groupApplyPopoverAnchor = anchorEl;
+    groupApplyPopoverId = group.id;
+    groupApplyPopoverOpenedAt = Date.now();
+    const selCount = Store.selectedPatches().length;
+    pop.innerHTML = "";
+    pop.append(
+      Data.el("div", { className: "rrp-head" },
+        Data.el("span", { className: "rrp-file", text: group.name, title: group.name }),
+        Data.el("span", { className: "rrp-sub", text: selCount ? `${selCount}개 영역` : "영역 미선택" }),
+      ),
+      Data.el("button", {
+        type: "button",
+        className: "rrp-item",
+        role: "menuitem",
+        disabled: selCount === 0,
+        dataset: { groupApplyMode: "append", groupId: group.id },
+        onClick: (e) => {
+          e.stopPropagation();
+          closeGroupApplyPopover();
+          applyGroupToSelectedUi(group, "append");
+        },
+      },
+        Data.el("div", { className: "rrp-body" },
+          Data.el("div", { className: "rrp-title-row" },
+            Data.el("span", { className: "rrp-title", text: "기존 연결에 추가 (기본)" }),
+          ),
+          Data.el("div", { className: "rrp-desc", text: "현재 연결과 대표는 유지하고 그룹에 없던 파일만 뒤에 붙입니다." }),
+        ),
+      ),
+      Data.el("button", {
+        type: "button",
+        className: "rrp-item danger",
+        role: "menuitem",
+        disabled: selCount === 0,
+        dataset: { groupApplyMode: "replace", groupId: group.id },
+        onClick: (e) => {
+          e.stopPropagation();
+          closeGroupApplyPopover();
+          applyGroupToSelectedUi(group, "replace");
+        },
+      },
+        Data.el("div", { className: "rrp-body" },
+          Data.el("div", { className: "rrp-title-row" },
+            Data.el("span", { className: "rrp-title", text: "기존 연결 교체…" }),
+          ),
+          Data.el("div", { className: "rrp-desc", text: "확인 후 선택한 영역의 레퍼런스를 이 그룹 파일로 바꿉니다." }),
+        ),
+      ),
+    );
+    pop.classList.remove("hidden");
+    positionRefRolePopover(pop, anchorEl);
+  }
+
   function positionRefRolePopover(pop, anchorEl) {
     if (!pop || !anchorEl || typeof anchorEl.getBoundingClientRect !== "function") return;
     const rect = anchorEl.getBoundingClientRect();
@@ -255,6 +332,65 @@ window.DPV2Inspector = (() => {
           },
         }, Data.icon("sparkles", 12), Data.el("span", { text: "프로젝트 화풍 추출" })),
       );
+    }
+    // Wave 1-C (D738): 보관함 파일 보류·삭제 및 연결 파일 보류 액션 (그룹 소속 시 사전 안내 + groups_dropped 토스트)
+    if (refRolePopoverScope === "vault" && !opts.missing) {
+      const poolList = (Store.state.R && Array.isArray(Store.state.R.pool)) ? Store.state.R.pool : [];
+      const poolItem = poolList.find((x) => x && x.name === fileName) || null;
+      const canManagePool = !!(poolItem && poolItem.origin === "pool" && !poolItem.outside_edit);
+      const lockedTip = !poolItem
+        ? "현재 보관함에서 관리할 수 없는 파일입니다."
+        : (poolItem.outside_edit
+            ? "외부에서 수정된 파일은 보관함에서 보류·삭제할 수 없습니다."
+            : "이 프로젝트 보관함이 만든 미연결 파일만 보류·삭제할 수 있습니다.");
+      pop.append(
+        Data.el("div", { className: "rrp-sep" }),
+        Data.el("button", {
+          type: "button",
+          className: "rrp-manage-btn",
+          role: "menuitem",
+          disabled: !canManagePool,
+          dataset: { poolHoldFile: fileName },
+          title: canManagePool ? "이 파일을 _보류 폴더로 옮깁니다 (그룹에서도 빠집니다)" : lockedTip,
+          onClick: (e) => {
+            e.stopPropagation();
+            closeRefRolePopover();
+            holdPoolFileUi(fileName);
+          },
+        }, Data.icon("archive", 12), Data.el("span", { text: "보류 폴더로 이동…" })),
+        Data.el("button", {
+          type: "button",
+          className: "rrp-manage-btn danger",
+          role: "menuitem",
+          disabled: !canManagePool,
+          dataset: { poolDeleteFile: fileName },
+          title: canManagePool ? "이 파일을 보관함에서 삭제(휴지통 이동)합니다 (그룹에서도 빠집니다)" : lockedTip,
+          onClick: (e) => {
+            e.stopPropagation();
+            closeRefRolePopover();
+            deletePoolFileUi(fileName);
+          },
+        }, Data.icon("trash", 12), Data.el("span", { text: "보관함에서 삭제…" })),
+      );
+    } else if (refRolePopoverScope === "attached" && !opts.missing && refRolePopoverPatchId) {
+      const targetPatch = Store.getPatch(refRolePopoverPatchId);
+      if (targetPatch) {
+        pop.append(
+          Data.el("div", { className: "rrp-sep" }),
+          Data.el("button", {
+            type: "button",
+            className: "rrp-manage-btn",
+            role: "menuitem",
+            dataset: { linkHoldFile: fileName },
+            title: "이 파일을 _보류 폴더로 옮깁니다 (영역 연결과 그룹에서도 빠집니다)",
+            onClick: (e) => {
+              e.stopPropagation();
+              closeRefRolePopover();
+              holdLinkedRefForPatch(targetPatch, fileName);
+            },
+          }, Data.icon("archive", 12), Data.el("span", { text: "이 파일 보류로 이동…" })),
+        );
+      }
     }
     pop.classList.remove("hidden");
     positionRefRolePopover(pop, anchorEl);
@@ -586,12 +722,223 @@ window.DPV2Inspector = (() => {
       return;
     }
     if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(res);
+    if (typeof Store.notifyGroupsDropped === "function") Store.notifyGroupsDropped(res);
     Store.invalidateAllSpecs();
     const refSync = typeof Store.refreshAfterRefWrite === "function"
       ? Store.refreshAfterRefWrite({ expectedRefsRev: lastRev, cropIds: [patch.id], allowSelfShift: true })
       : Store.refreshAll(true);
     Store.toast(`"${fileName}" 연결을 해제했습니다.`);
     await refSync;
+  }
+
+  // Wave 1-C (D738): 연결된 파일 보류(POST /refs/link op: "hold") — 그룹 소속 사전 안내 + groups_dropped 사후 토스트
+  async function holdLinkedRefForPatch(patch, fileName) {
+    if (!patch || !fileName) return { ok: false, reason: "invalid" };
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 레퍼런스 작업이 끝난 뒤 다시 시도해 주세요.");
+      return { ok: false, reason: "busy" };
+    }
+    // Codex #A14-4: 확인 문구를 만든 시점의 rev 를 고정해 확인창 대기 중 타 창 그룹 변경을 안내 없이 덮지 않도록 409 보호
+    const revBeforeConfirm = Store.state.R ? (Store.state.R.rev ?? null) : null;
+    const warn = typeof Store.buildGroupsDropWarning === "function" ? Store.buildGroupsDropWarning(fileName) : "";
+    const msg = warn
+      ? `레퍼런스 '${fileName}'을(를) 보류 폴더로 옮길까요?\n${warn}`
+      : `레퍼런스 '${fileName}'을(를) 보류 폴더로 옮길까요?`;
+    const ok = await Data.askDialogConfirm(msg, { title: "레퍼런스 보류", ok: "보류로 이동", cancel: "취소" });
+    if (!ok) return { ok: false, cancelled: true, reason: "cancelled" };
+    const doWrite = async () => {
+      try {
+        const r = await sendLinkOp(revBeforeConfirm, { op: "hold", crop_id: patch.id, name: fileName });
+        const lastRev = (r && typeof r.rev === "number") ? r.rev : null;
+        if (lastRev !== null && Store.state.R) Store.state.R.rev = lastRev;
+        return { cancelled: !!(r && r.cancelled), res: r, err: null, lastRev };
+      } catch (e) {
+        return { cancelled: false, res: null, err: e, lastRev: null };
+      }
+    };
+    const { cancelled, res, err, lastRev } = await (typeof Store.trackRefWrite === "function"
+      ? Store.trackRefWrite(doWrite(), { isNoWrite: (v) => !!(v && (v.cancelled || (v.err && !v.err.isTimeout))), cropIds: null })
+      : doWrite());
+    if (err) {
+      Store.toast(`레퍼런스 보류 실패: ${err.message}`, "err");
+      await Store.loadRefs(true);
+      Store.emit("selection");
+      return { ok: false, error: err.message };
+    }
+    if (cancelled) {
+      Store.emit("selection");
+      return { ok: false, cancelled: true, reason: "cancelled" };
+    }
+    if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(res);
+    const hadGroupDrop = typeof Store.notifyGroupsDropped === "function" && Store.notifyGroupsDropped(res);
+    Store.invalidateAllSpecs();
+    const refSync = typeof Store.refreshAfterRefWrite === "function"
+      ? Store.refreshAfterRefWrite({ expectedRefsRev: lastRev, cropIds: null, allowSelfShift: true })
+      : Store.refreshAll(true);
+    if (!hadGroupDrop) Store.toast(`"${fileName}"을(를) 보류 폴더로 옮겼습니다.`);
+    await refSync;
+    return { ok: true, res };
+  }
+
+  async function holdPoolFileUi(fileName) {
+    if (!fileName) return { ok: false, reason: "invalid" };
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 레퍼런스 작업이 끝난 뒤 다시 시도해 주세요.");
+      return { ok: false, reason: "busy" };
+    }
+    const r = await Store.holdPoolRefFile(fileName);
+    if (r && r.ok) {
+      const hasDrop = !!(r.res && Array.isArray(r.res.groups_dropped) && r.res.groups_dropped.length > 0);
+      if (!hasDrop) Store.toast(`"${fileName}"을(를) 보류 폴더로 옮겼습니다.`);
+    } else if (r && !r.cancelled) {
+      Store.toast(`레퍼런스 보류 실패: ${r.error || "요청 실패"}`, "err");
+    }
+    return r;
+  }
+
+  async function deletePoolFileUi(fileName) {
+    if (!fileName) return { ok: false, reason: "invalid" };
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 레퍼런스 작업이 끝난 뒤 다시 시도해 주세요.");
+      return { ok: false, reason: "busy" };
+    }
+    const r = await Store.deletePoolRefFile(fileName);
+    if (r && r.ok) {
+      const hasDrop = !!(r.res && Array.isArray(r.res.groups_dropped) && r.res.groups_dropped.length > 0);
+      if (!hasDrop) Store.toast(`"${fileName}"을(를) 보관함에서 삭제했습니다.`);
+    } else if (r && !r.cancelled) {
+      Store.toast(`레퍼런스 삭제 실패: ${r.error || "요청 실패"}`, "err");
+    }
+    return r;
+  }
+
+  // Wave 1-C (#C100 · D739 · D740 · D743): 그룹 적용 · 되돌리기 · 삭제 UI 액션
+  async function applyGroupToSelectedUi(groupOrId, mode = "append") {
+    if (!Api.can("v2_smart_refs")) return { ok: false, unsupported: true };
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 레퍼런스 작업이 끝난 뒤 다시 시도해 주세요.");
+      return { ok: false, reason: "busy" };
+    }
+    const groups = Store.getRefGroups();
+    const group = (groupOrId && typeof groupOrId === "object")
+      ? groupOrId
+      : groups.find((g) => g.id === groupOrId) || null;
+    if (!group || !group.id) {
+      Store.toast("적용할 그룹을 찾을 수 없습니다.", "err");
+      return { ok: false, reason: "not_found" };
+    }
+    const sel = Store.selectedPatches();
+    if (!sel.length) {
+      Store.toast("그룹을 연결할 수정 영역을 먼저 선택해 주세요.");
+      return { ok: false, reason: "no_selection" };
+    }
+    const applyMode = mode === "replace" ? "replace" : "append";
+    if (applyMode === "replace") {
+      const ok = await Data.askDialogConfirm(
+        `선택한 ${sel.length}개 영역의 기존 레퍼런스 연결을 그룹 '${group.name}'의 파일로 교체할까요?\n기존에 연결되어 있던 레퍼런스는 이 그룹 파일로 바뀝니다.`,
+        { title: "그룹으로 레퍼런스 교체", ok: "교체 적용", cancel: "취소" }
+      );
+      if (!ok) return { ok: false, cancelled: true, reason: "cancelled" };
+    }
+    const res = await Store.applyRefGroup(group.id, sel.map((p) => p.id), {
+      mode: applyMode,
+      groupName: group.name,
+    });
+    if (res && res.ok) {
+      const n = Array.isArray(res.applied) ? res.applied.length : 0;
+      const skipped = Array.isArray(res.skipped_missing) ? res.skipped_missing.length : 0;
+      if (n === 0) {
+        Store.toast(
+          skipped > 0
+            ? `그룹 '${group.name}'의 파일(${skipped}개)이 레퍼런스 폴더에 없어 연결하지 않았습니다.`
+            : `그룹 '${group.name}'에 적용할 실존 파일이 없습니다.`
+        );
+      } else {
+        const verb = applyMode === "replace" ? "교체 연결" : "연결";
+        const skipNote = skipped > 0 ? ` (없는 파일 ${skipped}개 건너뜀)` : "";
+        const undoRecNow = Store.state.lastGroupApplyUndo;
+        const hasUndo = !!(undoRecNow && undoRecNow.groupId === group.id);
+        const undoToken = hasUndo ? undoRecNow.token : null;
+        Store.toast(
+          `그룹 '${group.name}'을(를) ${n}개 영역에 ${verb}했습니다.${skipNote}`,
+          "ok",
+          hasUndo ? {
+            label: "되돌리기",
+            dataset: undoToken != null ? { groupUndoToken: String(undoToken) } : undefined,
+            onClick: () => { undoLastGroupApplyUi(undoToken); },
+          } : null
+        );
+      }
+      return res;
+    }
+    if (res && res.reason === "all_missing") {
+      Store.toast(res.error || `그룹 '${group.name}'의 파일이 폴더에 하나도 없어 연결을 바꾸지 않았습니다.`, "err");
+    } else if (res && res.reason === "stale") {
+      Store.toast(`${res.error || "레퍼런스가 다른 창에서 바뀌었습니다."} — 최신 상태로 갱신했으니 다시 눌러 주세요.`, "err");
+    } else if (res && !res.cancelled) {
+      Store.toast(`그룹 적용 실패: ${res.error || "요청 실패"}`, "err");
+    }
+    return res;
+  }
+
+  async function undoLastGroupApplyUi(expectedToken = null) {
+    if (!Api.can("v2_smart_refs")) return { ok: false, unsupported: true };
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 레퍼런스 작업이 끝난 뒤 되돌리기를 시도해 주세요.");
+      return { ok: false, reason: "busy" };
+    }
+    const res = await Store.undoLastGroupApply(expectedToken !== null && expectedToken !== undefined ? { expectedToken } : {});
+    if (res && res.ok) {
+      const restoredN = Array.isArray(res.restored) ? res.restored.length : 0;
+      const skippedN = Array.isArray(res.skipped) ? res.skipped.length : 0;
+      const parts = [`그룹 적용을 되돌렸습니다 (${restoredN}개 영역 복원`];
+      if (skippedN > 0) parts.push(` · 없어진 영역 ${skippedN}개 건너뜀`);
+      if (res.chunked) parts.push(" · 영역별 분할 복원");
+      parts.push(").");
+      Store.toast(parts.join(""), "ok");
+    } else if (res && res.staleToken) {
+      Store.toast(res.error || "이후 다른 그룹 적용이 있어 이전 알림의 되돌리기가 만료되었습니다.");
+    } else if (res && res.cancelled) {
+      Store.toast("그룹 적용 되돌리기를 취소했습니다.");
+    } else if (res && res.partialWrite) {
+      Store.toast(
+        `일부 영역(${(res.partialRestored || []).length}개)만 복원 후 중단되었습니다 — 남은 ${res.remainingCount || 0}개 영역만 다시 되돌릴 수 있습니다.`,
+        "err"
+      );
+    } else if (res) {
+      Store.toast(`되돌리기 실패: ${res.error || "요청 실패"}`, "err");
+    }
+    return res;
+  }
+
+  async function deleteGroupUi(groupOrId) {
+    if (!Api.can("v2_smart_refs")) return { ok: false, unsupported: true };
+    if (isRefWriteLocked()) {
+      Store.toast("진행 중인 레퍼런스 작업이 끝난 뒤 다시 시도해 주세요.");
+      return { ok: false, reason: "busy" };
+    }
+    const groups = Store.getRefGroups();
+    const group = (groupOrId && typeof groupOrId === "object")
+      ? groupOrId
+      : groups.find((g) => g.id === groupOrId) || null;
+    if (!group || !group.id) {
+      Store.toast("삭제할 그룹을 찾을 수 없습니다.", "err");
+      return { ok: false, reason: "not_found" };
+    }
+    const ok = await Data.askDialogConfirm(
+      `그룹 '${group.name}'을(를) 삭제할까요?\n그룹 기록만 지워지며 보관함 파일과 영역의 레퍼런스 연결은 그대로 유지됩니다.`,
+      { title: "그룹 삭제", ok: "삭제", cancel: "취소", danger: true }
+    );
+    if (!ok) return { ok: false, cancelled: true, reason: "cancelled" };
+    const res = await Store.deleteRefGroup(group.id);
+    if (res && res.ok) {
+      Store.toast(`그룹 '${group.name}'을(를) 삭제했습니다.`, "ok");
+    } else if (res && res.reason === "stale") {
+      Store.toast(`${res.error || "레퍼런스가 다른 창에서 바뀌었습니다."} — 최신 상태로 갱신했으니 다시 눌러 주세요.`, "err");
+    } else if (res) {
+      Store.toast(`그룹 삭제 실패: ${res.error || "요청 실패"}`, "err");
+    }
+    return res;
   }
 
   // ── 1. 좌측 동시 도크: 수정 영역 레이어 목록 ──
@@ -861,7 +1208,8 @@ window.DPV2Inspector = (() => {
     const cntEl = $("ref-count");
     if (cntEl) cntEl.textContent = String(pool.length + sheets.length);
 
-    // Wave 1-A (D742): 플래그 ON 일 때만 좌측 역할 필터 칩 줄 노출 (1-C 그룹 탭은 1-C 단계에서 추가)
+    // Wave 1-A · 1-C (D742 · D743): 플래그 ON 일 때만 좌측 역할 필터 칩 줄 + [그룹] 탭 + [+ 그룹] 버튼 노출
+    const groups = smart && typeof Store.getRefGroups === "function" ? Store.getRefGroups() : [];
     const filterBar = $("vault-filter-bar");
     const activeFilter = smart ? (Store.state.vaultRoleFilter || "all") : "all";
     if (filterBar) {
@@ -878,6 +1226,7 @@ window.DPV2Inspector = (() => {
           { id: "design", label: `디자인 ${counts.design}`, cls: "role-design" },
           { id: "style", label: `화풍 ${counts.style}`, cls: "role-style" },
           { id: "pose_guide", label: `포즈 ${counts.pose_guide}`, cls: "role-pose" },
+          { id: "groups", label: `그룹 ${groups.length}`, cls: "role-groups" },
         ];
         for (const ch of chips) {
           filterBar.append(Data.el("button", {
@@ -890,8 +1239,69 @@ window.DPV2Inspector = (() => {
             onClick: () => Store.setVaultRoleFilter(ch.id),
           }));
         }
+        const maxGroups = Data.REF_GROUPS_MAX || 32;
+        filterBar.append(Data.el("button", {
+          type: "button",
+          id: "btn-vault-new-group",
+          className: "vf-new-group-btn",
+          disabled: roleLocked || groups.length >= maxGroups,
+          title: groups.length >= maxGroups
+            ? `그룹은 프로젝트당 최대 ${maxGroups}개까지 만들 수 있습니다.`
+            : "새 캐릭터 프리셋 그룹 만들기",
+          text: "+ 그룹",
+          onClick: () => {
+            if (window.DPV2Overlays && typeof window.DPV2Overlays.openRefGroupModal === "function") {
+              window.DPV2Overlays.openRefGroupModal(null);
+            }
+          },
+        }));
       }
     }
+
+    // Wave 1-C (D740 ③ · §14.2 5절): 최근 그룹 적용 1건 [되돌리기] 바
+    const undoBar = $("vault-group-undo-bar");
+    const undoRec = smart ? Store.state.lastGroupApplyUndo : null;
+    const showUndoBar = !!(undoRec && undoRec.root === Store.state.root && undoRec.links && Object.keys(undoRec.links).length > 0);
+    if (undoBar) {
+      undoBar.classList.toggle("hidden", !showUndoBar);
+      undoBar.innerHTML = "";
+      if (showUndoBar) {
+        undoBar.append(
+          Data.el("span", {
+            className: "vgu-text",
+            text: `그룹 '${undoRec.groupName}' ${undoRec.cropCount}개 영역에 적용됨`,
+            title: `그룹 '${undoRec.groupName}' (${undoRec.mode === "replace" ? "교체" : "추가"}) — 되돌리기로 직전 연결 복원`,
+          }),
+          Data.el("div", { className: "vgu-actions" },
+            Data.el("button", {
+              type: "button",
+              id: "btn-group-undo",
+              className: "mini-btn accent-outline",
+              disabled: roleLocked,
+              text: "되돌리기",
+              onClick: () => undoLastGroupApplyUi(),
+            }),
+            Data.el("button", {
+              type: "button",
+              id: "btn-group-undo-dismiss",
+              className: "vgu-close-btn",
+              title: "되돌리기 알림 닫기",
+              text: "×",
+              onClick: () => Store.clearLastGroupApplyUndo(),
+            }),
+          ),
+        );
+      }
+    }
+
+    const isGroupsView = smart && activeFilter === "groups";
+    grid.classList.toggle("is-groups-mode", isGroupsView);
+    if (isGroupsView) {
+      closeRefRolePopover();
+      renderRefGroupsVault(grid, groups, roleLocked);
+      return;
+    }
+    closeGroupApplyPopover();
 
     const filteredPool = activeFilter === "all"
       ? pool
@@ -994,6 +1404,164 @@ window.DPV2Inspector = (() => {
         Data.el("span", { className: "ref-card-type", text: "원화 시트" }),
         Data.el("div", { className: "ref-card-img" }, previewUrl ? Data.el("img", { src: previewUrl, alt: shLabel }) : null),
         Data.el("div", { className: "ref-card-label", text: shLabel }),
+      );
+      grid.append(card);
+    }
+  }
+
+  // Wave 1-C (D743 · #C100): 좌측 보관함 [그룹] 탭 카드 리스트 렌더링
+  function renderRefGroupsVault(grid, groups, roleLocked) {
+    grid.innerHTML = "";
+    if (groupApplyPopoverAnchor && !document.body.contains(groupApplyPopoverAnchor)) {
+      closeGroupApplyPopover();
+    }
+    const allFiles = typeof Store.getAllRefFiles === "function" ? Store.getAllRefFiles() : [];
+    const fileByName = new Map();
+    for (const f of allFiles) {
+      if (f && f.name) fileByName.set(f.name, f);
+    }
+    const selPatches = Store.selectedPatches();
+    const selCount = selPatches.length;
+
+    if (!groups.length) {
+      grid.append(Data.el("div", { className: "vault-empty rg-vault-empty" },
+        Data.el("p", { text: "등록된 캐릭터 프리셋 그룹이 없습니다." }),
+        Data.el("small", { text: "자주 함께 쓰는 레퍼런스 시트를 묶어 여러 영역에 한 번에 연결하세요." }),
+        Data.el("button", {
+          type: "button",
+          className: "mini-btn accent-outline",
+          id: "btn-vault-empty-new-group",
+          disabled: roleLocked,
+          text: "+ 첫 그룹 만들기",
+          onClick: () => {
+            if (window.DPV2Overlays && typeof window.DPV2Overlays.openRefGroupModal === "function") {
+              window.DPV2Overlays.openRefGroupModal(null);
+            }
+          },
+        }),
+      ));
+      return;
+    }
+
+    for (const g of groups) {
+      const files = Array.isArray(g.files) ? g.files : [];
+      const missing = Array.isArray(g.missing) ? g.missing : [];
+      const missingSet = new Set(missing);
+      const previewFiles = files.slice(0, 4);
+      const overflowCount = Math.max(0, files.length - 4);
+      const subjectKo = typeof g.subject_ko === "string" ? g.subject_ko.trim() : "";
+
+      const thumbRow = Data.el("div", { className: "rg-thumbs" });
+      if (!files.length) {
+        thumbRow.append(Data.el("div", { className: "rg-thumbs-empty", text: "포함된 레퍼런스가 없습니다 — [편집]에서 추가하세요" }));
+      } else {
+        for (const fname of previewFiles) {
+          const isMiss = missingSet.has(fname) || !fileByName.has(fname);
+          const isMain = g.main === fname;
+          const row = fileByName.get(fname);
+          const thumbUrl = (!isMiss && row && row.thumb_url) ? Api.apiUrl(row.thumb_url) : "";
+          thumbRow.append(Data.el("div", {
+            className: "rg-thumb" + (isMain ? " is-main" : "") + (isMiss ? " is-missing" : ""),
+            title: isMiss ? `${fname} (폴더에 없음)` : (isMain ? `${fname} (대표 ★)` : fname),
+          },
+            thumbUrl
+              ? Data.el("img", { src: thumbUrl, alt: fname })
+              : Data.el("span", { className: "rg-thumb-miss-txt", text: isMiss ? "없음" : "?" }),
+            isMain ? Data.el("span", { className: "rg-thumb-star", text: "★" }) : null,
+          ));
+        }
+        if (overflowCount > 0) {
+          thumbRow.append(Data.el("div", {
+            className: "rg-thumb rg-thumb-more",
+            title: `외 ${overflowCount}장 더 있음`,
+            text: `+${overflowCount}`,
+          }));
+        }
+      }
+
+      const applyLabel = selCount > 1
+        ? `선택 ${selCount}개에 연결`
+        : (selCount === 1 ? "선택 영역에 연결" : "영역 선택 후 연결");
+
+      const card = Data.el("div", {
+        className: "ref-group-card" + (missing.length ? " has-missing" : ""),
+        dataset: { groupId: g.id },
+        style: g.color ? `--group-color:${g.color}` : undefined,
+      },
+        Data.el("div", { className: "rg-card-head" },
+          Data.el("div", { className: "rg-card-title-wrap" },
+            g.color ? Data.el("span", { className: "rg-color-bullet", style: `background:${g.color}` }) : null,
+            Data.el("strong", { className: "rg-card-name", text: g.name, title: g.name }),
+            Data.el("span", { className: "rg-count-pill", text: files.length ? `${files.length}장` : "빈 그룹" }),
+            missing.length
+              ? Data.el("span", {
+                  className: "rg-missing-badge",
+                  title: `레퍼런스 폴더에서 찾을 수 없는 파일: ${missing.join(", ")}`,
+                  text: `없음 ${missing.length}`,
+                })
+              : null,
+          ),
+          Data.el("div", { className: "rg-card-head-btns" },
+            Data.el("button", {
+              type: "button",
+              className: "rg-icon-btn",
+              title: "그룹 편집",
+              disabled: roleLocked,
+              dataset: { groupEdit: g.id },
+              text: "편집",
+              onClick: (e) => {
+                e.stopPropagation();
+                if (window.DPV2Overlays && typeof window.DPV2Overlays.openRefGroupModal === "function") {
+                  window.DPV2Overlays.openRefGroupModal(g);
+                }
+              },
+            }),
+            Data.el("button", {
+              type: "button",
+              className: "rg-icon-btn danger",
+              title: "그룹 삭제",
+              disabled: roleLocked,
+              dataset: { groupDelete: g.id },
+              text: "삭제",
+              onClick: (e) => {
+                e.stopPropagation();
+                deleteGroupUi(g);
+              },
+            }),
+          ),
+        ),
+        subjectKo
+          ? Data.el("div", { className: "rg-card-subject", text: `대상: ${subjectKo}`, title: subjectKo })
+          : null,
+        thumbRow,
+        Data.el("div", { className: "rg-card-actions" },
+          Data.el("button", {
+            type: "button",
+            className: "rg-apply-btn",
+            disabled: roleLocked || selCount === 0,
+            dataset: { groupApply: g.id },
+            title: selCount === 0
+              ? "먼저 수정 영역을 1개 이상 선택해 주세요."
+              : `그룹 '${g.name}'의 레퍼런스를 선택한 ${selCount}개 영역에 추가 연결합니다 (append)`,
+            text: applyLabel,
+            onClick: (e) => {
+              e.stopPropagation();
+              applyGroupToSelectedUi(g, "append");
+            },
+          }),
+          Data.el("button", {
+            type: "button",
+            className: "rg-apply-menu-btn",
+            disabled: roleLocked || selCount === 0,
+            dataset: { groupApplyMenu: g.id },
+            title: "추가 연결 / 기존 연결 교체 선택",
+            text: "▾",
+            onClick: (e) => {
+              e.stopPropagation();
+              openGroupApplyPopover(e.currentTarget, g);
+            },
+          }),
+        ),
       );
       grid.append(card);
     }
@@ -1175,6 +1743,29 @@ window.DPV2Inspector = (() => {
     return res || { ok: false, error: "계획 조회 실패" };
   }
 
+  // BL-55 ② 화면 보강: 실패 카드가 그린 실패 ID 집합과 계획의 retry_crops[].id 가 달라졌을 때 안내 토스트 표시
+  function checkRetryCropsMismatch(shownIds, retryCrops, opts = {}) {
+    if (!Array.isArray(retryCrops) || !retryCrops.length) return false;
+    const shownSet = new Set((shownIds || []).filter((x) => typeof x === "string" && x.trim()));
+    const planIds = new Set(retryCrops.map((r) => (r && typeof r.id === "string" ? r.id.trim() : "")).filter(Boolean));
+    if (!planIds.size) return false;
+    const diff = shownSet.size !== planIds.size || [...shownSet].some((id) => !planIds.has(id));
+    if (!diff) {
+      if (opts.dedup) lastRetryMismatchSig = "";
+      return false;
+    }
+    const sig = `${[...shownSet].sort().join(",")}!=${[...planIds].sort().join(",")}`;
+    if (opts.dedup && lastRetryMismatchSig === sig) return true;
+    if (opts.dedup) lastRetryMismatchSig = sig;
+    const names = retryCrops.map((r) => (r && r.name) || (r && r.id) || "").filter(Boolean).slice(0, 4).join(", ");
+    Store.toast(
+      names
+        ? `재시도 대상 영역이 화면 표시와 달라졌습니다(${names}) — 승인 상자의 '재시도 영역'을 확인해 주세요.`
+        : "재시도 대상 영역이 화면 표시와 달라졌습니다 — 승인 상자의 '재시도 영역'을 확인해 주세요."
+    );
+    return true;
+  }
+
   function renderRunFailureCard(selList) {
     const card = $("run-failure-card");
     if (!card) return;
@@ -1183,6 +1774,12 @@ window.DPV2Inspector = (() => {
     const failedEntries = patches
       .map((p) => ({ patch: p, failures: sortFailuresNewestFirst(Array.isArray(p.failures) ? p.failures : []) }))
       .filter((entry) => entry.failures.length > 0);
+    lastRenderedFailureIds = failedEntries.map((entry) => entry.patch.id);
+    if (Store.state.plan && Store.state.plan.run && Array.isArray(Store.state.plan.run.retry_crops)) {
+      checkRetryCropsMismatch(lastRenderedFailureIds, Store.state.plan.run.retry_crops, { dedup: true });
+    } else {
+      lastRetryMismatchSig = "";
+    }
 
     // 실패가 사라진 영역의 펼침 상태만 정리(폴링·타 영역 진행 갱신 중에는 유지 — Codex #7)
     for (const k of [...expandedFailureMoreKeys]) {
@@ -2504,6 +3101,8 @@ window.DPV2Inspector = (() => {
         instEl.placeholder = curPurp.placeholder;
         instEl.disabled = specLocked;
       }
+      // Wave 1-C (D740 ②): 연결된 파일이 속한 그룹의 subject_ko 1클릭 삽입 칩
+      renderSubjectChipBar(patch, isMulti, specLocked);
       const saveSpecBtn = $("btn-save-spec");
       if (saveSpecBtn) saveSpecBtn.disabled = specLocked;
       const presetsBtn = $("btn-prompt-presets");
@@ -4304,6 +4903,79 @@ window.DPV2Inspector = (() => {
     if (el) el.focus();
   }
 
+  // Wave 1-C (D740 ② · #C100 · Codex #A14-2): 우측 「지시 · 모델」 탭 subject_ko 1클릭 삽입 칩
+  // 기존 반영 영역의 최초 GET /spec 완료 전에 빈 칸에 삽입해 서버 지시문을 덮어쓰는 일을 차단한다.
+  function isSubjectInsertSpecPending(patch) {
+    if (!patch || !patch.meta || !Api.can("v2_spec_edit")) return false;
+    if (patch.meta.needsApplyForSpec) return false;
+    if (patch.meta.specLoaded) return false;
+    if (patch.meta.dirtySpec || (patch.meta.dirtyFields && patch.meta.dirtyFields.instruction)) return false;
+    if (typeof patch.meta.lastSpecSeen === "string" && patch.meta.lastSpecSeen) return false;
+    return true;
+  }
+
+  async function insertSubjectIntoInstruction(patch, subjectKo) {
+    if (!patch || !patch.meta || !subjectKo) return;
+    if (Store.state.runFlowBusy || Store.state.assistBusy) return;
+    const text = String(subjectKo).trim();
+    if (!text) return;
+    if (isSubjectInsertSpecPending(patch)) {
+      const reqRoot = Store.state.root;
+      const loaded = await Store.loadSpec(patch.id, false);
+      if (Store.state.root !== reqRoot || Store.state.primaryId !== patch.id) return;
+      if (!loaded && !patch.meta.specLoaded && !patch.meta.needsApplyForSpec) {
+        Store.toast("기존 지시문을 아직 불러오지 못했습니다 — 잠시 후 다시 눌러 주세요.", "err");
+        return;
+      }
+    }
+    const el = $("inp-instruction");
+    const cur = (el && document.activeElement === el)
+      ? el.value
+      : (patch.meta.user_instruction_ko || "");
+    const sep = cur && !/[\s\n]$/.test(cur) ? " " : "";
+    const next = `${cur}${sep}${text}`;
+    patch.meta.user_instruction_ko = next;
+    Store.markFieldDirty(patch.meta, "instruction");
+    if (el) el.value = next;
+    Store.emit("selection");
+    if (el && typeof el.focus === "function") el.focus();
+  }
+
+  function renderSubjectChipBar(patch, isMulti, specLocked) {
+    const bar = $("subject-chip-bar");
+    if (!bar) return;
+    const smart = Api.can("v2_smart_refs");
+    if (!smart || isMulti || !patch) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    const hits = typeof Store.findGroupsForPatch === "function" ? Store.findGroupsForPatch(patch) : [];
+    if (!hits.length) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    const specPending = isSubjectInsertSpecPending(patch);
+    bar.classList.remove("hidden");
+    bar.innerHTML = "";
+    for (const item of hits) {
+      bar.append(Data.el("button", {
+        type: "button",
+        className: "subject-insert-chip",
+        disabled: !!(specLocked || specPending),
+        dataset: { subjectGroupId: item.groupId, subjectKo: item.subject_ko },
+        title: specPending
+          ? "기존 지시문을 불러오는 중입니다 — 완료되면 삽입할 수 있습니다."
+          : `그룹 '${item.groupName}'의 대상 설명을 지시문 끝에 삽입합니다 (저장은 [저장] 또는 생성 시 자동)`,
+        onClick: () => insertSubjectIntoInstruction(patch, item.subject_ko),
+      },
+        item.color ? Data.el("span", { className: "subject-chip-dot", style: `background:${item.color}` }) : null,
+        Data.el("span", { className: "subject-chip-text", text: `대상 삽입: "${item.subject_ko}"` }),
+      ));
+    }
+  }
+
   // ── 6. AI 스마트 프롬프트 작성 (계약 §3.4 · 최대 8패치 직렬 · 확인 창 없이 즉시 호출 D521 · 429/5xx/timeout/401/전송오류 즉시 중단 D520) ──
   async function runAssistForPatches(patches, force = true, opts = {}) {
     // #C08-1① · R2-4 · #C43-9 · #C46-1 · BL-60 ①: 이미 작성이 진행 중이거나 합성 적용·모델/기본 설정 저장·화풍 추출/저장 중이면 재진입/옛 조건 작성을 막는다
@@ -5018,6 +5690,8 @@ window.DPV2Inspector = (() => {
       Store.toast("다시 보낼 실패 영역을 먼저 선택해 주세요.");
       return { ok: false, reason: "no_selection" };
     }
+    // Codex #A14-6: 클릭 당시 실패 카드가 실제로 그리고 있던 실패 ID 집합을 고정한다
+    const shownIdsAtClick = lastRenderedFailureIds.length ? lastRenderedFailureIds.slice() : initialIds.slice();
 
     Store.state.runFlowBusy = true;
     Store.emit("selection");
@@ -5132,6 +5806,22 @@ window.DPV2Inspector = (() => {
       }
 
       const only = validTargets.map((p) => p.id).join(",");
+      // BL-55 ② · Codex #A14-6: 클릭 당시 카드 ID 와 최신 대상이 이미 달라졌으면 즉시 안내하고,
+      // 같더라도 실제 retry=failed&only=... 계획의 run.retry_crops 와 대조해 재시도 전용 차이를 안내한다
+      const shownSet = new Set(shownIdsAtClick);
+      const nextSet = new Set(validTargets.map((p) => p.id));
+      const targetsChanged = shownSet.size !== nextSet.size || [...shownSet].some((id) => !nextSet.has(id));
+      if (targetsChanged) {
+        Store.toast("재시도 대상 영역이 화면 표시와 달라졌습니다 — 승인 상자의 '재시도 영역'을 확인해 주세요.");
+      } else if (typeof Api.getPlan === "function") {
+        try {
+          const retryPlan = await Api.getPlan(Store.state.root, only, false, "failed");
+          const rc = (retryPlan && retryPlan.run && Array.isArray(retryPlan.run.retry_crops))
+            ? retryPlan.run.retry_crops
+            : null;
+          if (rc) checkRetryCropsMismatch(shownIdsAtClick, rc);
+        } catch (_) { /* 승인 상자가 최종 계획을 다시 확인하므로 조회 실패 시 무시 */ }
+      }
       const res = await Api.submitStage("run", { root: Store.state.root, only, retry: "failed" });
       if (res && res.pendingIntegration) {
         Store.toast(res.message, "accent");
@@ -6585,16 +7275,28 @@ window.DPV2Inspector = (() => {
           && !e.target.closest(".ref-role-pill-btn") && !e.target.closest(".inline-role-btn")) {
         closeRefRolePopover();
       }
+      const gpop = $("ref-group-apply-popover");
+      if (gpop && !gpop.classList.contains("hidden") && !gpop.contains(e.target)
+          && !e.target.closest(".rg-apply-menu-btn")) {
+        closeGroupApplyPopover();
+      }
     });
-    window.addEventListener("resize", () => closeRefRolePopover());
+    window.addEventListener("resize", () => {
+      closeRefRolePopover();
+      closeGroupApplyPopover();
+    });
     document.addEventListener("scroll", (e) => {
       const rpop = $("ref-role-popover");
-      if (!rpop || rpop.classList.contains("hidden")) return;
-      if (Date.now() - refRolePopoverOpenedAt < 300) return;
-      if (rpop.contains(e.target)) return;
-      // 앵커 버튼을 감싸고 있는 스크롤 컨테이너가 움직일 때만 닫는다(다른 영역 스크롤·팝오버 내부 무시)
-      if (refRolePopoverAnchor && e.target && typeof e.target.contains === "function" && e.target.contains(refRolePopoverAnchor)) {
+      if (rpop && !rpop.classList.contains("hidden") && Date.now() - refRolePopoverOpenedAt >= 300
+          && !rpop.contains(e.target)
+          && refRolePopoverAnchor && e.target && typeof e.target.contains === "function" && e.target.contains(refRolePopoverAnchor)) {
         closeRefRolePopover();
+      }
+      const gpop = $("ref-group-apply-popover");
+      if (gpop && !gpop.classList.contains("hidden") && Date.now() - groupApplyPopoverOpenedAt >= 300
+          && !gpop.contains(e.target)
+          && groupApplyPopoverAnchor && e.target && typeof e.target.contains === "function" && e.target.contains(groupApplyPopoverAnchor)) {
+        closeGroupApplyPopover();
       }
     }, true);
 
@@ -6669,6 +7371,8 @@ window.DPV2Inspector = (() => {
     openModelPopover,
     openRefRolePopover,
     closeRefRolePopover,
+    openGroupApplyPopover,
+    closeGroupApplyPopover,
     changeRefRole,
     toggleSendAllForPatches,
     triggerExtractProjectStyle,
@@ -6679,6 +7383,14 @@ window.DPV2Inspector = (() => {
     setMainRefForPatch,
     linkRefToPatches,
     unlinkRefFromPatch,
+    holdLinkedRefForPatch,
+    holdPoolFileUi,
+    deletePoolFileUi,
+    applyGroupToSelectedUi,
+    undoLastGroupApplyUi,
+    deleteGroupUi,
+    insertSubjectIntoInstruction,
+    checkRetryCropsMismatch,
     runAssistForSelection,
     runSelectedGeneration,
     retryFailedForPatches,

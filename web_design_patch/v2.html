@@ -178,6 +178,7 @@
             </div>
           </div>
           <div class="vault-filter-bar hidden" id="vault-filter-bar" role="tablist" aria-label="레퍼런스 역할 필터"></div>
+          <div class="vault-group-undo-bar hidden" id="vault-group-undo-bar" role="status" aria-live="polite"></div>
           <div class="ref-vault-grid" id="ref-vault-grid"></div>
         </section>
       </aside>
@@ -432,6 +433,8 @@
                 <div class="patch-style-row hidden" id="patch-style-row"></div>
                 <div class="mention-bar" id="mention-bar"></div>
                 <textarea class="prompt-textarea" id="inp-instruction" rows="3" placeholder="수정할 내용을 한국어로 자연스럽게 적어주세요"></textarea>
+                <!-- Wave 1-C (D740 ②): 연결된 파일이 속한 그룹의 subject_ko 1클릭 삽입 칩 (caps.v2_smart_refs === true 일 때만 노출) -->
+                <div class="subject-chip-bar hidden" id="subject-chip-bar" role="region" aria-label="그룹 대상 삽입"></div>
                 <div class="prompt-actions-row">
                   <button type="button" class="btn-ai-draft" id="btn-ai-draft" title="한국어 지시를 저장하고 Forge AI가 모델별 영문 프롬프트를 작성합니다 (경량 LLM 호출 · 최대 8패치 · 확인 상자 없음)"></button>
                   <button type="button" class="mini-btn" id="btn-prompt-presets" title="자주 쓰는 지시 프리셋 선택">프리셋 ▾</button>
@@ -910,6 +913,9 @@
 
     <!-- Wave 1-A: 레퍼런스 역할 3선택 팝오버 (디자인 · 화풍 · 포즈) -->
     <div class="ref-role-popover hidden" id="ref-role-popover" role="menu" aria-label="레퍼런스 역할 선택"></div>
+
+    <!-- Wave 1-C: 그룹 적용 모드 선택 팝오버 (추가 연결 · 연결 교체) -->
+    <div class="ref-group-apply-popover hidden" id="ref-group-apply-popover" role="menu" aria-label="그룹 적용 방식 선택"></div>
 
     <!-- 50/50 분할 레퍼런스 시트 오리기 & 4점 원근 하위 뎁스 오버레이 -->
     <div class="sheet-overlay hidden" id="sheet-overlay">

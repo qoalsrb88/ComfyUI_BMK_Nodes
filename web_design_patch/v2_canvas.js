@@ -1175,10 +1175,15 @@ window.DPV2Canvas = (() => {
       }
     }
 
-    const buf = applyMaskStackPreview(src, ms.w, ms.h, {
+    // BL-66: 슬라이더 드래그 중 대형 편집 창(예: 4096²)에서 매 프레임 결과 Float32Array 를 재할당하지 않고 캐시 버퍼를 안전 재사용한다
+    const reuseBuf = (cache && cache.buf && cache.buf.length === ms.w * ms.h
+      && cache.buf !== src && cache.buf !== ms.m && cache.buf !== ms.base && cache.buf !== ms.finalPx)
+      ? cache.buf
+      : null;
+    const buf = applyMaskStackPreviewRegion(src, ms.w, ms.h, {
       edgeEnabled: true, feather, fadeTop, fadeBottom, fadeLeft, fadeRight,
       colorEnabled: true, opacity,
-    });
+    }, null, reuseBuf).buf;
     view.maskPreviewCache = { paramSig, editSeq: curSeq, buf };
     ms._dirtyRect = null;
     ms._lastEffDirtyRect = null;

@@ -891,7 +891,7 @@ window.DPV2Overlays = (() => {
         if (cropId) {
           saveBody.crop_id = cropId;
           saveBody.role = role;
-          if (role === "aux") saveBody.desc = `cut_${Date.now().toString(36).slice(-4)}`;
+          if (role === "aux") saveBody.desc = `cut-${Date.now().toString(36).slice(-4)}`;
         } else {
           saveBody.desc = "";
         }
@@ -3779,6 +3779,560 @@ window.DPV2Overlays = (() => {
     }
   }
 
+  // ==================== Wave 1-C: 캐릭터 프리셋 그룹 생성 · 편집 모달 (D743 · #C100 · Forge sandbox 준수) ====================
+  function openRefGroupModal(groupOrNull = null, opts = {}) {
+    if (!Api.can("v2_smart_refs")) return false;
+    const orig = (groupOrNull && typeof groupOrNull === "object" && groupOrNull.id) ? groupOrNull : null;
+    const isEdit = !!orig;
+    const maxGroups = Data.REF_GROUPS_MAX || 32;
+    const maxFiles = Data.REF_GROUP_FILES_MAX || 16;
+    const maxName = Data.REF_GROUP_NAME_MAX || 48;
+    const maxSubj = Data.REF_GROUP_SUBJECT_MAX || 200;
+
+    if (!isEdit && Store.getRefGroups().length >= maxGroups) {
+      Store.toast(`그룹은 프로젝트당 최대 ${maxGroups}개까지 만들 수 있습니다.`, "err");
+      return false;
+    }
+
+    const normKey = (s) => {
+      const str = String(s || "");
+      return (typeof str.normalize === "function" ? str.normalize("NFC") : str).toLowerCase();
+    };
+    let curOrig = orig;
+    // Codex #A14-1: 편집 모달을 열 때의 refs rev 를 고정해 모달 열린 사이 다른 창이 추가한 파일을 경고 없이 덮어쓰지 않도록 409 보호
+    let modalBaseRev = (Store.state.R && typeof Store.state.R.rev === "number") ? Store.state.R.rev : null;
+    let allFiles = [];
+    const fileByExact = new Map();
+    const fileByKey = new Map();
+    const refreshAllFilesIndex = () => {
+      allFiles = typeof Store.getAllRefFiles === "function" ? Store.getAllRefFiles() : [];
+      fileByExact.clear();
+      fileByKey.clear();
+      for (const f of allFiles) {
+        if (!f || !f.name) continue;
+        fileByExact.set(f.name, f);
+        const k = normKey(f.name);
+        if (!fileByKey.has(k)) fileByKey.set(k, f);
+      }
+    };
+    refreshAllFilesIndex();
+
+    let selectedFiles = isEdit && Array.isArray(curOrig.files) ? curOrig.files.slice() : [];
+    let mainFile = isEdit && typeof curOrig.main === "string" ? curOrig.main : (selectedFiles[0] || null);
+    let selectedColor = isEdit && typeof curOrig.color === "string" && curOrig.color ? curOrig.color : null;
+    let saving = false;
+
+    const ensureValidMain = () => {
+      if (!selectedFiles.length) {
+        mainFile = null;
+      } else if (!mainFile || !selectedFiles.includes(mainFile)) {
+        mainFile = selectedFiles[0];
+      }
+    };
+    ensureValidMain();
+
+    const errBanner = Data.el("div", {
+      id: "rg-modal-error",
+      className: "rg-modal-error hidden",
+      role: "alert",
+    });
+    const setModalError = (msg, reloadAction = false) => {
+      const text = String(msg || "").trim();
+      errBanner.innerHTML = "";
+      errBanner.textContent = text;
+      if (text && reloadAction && isEdit) {
+        errBanner.append(Data.el("button", {
+          type: "button",
+          id: "btn-rg-reload-latest",
+          className: "text-link-btn",
+          style: "margin-left:8px",
+          text: "최신 서버 상태 불러오기",
+          onClick: () => {
+            refreshAllFilesIndex();
+            modalBaseRev = (Store.state.R && typeof Store.state.R.rev === "number") ? Store.state.R.rev : null;
+            const fresh = Store.getRefGroups().find((g) => g.id === curOrig.id) || null;
+            if (!fresh) {
+              setModalError("이 그룹이 다른 창에서 삭제되었습니다 — 창을 닫아 주세요.");
+              return;
+            }
+            curOrig = fresh;
+            nameInput.value = curOrig.name || "";
+            subjInput.value = curOrig.subject_ko || "";
+            selectedFiles = Array.isArray(curOrig.files) ? curOrig.files.slice() : [];
+            mainFile = typeof curOrig.main === "string" ? curOrig.main : (selectedFiles[0] || null);
+            selectedColor = (typeof curOrig.color === "string" && curOrig.color) ? curOrig.color : null;
+            syncNameCount();
+            syncSubjCount();
+            renderColorRow();
+            renderMemberAndPicker();
+            setModalError("");
+            Store.toast("최신 서버 그룹 상태로 갱신했습니다 — 확인 후 다시 저장해 주세요.");
+          },
+        }));
+      }
+      errBanner.classList.toggle("hidden", !text);
+    };
+
+    const nameCountEl = Data.el("span", { className: "rg-char-count", id: "rg-name-count" });
+    const nameInput = Data.el("input", {
+      type: "text",
+      id: "rg-inp-name",
+      className: "rg-text-input",
+      maxlength: maxName,
+      placeholder: "예: 1_주인공, 2_서브캐릭터, 공통_소품",
+      autocomplete: "off",
+    });
+    nameInput.value = isEdit ? (orig.name || "") : "";
+    const syncNameCount = () => {
+      const len = String(nameInput.value || "").trim().length;
+      nameCountEl.textContent = `${len}/${maxName}`;
+      nameCountEl.classList.toggle("over", len > maxName);
+    };
+    syncNameCount();
+
+    const subjCountEl = Data.el("span", { className: "rg-char-count", id: "rg-subj-count" });
+    const subjInput = Data.el("input", {
+      type: "text",
+      id: "rg-inp-subject-ko",
+      className: "rg-text-input",
+      maxlength: maxSubj,
+      placeholder: "예: 중앙 앞쪽 시운 (지시문 아래 1클릭 [대상 삽입] 칩으로 표시)",
+      autocomplete: "off",
+    });
+    subjInput.value = isEdit ? (orig.subject_ko || "") : "";
+    const syncSubjCount = () => {
+      const len = String(subjInput.value || "").trim().length;
+      subjCountEl.textContent = `${len}/${maxSubj}`;
+      subjCountEl.classList.toggle("over", len > maxSubj);
+    };
+    syncSubjCount();
+
+    // 선택적 그룹 색상 스와치
+    const colorRow = Data.el("div", { className: "rg-color-row", id: "rg-color-row" });
+    const renderColorRow = () => {
+      colorRow.innerHTML = "";
+      colorRow.append(Data.el("button", {
+        type: "button",
+        className: "rg-color-swatch none" + (!selectedColor ? " on" : ""),
+        title: "색상 없음",
+        disabled: saving,
+        dataset: { groupColor: "" },
+        text: "없음",
+        onClick: () => {
+          selectedColor = null;
+          renderColorRow();
+        },
+      }));
+      for (const c of (Data.REF_GROUP_COLORS || [])) {
+        const isOn = selectedColor && selectedColor.toLowerCase() === c.hex.toLowerCase();
+        colorRow.append(Data.el("button", {
+          type: "button",
+          className: "rg-color-swatch" + (isOn ? " on" : ""),
+          title: c.name,
+          disabled: saving,
+          dataset: { groupColor: c.hex },
+          style: `--swatch-hex:${c.hex}`,
+          onClick: () => {
+            selectedColor = c.hex;
+            renderColorRow();
+          },
+        }, Data.el("span", { className: "rg-color-dot" })));
+      }
+    };
+
+    const selectedCountEl = Data.el("span", { className: "rg-char-count", id: "rg-files-count" });
+    const selectedListEl = Data.el("div", { className: "rg-selected-list", id: "rg-selected-list" });
+    const pickerListEl = Data.el("div", { className: "rg-file-picker", id: "rg-file-picker" });
+
+    const renderSelectedList = () => {
+      ensureValidMain();
+      selectedCountEl.textContent = `${selectedFiles.length}/${maxFiles}장`;
+      selectedCountEl.classList.toggle("over", selectedFiles.length > maxFiles);
+      selectedListEl.innerHTML = "";
+      if (!selectedFiles.length) {
+        selectedListEl.append(Data.el("div", {
+          className: "rg-selected-empty",
+          text: "포함된 레퍼런스가 없습니다. 아래 보관함에서 파일을 선택하거나 빈 그룹으로 먼저 저장할 수 있습니다.",
+        }));
+        return;
+      }
+      selectedFiles.forEach((fname, idx) => {
+        const exactRow = fileByExact.get(fname) || null;
+        const altRow = !exactRow ? (fileByKey.get(normKey(fname)) || null) : null;
+        const isMissing = !exactRow;
+        const isMain = mainFile === fname;
+        const thumbUrl = exactRow && exactRow.thumb_url ? Api.apiUrl(exactRow.thumb_url) : "";
+        const roleMeta = exactRow ? Data.refRoleInfo(exactRow.ref_role) : null;
+        const row = Data.el("div", {
+          className: "rg-member-row" + (isMain ? " is-main" : "") + (isMissing ? " is-missing" : ""),
+          dataset: { groupMember: fname },
+        },
+          Data.el("div", { className: "rg-member-thumb" },
+            thumbUrl
+              ? Data.el("img", { src: thumbUrl, alt: fname })
+              : Data.el("span", { className: "rg-member-missing-ico", text: isMissing ? "!" : "?" })
+          ),
+          Data.el("div", { className: "rg-member-info" },
+            Data.el("div", { className: "rg-member-name-row" },
+              Data.el("strong", { className: "rg-member-name", text: fname, title: fname }),
+              isMissing ? Data.el("span", { className: "rg-missing-pill", text: "폴더에 없음" }) : null,
+              roleMeta && roleMeta.id !== "design"
+                ? Data.el("span", { className: `rg-role-tag ${roleMeta.badgeClass}`, text: roleMeta.short })
+                : null,
+            ),
+            altRow ? Data.el("div", { className: "rg-member-nfc-hint" },
+              Data.el("span", { text: `이름 꼴이 바뀐 실존 파일 발견: ${altRow.name}` }),
+              Data.el("button", {
+                type: "button",
+                className: "text-link-btn",
+                disabled: saving,
+                text: "현 파일로 교체",
+                onClick: () => {
+                  const wasMain = mainFile === fname;
+                  selectedFiles[idx] = altRow.name;
+                  if (wasMain) mainFile = altRow.name;
+                  renderMemberAndPicker();
+                },
+              }),
+            ) : null,
+          ),
+          Data.el("div", { className: "rg-member-ctrls" },
+            Data.el("button", {
+              type: "button",
+              className: "rg-ctrl-btn star" + (isMain ? " on" : ""),
+              title: isMain ? "대표 레퍼런스 ★" : "대표 레퍼런스 ★로 지정",
+              disabled: saving,
+              dataset: { memberMain: fname },
+              text: isMain ? "★" : "☆",
+              onClick: () => {
+                mainFile = fname;
+                renderSelectedList();
+              },
+            }),
+            Data.el("button", {
+              type: "button",
+              className: "rg-ctrl-btn",
+              title: "위로 이동",
+              disabled: saving || idx === 0,
+              dataset: { memberUp: fname },
+              text: "↑",
+              onClick: () => {
+                if (idx <= 0) return;
+                const tmp = selectedFiles[idx - 1];
+                selectedFiles[idx - 1] = selectedFiles[idx];
+                selectedFiles[idx] = tmp;
+                renderSelectedList();
+              },
+            }),
+            Data.el("button", {
+              type: "button",
+              className: "rg-ctrl-btn",
+              title: "아래로 이동",
+              disabled: saving || idx === selectedFiles.length - 1,
+              dataset: { memberDown: fname },
+              text: "↓",
+              onClick: () => {
+                if (idx >= selectedFiles.length - 1) return;
+                const tmp = selectedFiles[idx + 1];
+                selectedFiles[idx + 1] = selectedFiles[idx];
+                selectedFiles[idx] = tmp;
+                renderSelectedList();
+              },
+            }),
+            Data.el("button", {
+              type: "button",
+              className: "rg-ctrl-btn danger",
+              title: "그룹에서 제거",
+              disabled: saving,
+              dataset: { memberRemove: fname },
+              text: "×",
+              onClick: () => {
+                selectedFiles.splice(idx, 1);
+                ensureValidMain();
+                renderMemberAndPicker();
+              },
+            }),
+          ),
+        );
+        selectedListEl.append(row);
+      });
+    };
+
+    const pickerEntries = [];
+    let pickerBuilt = false;
+
+    const buildPickerOnce = () => {
+      if (pickerBuilt) return;
+      pickerBuilt = true;
+      pickerListEl.innerHTML = "";
+      if (!allFiles.length) {
+        pickerListEl.append(Data.el("div", {
+          className: "rg-selected-empty",
+          text: "레퍼런스 폴더에 선택할 수 있는 이미지가 없습니다. 보관함에 레퍼런스를 먼저 추가해 주세요.",
+        }));
+        return;
+      }
+      for (const item of allFiles) {
+        const k = normKey(item.name);
+        const thumbUrl = item.thumb_url ? Api.apiUrl(item.thumb_url) : "";
+        const roleMeta = Data.refRoleInfo(item.ref_role);
+        const chk = Data.el("input", {
+          type: "checkbox",
+          dataset: { pickerFile: item.name },
+        });
+        chk.addEventListener("change", (e) => {
+          e.stopPropagation();
+          if (saving) {
+            renderPicker();
+            return;
+          }
+          const curIdx = selectedFiles.findIndex((f) => normKey(f) === k);
+          if (curIdx >= 0) {
+            selectedFiles.splice(curIdx, 1);
+          } else {
+            if (selectedFiles.length >= maxFiles) {
+              setModalError(`그룹당 레퍼런스는 최대 ${maxFiles}장까지 담을 수 있습니다.`);
+              renderPicker();
+              return;
+            }
+            selectedFiles.push(item.name);
+          }
+          setModalError("");
+          ensureValidMain();
+          renderMemberAndPicker();
+        });
+        const card = Data.el("label", {
+          className: "rg-pick-item",
+          title: item.name,
+        },
+          chk,
+          Data.el("div", { className: "rg-pick-thumb" }, thumbUrl ? Data.el("img", { src: thumbUrl, alt: item.name }) : null),
+          Data.el("div", { className: "rg-pick-meta" },
+            Data.el("span", { className: "rg-pick-name", text: item.name }),
+            Data.el("span", { className: `rg-role-tag ${roleMeta.badgeClass}`, text: roleMeta.short }),
+          ),
+        );
+        pickerEntries.push({ key: k, chk, card });
+        pickerListEl.append(card);
+      }
+    };
+
+    const renderPicker = () => {
+      buildPickerOnce();
+      if (!pickerEntries.length) return;
+      const selectedKeys = new Set(selectedFiles.map((f) => normKey(f)));
+      const atMax = selectedFiles.length >= maxFiles;
+      for (const ent of pickerEntries) {
+        const checked = selectedKeys.has(ent.key);
+        const disabled = saving || (!checked && atMax);
+        ent.chk.checked = checked;
+        ent.chk.disabled = disabled;
+        ent.card.classList.toggle("on", checked);
+        ent.card.classList.toggle("is-disabled", disabled);
+      }
+    };
+
+    const renderMemberAndPicker = () => {
+      renderSelectedList();
+      renderPicker();
+    };
+
+    const syncControlsDisabled = () => {
+      nameInput.disabled = saving;
+      subjInput.disabled = saving;
+      const mClose = $("modal-close");
+      if (mClose) mClose.disabled = saving;
+      const saveBtn = $("btn-rg-modal-save");
+      if (saveBtn) {
+        saveBtn.disabled = saving;
+        saveBtn.textContent = saving ? "저장 중…" : (isEdit ? "변경 저장" : "그룹 만들기");
+      }
+      const cancelBtn = $("btn-rg-modal-cancel");
+      if (cancelBtn) cancelBtn.disabled = saving;
+      renderColorRow();
+      renderMemberAndPicker();
+    };
+
+    const hasCtrlChars = (s) => /[\x00-\x1f\x7f\u2028\u2029]/.test(s);
+
+    const submitModal = async () => {
+      if (saving) return;
+      const cleanName = String(nameInput.value || "").trim();
+      const cleanSubj = String(subjInput.value || "").trim();
+      if (!cleanName) {
+        setModalError("그룹 이름을 입력해 주세요 (1~48자).");
+        if (typeof nameInput.focus === "function") nameInput.focus();
+        return;
+      }
+      if (cleanName.length > maxName) {
+        setModalError(`그룹 이름은 ${maxName}자 이하로 입력해 주세요.`);
+        if (typeof nameInput.focus === "function") nameInput.focus();
+        return;
+      }
+      if (hasCtrlChars(cleanName)) {
+        setModalError("그룹 이름에 줄바꿈·탭·제어 문자는 넣을 수 없습니다.");
+        return;
+      }
+      if (cleanSubj.length > maxSubj) {
+        setModalError(`대상 설명은 ${maxSubj}자 이하로 입력해 주세요.`);
+        if (typeof subjInput.focus === "function") subjInput.focus();
+        return;
+      }
+      if (hasCtrlChars(cleanSubj)) {
+        setModalError("대상 설명에 줄바꿈·탭·제어 문자는 넣을 수 없습니다.");
+        return;
+      }
+      if (selectedFiles.length > maxFiles) {
+        setModalError(`그룹당 레퍼런스는 최대 ${maxFiles}장까지 담을 수 있습니다.`);
+        return;
+      }
+      ensureValidMain();
+      setModalError("");
+
+      if (isEdit) {
+        const patch = {};
+        if (cleanName !== (curOrig.name || "")) patch.name = cleanName;
+        if (cleanSubj !== (curOrig.subject_ko || "")) patch.subject_ko = cleanSubj;
+        const origFiles = Array.isArray(curOrig.files) ? curOrig.files : [];
+        if (selectedFiles.length !== origFiles.length || selectedFiles.some((f, i) => f !== origFiles[i])) {
+          patch.files = selectedFiles.slice();
+        }
+        const origMain = typeof curOrig.main === "string" ? curOrig.main : null;
+        if (mainFile !== origMain) patch.main = mainFile;
+        const origColor = (typeof curOrig.color === "string" && curOrig.color) ? curOrig.color : null;
+        if (selectedColor !== origColor) patch.color = selectedColor;
+        if (!Object.keys(patch).length) {
+          closeModal(true);
+          Store.toast("바뀐 내용이 없습니다.");
+          return;
+        }
+        saving = true;
+        syncControlsDisabled();
+        const res = await Store.updateRefGroup(curOrig.id, patch, { expectedRev: modalBaseRev });
+        saving = false;
+        if (res && res.ok) {
+          closeModal(true);
+          Store.toast(`그룹 '${cleanName}'을(를) 저장했습니다.`, "ok");
+          if (typeof opts.onSaved === "function") opts.onSaved(res.group);
+          return;
+        }
+        syncControlsDisabled();
+        if (res && res.reason === "stale") {
+          const latestGrp = Store.getRefGroups().find((g) => g.id === curOrig.id) || null;
+          const latestNote = latestGrp
+            ? ` (서버 현재 ${latestGrp.files.length}장)`
+            : " (서버에서 그룹이 삭제됨)";
+          setModalError(
+            `${res.error || "다른 창에서 레퍼런스 또는 그룹이 바뀌었습니다."}${latestNote} — 다른 창의 변경을 덮어쓰지 않으려면 최신 상태를 불러온 뒤 다시 저장해 주세요.`,
+            true
+          );
+        } else {
+          setModalError((res && res.error) || "그룹 저장에 실패했습니다.");
+          if (res && res.reason === "dup_name" && typeof nameInput.focus === "function") nameInput.focus();
+        }
+        return;
+      }
+
+      const payload = {
+        name: cleanName,
+        subject_ko: cleanSubj,
+        files: selectedFiles.slice(),
+        main: mainFile,
+      };
+      if (selectedColor) payload.color = selectedColor;
+      saving = true;
+      syncControlsDisabled();
+      const res = await Store.createRefGroup(payload);
+      saving = false;
+      if (res && res.ok) {
+        closeModal(true);
+        Store.setVaultRoleFilter("groups");
+        Store.toast(`그룹 '${cleanName}'을(를) 만들었습니다.`, "ok");
+        if (typeof opts.onSaved === "function") opts.onSaved(res.group);
+        return;
+      }
+      syncControlsDisabled();
+      if (res && res.reason === "stale") {
+        setModalError(`${res.error || "다른 창에서 레퍼런스가 바뀌었습니다."} — 최신 목록을 다시 불러왔으니 확인 후 다시 저장해 주세요.`);
+      } else {
+        setModalError((res && res.error) || "그룹 생성에 실패했습니다.");
+        if (res && res.reason === "dup_name" && typeof nameInput.focus === "function") nameInput.focus();
+      }
+    };
+
+    nameInput.addEventListener("input", () => {
+      syncNameCount();
+      setModalError("");
+    });
+    nameInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        submitModal();
+      }
+    });
+    subjInput.addEventListener("input", () => {
+      syncSubjCount();
+      setModalError("");
+    });
+    subjInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        submitModal();
+      }
+    });
+
+    renderColorRow();
+    renderMemberAndPicker();
+
+    const bodyNodes = [
+      errBanner,
+      Data.el("div", { className: "rg-field" },
+        Data.el("div", { className: "rg-field-head" },
+          Data.el("label", { for: "rg-inp-name", text: "그룹 이름 (필수)" }),
+          nameCountEl,
+        ),
+        nameInput,
+      ),
+      Data.el("div", { className: "rg-field" },
+        Data.el("div", { className: "rg-field-head" },
+          Data.el("label", { for: "rg-inp-subject-ko", text: "대상 설명 (선택 · 지시문 1클릭 칩)" }),
+          subjCountEl,
+        ),
+        subjInput,
+      ),
+      Data.el("div", { className: "rg-field" },
+        Data.el("div", { className: "rg-field-head" },
+          Data.el("span", { text: "표지 색상 (선택)" }),
+        ),
+        colorRow,
+      ),
+      Data.el("div", { className: "rg-field" },
+        Data.el("div", { className: "rg-field-head" },
+          Data.el("span", { text: "포함된 레퍼런스 · 순서 · 대표 ★" }),
+          selectedCountEl,
+        ),
+        selectedListEl,
+      ),
+      Data.el("div", { className: "rg-field" },
+        Data.el("div", { className: "rg-field-head" },
+          Data.el("span", { text: `보관함 파일 다중 선택 (${allFiles.length}장)` }),
+          Data.el("span", { className: "rg-field-sub", text: "체크 시 그룹에 추가 · 최대 16장" }),
+        ),
+        pickerListEl,
+      ),
+    ];
+
+    return openModal({
+      title: isEdit ? `그룹 편집 — ${orig.name}` : "새 캐릭터 프리셋 그룹",
+      bodyNodes,
+      canClose: () => !saving,
+      actions: [
+        { id: "btn-rg-modal-cancel", label: "취소", cls: "btn-secondary", onClick: () => closeModal() },
+        { id: "btn-rg-modal-save", label: isEdit ? "변경 저장" : "그룹 만들기", cls: "btn-primary", onClick: () => submitModal() },
+      ],
+    });
+  }
+
   // ==================== 이벤트 바인딩 ====================
   function bindEvents() {
     // 모달 닫기 (#C36-2: PointerEvent 가 closeModal(force) 에 들어가지 않도록 래핑)
@@ -4488,6 +5042,7 @@ window.DPV2Overlays = (() => {
     restoreProject,
     openNewProjectModal,
     openForgeImportForRef,
+    openRefGroupModal,
     bindEvents,
   };
 })();

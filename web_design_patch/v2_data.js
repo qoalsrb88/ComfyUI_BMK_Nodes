@@ -202,6 +202,20 @@ window.DPV2Data = (() => {
     return REF_ROLES.find((r) => r.id === id) || REF_ROLES[0];
   }
 
+  // Wave 1-C (D737 · #C100): 캐릭터 프리셋 그룹 상한 및 선택적 색상 팔레트
+  const REF_GROUPS_MAX = 32;
+  const REF_GROUP_FILES_MAX = 16;
+  const REF_GROUP_NAME_MAX = 48;
+  const REF_GROUP_SUBJECT_MAX = 200;
+  const REF_GROUP_COLORS = [
+    { hex: "#6366f1", name: "인디고" },
+    { hex: "#ec4899", name: "핑크" },
+    { hex: "#f59e0b", name: "앰버" },
+    { hex: "#10b981", name: "에메랄드" },
+    { hex: "#06b6d4", name: "시안" },
+    { hex: "#a855f7", name: "바이올렛" },
+  ];
+
   // 공용 인라인 SVG 아이콘 팩 (외부 리소스 0개 · 다크/라이트 6종 테마 currentColor 자동 추종)
   const ICON_DEFS = {
     projects: [["rect", { x: 3, y: 3, width: 7, height: 7, rx: 1 }], ["rect", { x: 14, y: 3, width: 7, height: 7, rx: 1 }], ["rect", { x: 3, y: 14, width: 7, height: 7, rx: 1 }], ["rect", { x: 14, y: 14, width: 7, height: 7, rx: 1 }]],
@@ -274,6 +288,7 @@ window.DPV2Data = (() => {
     image: [["rect", { x: 3, y: 3, width: 18, height: 18, rx: 2 }], ["circle", { cx: 8.5, cy: 8.5, r: 1.5 }], ["polyline", { points: "21 15 16 10 5 21" }]],
     archive: [["polyline", { points: "21 8 21 21 3 21 3 8" }], ["rect", { x: 1, y: 3, width: 22, height: 5, rx: 1 }], ["line", { x1: 10, y1: 12, x2: 14, y2: 12 }]],
     edit: [["path", { d: "M12 20h9" }], ["path", { d: "M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z" }]],
+    users: [["path", { d: "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" }], ["circle", { cx: 9, cy: 7, r: 4 }], ["path", { d: "M23 21v-2a4 4 0 0 0-3-3.87" }], ["path", { d: "M16 3.13a4 4 0 0 1 0 7.75" }]],
   };
 
   function icon(name, size = 14) {
@@ -883,7 +898,7 @@ window.DPV2Data = (() => {
   }
 
   return {
-    THEMES, POINT_COLORS, LAYOUT_PRESETS, PURPOSES, SNAP_STEPS, REF_ROLES, MODEL_GUIDE, RATIO_SIZES, THINKING_LABELS, COMPLEXITY_LABELS, TARGET_ACCEPT,
+    THEMES, POINT_COLORS, LAYOUT_PRESETS, PURPOSES, SNAP_STEPS, REF_ROLES, REF_GROUPS_MAX, REF_GROUP_FILES_MAX, REF_GROUP_NAME_MAX, REF_GROUP_SUBJECT_MAX, REF_GROUP_COLORS, MODEL_GUIDE, RATIO_SIZES, THINKING_LABELS, COMPLEXITY_LABELS, TARGET_ACCEPT,
     el, svgEl, icon, appendSvgIcon, askDialogConfirm, askDialogChoice, showDialogNotice, hexMix, hexToRgba, computeAutoCropFrame,
     validateTargetFile, validateProjectName, suggestProjectName, projectDisplayName, formatRelativeTime, formatElapsed, trafficLight, buildSwitchUrl, purposeInfo, purposeColor, normalizeRefRole, refRoleInfo, modelCatalog, findModelExact, findModel, formatCandidateModelTag, formatModelSummary,
   };

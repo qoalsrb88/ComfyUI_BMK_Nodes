@@ -16,6 +16,11 @@ window.DPV2MaskPreview = (() => {
   };
 
   const gaussianKernelCache = new Map();
+  const PYRAMID_AREA_MIN = 65536; // 256×256 이하는 100% 정확 분리 가우시안, 대형 창·큰 페더는 위상 정렬 멀티스케일 가우시안(BL-66)
+  const DEFAULT_SCRATCH_MAX_LEN = 2097152; // 기본 내부 스크래치 1개 버퍼 상한(2M float = 8MB)
+  const defaultStackScratch = {};
+  const QUANT_LUT = new Float32Array(256);
+  for (let i = 0; i < 256; i++) QUANT_LUT[i] = i / 255;
 
   // ── 1. 공용 마스크 수학 (mask_rules.json 1:1 정합) ──
   function smooth(t) {
@@ -167,7 +172,9 @@ window.DPV2MaskPreview = (() => {
   }
 
   function ensureScratchF32(scratch, key, len) {
-    if (!scratch) return new Float32Array(len);
+    if (!scratch || (scratch === defaultStackScratch && len > DEFAULT_SCRATCH_MAX_LEN)) {
+      return new Float32Array(len);
+    }
     let buf = scratch[key];
     if (!buf || buf.length < len) {
       buf = new Float32Array(len);
@@ -177,7 +184,9 @@ window.DPV2MaskPreview = (() => {
   }
 
   function ensureScratchF64(scratch, key, len) {
-    if (!scratch) return new Float64Array(len);
+    if (!scratch || (scratch === defaultStackScratch && len > DEFAULT_SCRATCH_MAX_LEN)) {
+      return new Float64Array(len);
+    }
     let buf = scratch[key];
     if (!buf || buf.length < len) {
       buf = new Float64Array(len);
@@ -186,8 +195,28 @@ window.DPV2MaskPreview = (() => {
     return buf;
   }
 
+  function ensureScratchI32(scratch, key, len) {
+    if (!scratch || (scratch === defaultStackScratch && len > DEFAULT_SCRATCH_MAX_LEN)) {
+      return new Int32Array(len);
+    }
+    let buf = scratch[key];
+    if (!buf || buf.length < len) {
+      buf = new Int32Array(len);
+      scratch[key] = buf;
+    }
+    return buf;
+  }
+
+  function chooseBlurScale(w, h, sigma) {
+    if (w * h <= PYRAMID_AREA_MIN || sigma < 2.5) return 1;
+    let s = sigma >= 16 ? 8 : (sigma >= 8 ? 4 : 2);
+    while (s > 1 && (Math.ceil(w / s) < 16 || Math.ceil(h / s) < 16)) s >>= 1;
+    return s;
+  }
+
   // 순서: 4면 smoothstep 페이드 → ceil(3σ) 분리 가우시안 BORDER_REPLICATE → 불투명도 → 8비트 양자화
   // dirtyRect(win 로컬 [x0,y0,x1,y1]) 지정 시 ROI ± ceil(3σ)만 계산해 dst 에 기록 (원본 src 절대 불변).
+  // BL-66: (1) 페더=0 시 inBuf 없는 1-pass 직결, (2) 대형 창(>256²)·페더≥2.5 시 위상 정렬 박스 다운샘플 → 분산 보정 분리 가우시안 → 2단 바이리니어 업샘플.
   function applyMaskStackPreviewRegion(src, w, h, params = {}, dirtyRect = null, dst = null, scratch = null) {
     const n = w * h;
     const out = (dst && dst.length === n) ? dst : new Float32Array(n);
@@ -202,8 +231,8 @@ window.DPV2MaskPreview = (() => {
     const opOn = params.colorEnabled !== false;
     const opacity = opOn ? Math.max(0, Math.min(100, Math.round(params.opacity ?? 100))) : 100;
     const opScale = opacity / 100;
-    const gauss = sigma > 0 ? getGaussianKernel(sigma) : null;
-    const blurR = gauss ? gauss.r : 0;
+    const op255 = opScale * 255;
+    const blurR = sigma > 0 ? Math.ceil(3 * sigma) : 0;
 
     let ox0 = 0, oy0 = 0, ox1 = w, oy1 = h;
     if (Array.isArray(dirtyRect) && dirtyRect.length === 4) {
@@ -213,12 +242,6 @@ window.DPV2MaskPreview = (() => {
       oy1 = Math.min(h, Math.ceil(dirtyRect[3]) + blurR);
       if (ox1 <= ox0 || oy1 <= oy0) return { buf: out, rect: null };
     }
-    const ix0 = Math.max(0, ox0 - blurR);
-    const iy0 = Math.max(0, oy0 - blurR);
-    const ix1 = Math.min(w, ox1 + blurR);
-    const iy1 = Math.min(h, oy1 + blurR);
-    const iw = ix1 - ix0;
-    const ih = iy1 - iy0;
     const ow = ox1 - ox0;
     const oh = oy1 - oy0;
 
@@ -227,8 +250,369 @@ window.DPV2MaskPreview = (() => {
     const leftRamp = fLeft > 0 ? makeFadeRamp(fLeft) : null;
     const rightRamp = fRight > 0 ? makeFadeRamp(fRight) : null;
 
-    // 1) 입력 ROI 추출 + 4면 smoothstep 페이드
-    const inBuf = ensureScratchF32(scratch, "inBuf", iw * ih);
+    // 1) 페더=0 고속 1-pass 직결 (중간 버퍼 할당·복사 0)
+    if (sigma <= 0) {
+      const rightStart = w - fRight;
+      for (let ly = 0; ly < oh; ly++) {
+        const gy = oy0 + ly;
+        let yMul = 1;
+        if (topRamp && gy < fTop) yMul *= topRamp[gy];
+        if (bottomRamp && gy >= h - fBottom) yMul *= bottomRamp[h - 1 - gy];
+        const rowOff = gy * w + ox0;
+        const mul255 = yMul * op255;
+        if (!leftRamp && !rightRamp) {
+          for (let lx = 0; lx < ow; lx++) {
+            const q = src[rowOff + lx] * mul255 + 0.5;
+            out[rowOff + lx] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+          }
+        } else {
+          for (let lx = 0; lx < ow; lx++) {
+            const gx = ox0 + lx;
+            let m = mul255;
+            if (leftRamp && gx < fLeft) m *= leftRamp[gx];
+            if (rightRamp && gx >= rightStart) m *= rightRamp[w - 1 - gx];
+            const q = src[rowOff + lx] * m + 0.5;
+            out[rowOff + lx] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+          }
+        }
+      }
+      return { buf: out, rect: [ox0, oy0, ox1, oy1] };
+    }
+
+    const workScratch = scratch || defaultStackScratch;
+    const scale = chooseBlurScale(w, h, sigma);
+
+    // 2) 대형 창·페더≥2.5 고속 멀티스케일 경로 (전체·부분 ROI 동일 블록 위상 정렬)
+    if (scale > 1) {
+      if (Array.isArray(dirtyRect) && dirtyRect.length === 4) {
+        const roiPad = scale * 2;
+        ox0 = Math.max(0, ox0 - roiPad);
+        oy0 = Math.max(0, oy0 - roiPad);
+        ox1 = Math.min(w, ox1 + roiPad);
+        oy1 = Math.min(h, oy1 + roiPad);
+      }
+      const ow2 = ox1 - ox0;
+      const oh2 = oy1 - oy0;
+      const ix0 = Math.floor(Math.max(0, ox0 - blurR - scale) / scale) * scale;
+      const iy0 = Math.floor(Math.max(0, oy0 - blurR - scale) / scale) * scale;
+      const ix1 = Math.min(w, Math.ceil(Math.min(w, ox1 + blurR + scale) / scale) * scale);
+      const iy1 = Math.min(h, Math.ceil(Math.min(h, oy1 + blurR + scale) / scale) * scale);
+      const iw = ix1 - ix0;
+      const ih = iy1 - iy0;
+      const sw = Math.ceil(iw / scale);
+      const sh = Math.ceil(ih / scale);
+      // 2a) 행 순차 스캔(캐시 친화) 4면 페이드 합체 박스 다운샘플 + Codex #A14-7 4변 가상 경계 1블록 확장 (BORDER_REPLICATE + 반블록 외삽 보간 정합)
+      const extL = ix0 === 0 ? 1 : 0;
+      const extR = ix1 === w ? 1 : 0;
+      const extT = iy0 === 0 ? 1 : 0;
+      const extB = iy1 === h ? 1 : 0;
+      const gw = sw + extL + extR;
+      const gh = sh + extT + extB;
+      const gn = gw * gh;
+      const smallIn = ensureScratchF32(workScratch, "smallIn", gn);
+      const sumRow = ensureScratchF32(workScratch, "downSumRow", sw);
+      const fullSx = (iw / scale) | 0;
+      const rightStart = w - fRight;
+      const hasLRFade = !!(leftRamp || rightRamp);
+
+      const evalFadedPx = (gx, gy) => {
+        let v = src[gy * w + gx];
+        if (topRamp && gy < fTop) v *= topRamp[gy];
+        if (bottomRamp && gy >= h - fBottom) v *= bottomRamp[h - 1 - gy];
+        if (leftRamp && gx < fLeft) v *= leftRamp[gx];
+        if (rightRamp && gx >= rightStart) v *= rightRamp[w - 1 - gx];
+        return v;
+      };
+      const fillVirtualEdgeRow = (gy, dstRowOff) => {
+        let yMul = 1;
+        if (topRamp && gy < fTop) yMul *= topRamp[gy];
+        if (bottomRamp && gy >= h - fBottom) yMul *= bottomRamp[h - 1 - gy];
+        const rowOff = gy * w;
+        if (extL) smallIn[dstRowOff] = evalFadedPx(0, gy);
+        for (let sx = 0; sx < sw; sx++) {
+          const gx0 = ix0 + sx * scale;
+          const gx1 = gx0 + scale <= ix1 ? gx0 + scale : ix1;
+          let s = 0;
+          for (let gx = gx0; gx < gx1; gx++) {
+            let v = src[rowOff + gx] * yMul;
+            if (leftRamp && gx < fLeft) v *= leftRamp[gx];
+            if (rightRamp && gx >= rightStart) v *= rightRamp[w - 1 - gx];
+            s += v;
+          }
+          smallIn[dstRowOff + extL + sx] = s / (gx1 - gx0);
+        }
+        if (extR) smallIn[dstRowOff + extL + sw] = evalFadedPx(w - 1, gy);
+      };
+      if (extT) fillVirtualEdgeRow(0, 0);
+      if (extB) fillVirtualEdgeRow(h - 1, (extT + sh) * gw);
+
+      for (let sy = 0; sy < sh; sy++) {
+        const gy0 = iy0 + sy * scale;
+        const gy1 = gy0 + scale <= iy1 ? gy0 + scale : iy1;
+        const cntY = gy1 - gy0;
+        const dstRow = (sy + extT) * gw;
+        sumRow.fill(0, 0, sw);
+        let lSum = 0;
+        let rSum = 0;
+
+        for (let gy = gy0; gy < gy1; gy++) {
+          let yMul = 1;
+          if (topRamp && gy < fTop) yMul *= topRamp[gy];
+          if (bottomRamp && gy >= h - fBottom) yMul *= bottomRamp[h - 1 - gy];
+          const rowBase = gy * w + ix0;
+          if (extL) {
+            let lv = src[gy * w] * yMul;
+            if (leftRamp && 0 < fLeft) lv *= leftRamp[0];
+            if (rightRamp && 0 >= rightStart) lv *= rightRamp[w - 1];
+            lSum += lv;
+          }
+          if (extR) {
+            const rx = w - 1;
+            let rv = src[gy * w + rx] * yMul;
+            if (leftRamp && rx < fLeft) rv *= leftRamp[rx];
+            if (rightRamp && rx >= rightStart) rv *= rightRamp[0];
+            rSum += rv;
+          }
+          if (!hasLRFade) {
+            if (scale === 8) {
+              for (let sx = 0, o = rowBase; sx < fullSx; sx++, o += 8) {
+                sumRow[sx] += (src[o] + src[o + 1] + src[o + 2] + src[o + 3]
+                  + src[o + 4] + src[o + 5] + src[o + 6] + src[o + 7]) * yMul;
+              }
+            } else if (scale === 4) {
+              for (let sx = 0, o = rowBase; sx < fullSx; sx++, o += 4) {
+                sumRow[sx] += (src[o] + src[o + 1] + src[o + 2] + src[o + 3]) * yMul;
+              }
+            } else {
+              for (let sx = 0, o = rowBase; sx < fullSx; sx++, o += 2) {
+                sumRow[sx] += (src[o] + src[o + 1]) * yMul;
+              }
+            }
+            if (fullSx < sw) {
+              let tail = 0;
+              for (let gx = ix0 + fullSx * scale, o = gy * w + gx; gx < ix1; gx++, o++) tail += src[o];
+              sumRow[fullSx] += tail * yMul;
+            }
+          } else {
+            for (let sx = 0; sx < sw; sx++) {
+              const gx0 = ix0 + sx * scale;
+              const gx1 = gx0 + scale <= ix1 ? gx0 + scale : ix1;
+              let s = 0;
+              const rowOff = gy * w;
+              for (let gx = gx0; gx < gx1; gx++) {
+                let v = src[rowOff + gx] * yMul;
+                if (leftRamp && gx < fLeft) v *= leftRamp[gx];
+                if (rightRamp && gx >= rightStart) v *= rightRamp[w - 1 - gx];
+                s += v;
+              }
+              sumRow[sx] += s;
+            }
+          }
+        }
+        const invBlock = 1 / (scale * cntY);
+        if (extL) smallIn[dstRow] = lSum / cntY;
+        for (let sx = 0; sx < fullSx; sx++) smallIn[dstRow + extL + sx] = sumRow[sx] * invBlock;
+        if (fullSx < sw) {
+          const tailCntX = ix1 - (ix0 + fullSx * scale);
+          smallIn[dstRow + extL + fullSx] = sumRow[fullSx] / (tailCntX * cntY);
+        }
+        if (extR) smallIn[dstRow + extL + sw] = rSum / cntY;
+      }
+
+      // 2b) 확장 축소 격자(gw×gh) 분리 가우시안 — 가장자리 가상 셀(±scale/2)이 원본 끝 픽셀 복제(BORDER_REPLICATE)를 그대로 이어받는다
+      const sigmaSmall = Math.sqrt(Math.max(0.01, sigma * sigma - 0.25 * (scale * scale - 1))) / scale;
+      const gSmall = getGaussianKernel(sigmaSmall);
+      const sr = gSmall.r;
+      const sk = gSmall.k;
+      const skr = sk[sr];
+      const smallTmp = ensureScratchF32(workScratch, "smallTmp", gn);
+      const smallOut = ensureScratchF32(workScratch, "smallOut", gn);
+      const pad = ensureScratchF32(workScratch, "smallPad", gw + 2 * sr);
+
+      for (let sy = 0; sy < gh; sy++) {
+        const ro = sy * gw;
+        const first = smallIn[ro];
+        const last = smallIn[ro + gw - 1];
+        for (let i = 0; i < sr; i++) pad[i] = first;
+        pad.set(smallIn.subarray(ro, ro + gw), sr);
+        for (let i = 0; i < sr; i++) pad[sr + gw + i] = last;
+        for (let sx = 0; sx < gw; sx++) {
+          const c = sx + sr;
+          let acc = skr * pad[c];
+          for (let i = 1; i <= sr; i++) acc += sk[sr + i] * (pad[c - i] + pad[c + i]);
+          smallTmp[ro + sx] = acc;
+        }
+      }
+
+      const accSmall = ensureScratchF64(workScratch, "accSmall", gw);
+      for (let sy = 0; sy < gh; sy++) {
+        const centerRow = sy * gw;
+        for (let sx = 0; sx < gw; sx++) accSmall[sx] = skr * smallTmp[centerRow + sx];
+        for (let i = 1; i <= sr; i++) {
+          const rU = (sy - i < 0 ? 0 : sy - i) * gw;
+          const rD = (sy + i >= gh ? gh - 1 : sy + i) * gw;
+          const ki = sk[sr + i];
+          for (let sx = 0; sx < gw; sx++) accSmall[sx] += ki * (smallTmp[rU + sx] + smallTmp[rD + sx]);
+        }
+        for (let sx = 0; sx < gw; sx++) smallOut[centerRow + sx] = accSmall[sx];
+      }
+
+      // 2c) 2단 분리 바이리니어 업샘플 + 불투명도 + 8비트 양자화 (smallOut → out)
+      const cx = ensureScratchF64(workScratch, "upCx", gw);
+      if (extL) cx[0] = -scale * 0.5;
+      for (let sx = 0; sx < sw; sx++) {
+        const gx0 = ix0 + sx * scale;
+        const gx1 = gx0 + scale <= ix1 ? gx0 + scale : ix1;
+        cx[extL + sx] = (gx0 + gx1) * 0.5;
+      }
+      if (extR) cx[extL + sw] = w + scale * 0.5;
+
+      const cy = ensureScratchF64(workScratch, "upCy", gh);
+      if (extT) cy[0] = -scale * 0.5;
+      for (let sy = 0; sy < sh; sy++) {
+        const gy0 = iy0 + sy * scale;
+        const gy1 = gy0 + scale <= iy1 ? gy0 + scale : iy1;
+        cy[extT + sy] = (gy0 + gy1) * 0.5;
+      }
+      if (extB) cy[extT + sh] = h + scale * 0.5;
+
+      const rowY = ensureScratchF32(workScratch, "upRowY", gw);
+      const fastFullRow = (ox0 === ix0 && ox1 === ix1 && fullSx >= 2);
+      const halfScale = scale >> 1;
+      let x0Arr = null, x1Arr = null, fxArr = null;
+      const tailStartLx = fastFullRow ? ((fullSx - 1) * scale + halfScale) : 0;
+      const tailLen = fastFullRow ? Math.max(0, ow2 - tailStartLx) : ow2;
+      if (tailLen > 0) {
+        x0Arr = ensureScratchI32(workScratch, "upX0", tailLen);
+        x1Arr = ensureScratchI32(workScratch, "upX1", tailLen);
+        fxArr = ensureScratchF32(workScratch, "upFx", tailLen);
+        let curSx = 0;
+        for (let ti = 0; ti < tailLen; ti++) {
+          const px = ox0 + tailStartLx + ti + 0.5;
+          while (curSx + 1 < gw && cx[curSx + 1] <= px) curSx++;
+          if (px <= cx[0] || gw === 1) {
+            x0Arr[ti] = 0; x1Arr[ti] = 0; fxArr[ti] = 0;
+          } else if (px >= cx[gw - 1]) {
+            x0Arr[ti] = gw - 1; x1Arr[ti] = gw - 1; fxArr[ti] = 0;
+          } else {
+            x0Arr[ti] = curSx; x1Arr[ti] = curSx + 1;
+            fxArr[ti] = (px - cx[curSx]) / (cx[curSx + 1] - cx[curSx]);
+          }
+        }
+      }
+
+      let curSy = 0;
+      for (let ly = 0; ly < oh2; ly++) {
+        const gy = oy0 + ly;
+        const py = gy + 0.5;
+        while (curSy + 1 < gh && cy[curSy + 1] <= py) curSy++;
+        let y0, y1, fy;
+        if (py <= cy[0] || gh === 1) { y0 = 0; y1 = 0; fy = 0; }
+        else if (py >= cy[gh - 1]) { y0 = gh - 1; y1 = gh - 1; fy = 0; }
+        else { y0 = curSy; y1 = curSy + 1; fy = (py - cy[curSy]) / (cy[curSy + 1] - cy[curSy]); }
+        const fy1 = 1 - fy;
+        const r0 = y0 * gw;
+        const r1 = y1 * gw;
+        if (y0 === y1) {
+          for (let sx = 0; sx < gw; sx++) rowY[sx] = smallOut[r0 + sx] * op255;
+        } else {
+          const m0 = fy1 * op255;
+          const m1 = fy * op255;
+          for (let sx = 0; sx < gw; sx++) rowY[sx] = smallOut[r0 + sx] * m0 + smallOut[r1 + sx] * m1;
+        }
+        const outRow = gy * w + ox0;
+        if (fastFullRow) {
+          // 왼쪽 반블록(0 .. halfScale-1): extL=1 이면 가상 셀 cx[0]=-scale/2 와 첫 셀 cx[1]=+scale/2 사이를 정확히 선형 보간
+          const leadEnd = halfScale < ow2 ? halfScale : ow2;
+          if (extL) {
+            const aL = rowY[0];
+            const dL = rowY[1] - aL;
+            const invS = 1 / scale;
+            for (let lx = 0; lx < leadEnd; lx++) {
+              const q = aL + dL * ((lx + 0.5 + halfScale) * invS) + 0.5;
+              out[outRow + lx] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+            }
+          } else {
+            const q0 = rowY[0] + 0.5;
+            const v0 = !(q0 > 0.5) ? 0 : (q0 >= 255 ? 1 : QUANT_LUT[q0 | 0]);
+            for (let lx = 0; lx < leadEnd; lx++) out[outRow + lx] = v0;
+          }
+          const midBlocks = Math.min(fullSx - 1, Math.max(0, ((ow2 - halfScale) / scale) | 0));
+          let o = outRow + halfScale;
+          if (scale === 8) {
+            for (let sx = 0; sx < midBlocks; sx++) {
+              const a = rowY[extL + sx];
+              const d = rowY[extL + sx + 1] - a;
+              let q = a + d * 0.0625 + 0.5;
+              out[o] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              q = a + d * 0.1875 + 0.5;
+              out[o + 1] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              q = a + d * 0.3125 + 0.5;
+              out[o + 2] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              q = a + d * 0.4375 + 0.5;
+              out[o + 3] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              q = a + d * 0.5625 + 0.5;
+              out[o + 4] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              q = a + d * 0.6875 + 0.5;
+              out[o + 5] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              q = a + d * 0.8125 + 0.5;
+              out[o + 6] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              q = a + d * 0.9375 + 0.5;
+              out[o + 7] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              o += 8;
+            }
+          } else if (scale === 4) {
+            for (let sx = 0; sx < midBlocks; sx++) {
+              const a = rowY[extL + sx];
+              const d = rowY[extL + sx + 1] - a;
+              let q = a + d * 0.125 + 0.5;
+              out[o] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              q = a + d * 0.375 + 0.5;
+              out[o + 1] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              q = a + d * 0.625 + 0.5;
+              out[o + 2] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              q = a + d * 0.875 + 0.5;
+              out[o + 3] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              o += 4;
+            }
+          } else {
+            for (let sx = 0; sx < midBlocks; sx++) {
+              const a = rowY[extL + sx];
+              const d = rowY[extL + sx + 1] - a;
+              let q = a + d * 0.25 + 0.5;
+              out[o] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              q = a + d * 0.75 + 0.5;
+              out[o + 1] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+              o += 2;
+            }
+          }
+          for (let ti = 0; ti < tailLen; ti++) {
+            const a = rowY[x0Arr[ti]];
+            const q = a + (rowY[x1Arr[ti]] - a) * fxArr[ti] + 0.5;
+            out[outRow + tailStartLx + ti] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+          }
+        } else {
+          for (let ti = 0; ti < tailLen; ti++) {
+            const a = rowY[x0Arr[ti]];
+            const q = a + (rowY[x1Arr[ti]] - a) * fxArr[ti] + 0.5;
+            out[outRow + ti] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
+          }
+        }
+      }
+      return { buf: out, rect: [ox0, oy0, ox1, oy1] };
+    }
+
+    // 3) 소형 창(≤256²) 또는 미세 페더(<2.5): 서버 apply_stack() 1:1 정확 ceil(3σ) 분리 가우시안
+    const gauss = getGaussianKernel(sigma);
+    const ix0 = Math.max(0, ox0 - blurR);
+    const iy0 = Math.max(0, oy0 - blurR);
+    const ix1 = Math.min(w, ox1 + blurR);
+    const iy1 = Math.min(h, oy1 + blurR);
+    const iw = ix1 - ix0;
+    const ih = iy1 - iy0;
+
+    // 3a) 입력 ROI 추출 + 4면 smoothstep 페이드
+    const inBuf = ensureScratchF32(workScratch, "inBuf", iw * ih);
     for (let ly = 0; ly < ih; ly++) {
       const gy = iy0 + ly;
       let yMul = 1;
@@ -249,39 +633,41 @@ window.DPV2MaskPreview = (() => {
       }
     }
 
-    if (!gauss) {
-      for (let ly = 0; ly < oh; ly++) {
-        const gy = oy0 + ly;
-        const inRow = (gy - iy0) * iw + (ox0 - ix0);
-        const outRow = gy * w + ox0;
-        for (let lx = 0; lx < ow; lx++) {
-          out[outRow + lx] = quant(inBuf[inRow + lx] * opScale) / 255;
-        }
-      }
-      return { buf: out, rect: [ox0, oy0, ox1, oy1] };
-    }
-
-    // 2) 가로 1D 분리 가우시안 (BORDER_REPLICATE, 대칭 탭 합산)
+    // 3b) 가로 1D 분리 가우시안 (BORDER_REPLICATE · pad 버퍼로 내부 분기 제거)
     const { r, k } = gauss;
-    const tmp = ensureScratchF32(scratch, "tmpBuf", ow * ih);
+    const tmp = ensureScratchF32(workScratch, "tmpBuf", ow * ih);
+    const pad = ensureScratchF32(workScratch, "exactPad", ow + 2 * r);
     const kr = k[r];
+    const leftPad = Math.max(0, r - ox0);
+    const rightPad = Math.max(0, (ox0 + ow + r) - w);
+    const copyStart = Math.max(0, ox0 - r);
+    const copyEnd = Math.min(w, ox0 + ow + r);
+    const copyLen = copyEnd - copyStart;
     for (let ly = 0; ly < ih; ly++) {
       const inRow = ly * iw;
       const tmpRow = ly * ow;
+      if (leftPad > 0) {
+        const first = inBuf[inRow + (0 - ix0)];
+        for (let i = 0; i < leftPad; i++) pad[i] = first;
+      }
+      if (copyLen > 0) {
+        pad.set(inBuf.subarray(inRow + (copyStart - ix0), inRow + (copyEnd - ix0)), leftPad);
+      }
+      if (rightPad > 0) {
+        const last = inBuf[inRow + ((w - 1) - ix0)];
+        const baseR = leftPad + copyLen;
+        for (let i = 0; i < rightPad; i++) pad[baseR + i] = last;
+      }
       for (let lx = 0; lx < ow; lx++) {
-        const gx = ox0 + lx;
-        let acc = kr * inBuf[inRow + (gx - ix0)];
-        for (let i = 1; i <= r; i++) {
-          const gxL = gx - i < 0 ? 0 : gx - i;
-          const gxR = gx + i >= w ? w - 1 : gx + i;
-          acc += k[r + i] * (inBuf[inRow + (gxL - ix0)] + inBuf[inRow + (gxR - ix0)]);
-        }
+        const c = lx + r;
+        let acc = kr * pad[c];
+        for (let i = 1; i <= r; i++) acc += k[r + i] * (pad[c - i] + pad[c + i]);
         tmp[tmpRow + lx] = acc;
       }
     }
 
-    // 3) 세로 1D 분리 가우시안 (행 우선 캐시 친화 누적 + 불투명도 + 8비트 양자화)
-    const accRow = ensureScratchF64(scratch, "accRow", ow);
+    // 3c) 세로 1D 분리 가우시안 (행 우선 캐시 친화 누적 + 불투명도 + 8비트 양자화)
+    const accRow = ensureScratchF64(workScratch, "accRow", ow);
     for (let ly = 0; ly < oh; ly++) {
       const gy = oy0 + ly;
       const centerRow = (gy - iy0) * ow;
@@ -296,14 +682,15 @@ window.DPV2MaskPreview = (() => {
       }
       const outRow = gy * w + ox0;
       for (let lx = 0; lx < ow; lx++) {
-        out[outRow + lx] = quant(accRow[lx] * opScale) / 255;
+        const q = accRow[lx] * op255 + 0.5;
+        out[outRow + lx] = !(q > 0.5) ? 0 : (q >= 255 ? 1 : QUANT_LUT[q | 0]);
       }
     }
     return { buf: out, rect: [ox0, oy0, ox1, oy1] };
   }
 
   function applyMaskStackPreview(src, w, h, params = {}) {
-    return applyMaskStackPreviewRegion(src, w, h, params, null, null, null).buf;
+    return applyMaskStackPreviewRegion(src, w, h, params, null, null, defaultStackScratch).buf;
   }
 
   function hasStackDraft(f) {

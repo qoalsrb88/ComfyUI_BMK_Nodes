@@ -7,6 +7,7 @@ window.DPV2Api = (() => {
   const REF_WRITE_TIMEOUT_MS = 20000; // Wave 1-A (D746 · BL-09/BL-17): 레퍼런스 쓰기 요청 타임아웃
   const STYLE_WRITE_TIMEOUT_MS = 20000; // Wave 1-B (D746 · #C99): 프로젝트 화풍 저장 타임아웃
   const STYLE_DESCRIBE_TIMEOUT_MS = 95000; // Wave 1-B (#C99 §13.2): 서버 90초 마감 + 네트워크 여유 5초
+  const GROUPS_WRITE_TIMEOUT_MS = 20000; // Wave 1-C (D746 · #C100): 레퍼런스 그룹 쓰기 타임아웃
 
   function apiUrl(rel) {
     if (!rel) return null;
@@ -198,6 +199,25 @@ window.DPV2Api = (() => {
     return linkRef(root, rev ?? null, { op: "main", crop_id: String(cropId || ""), name: String(name || "") });
   }
 
+  // 보관함 파일 보류·삭제 (POST /refs/pool hold·delete — D738 groups_dropped 응답 지원)
+  async function holdPoolRef(root, rev, name) {
+    return postJsonTimed(
+      "refs/pool",
+      { root: String(root || ""), rev: rev ?? null, op: "hold", name: String(name || "") },
+      REF_WRITE_TIMEOUT_MS,
+      "레퍼런스 보류 요청 시간이 초과되었습니다 — 잠시 후 다시 확인해 주세요."
+    );
+  }
+
+  async function deletePoolRefs(root, rev, items) {
+    return postJsonTimed(
+      "refs/pool",
+      { root: String(root || ""), rev: rev ?? null, op: "delete", items: Array.isArray(items) ? items : [] },
+      REF_WRITE_TIMEOUT_MS,
+      "레퍼런스 삭제 요청 시간이 초과되었습니다 — 잠시 후 다시 확인해 주세요."
+    );
+  }
+
   // ── 3.6 Wave 1-B 프로젝트 화풍 증류 (STUDIO_UX_V2_SMART_REFS_SPEC §13.2 · #C99 · caps.v2_smart_refs 게이트) ──
   async function getStyle(root) {
     if (!can("v2_smart_refs")) return null;
@@ -241,10 +261,65 @@ window.DPV2Api = (() => {
     );
   }
 
+  // ── 3.7 Wave 1-C 캐릭터 프리셋 그룹 (STUDIO_UX_V2_SMART_REFS_SPEC §14.2 · #C100 · caps.v2_smart_refs 게이트) ──
+  async function mutateRefGroups(root, rev, op, body = {}) {
+    if (!can("v2_smart_refs")) {
+      return { ok: false, unsupported: true, error: "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다." };
+    }
+    const opName = String(op || "");
+    const payload = {
+      root: String(root || ""),
+      rev: rev ?? null,
+      op: opName,
+    };
+    if (opName === "create") {
+      payload.name = String((body && body.name) ?? "");
+      if (body && "subject_ko" in body && body.subject_ko !== undefined) payload.subject_ko = body.subject_ko;
+      if (body && "subject_en" in body && body.subject_en !== undefined) payload.subject_en = body.subject_en;
+      if (body && Array.isArray(body.files)) payload.files = body.files.slice();
+      if (body && "main" in body && body.main !== undefined) payload.main = body.main;
+      if (body && "color" in body && body.color !== undefined) payload.color = body.color;
+    } else if (opName === "update") {
+      payload.id = String((body && body.id) || "");
+      if (body && "name" in body && body.name !== undefined) payload.name = String(body.name);
+      if (body && "subject_ko" in body && body.subject_ko !== undefined) payload.subject_ko = body.subject_ko;
+      if (body && "subject_en" in body && body.subject_en !== undefined) payload.subject_en = body.subject_en;
+      if (body && Array.isArray(body.files)) payload.files = body.files.slice();
+      if (body && "main" in body && body.main !== undefined) payload.main = body.main;
+      if (body && "color" in body && body.color !== undefined) payload.color = body.color;
+    } else if (opName === "delete") {
+      payload.id = String((body && body.id) || "");
+    } else if (opName === "apply") {
+      payload.id = String((body && body.id) || "");
+      payload.crop_ids = Array.isArray(body && body.crop_ids) ? body.crop_ids.slice() : [];
+      if (body && typeof body.mode === "string" && body.mode) payload.mode = body.mode;
+      if (body && typeof body.send_all === "boolean") payload.send_all = body.send_all;
+    } else if (opName === "undo") {
+      // 계약 §14.2 5번: apply 응답의 undo 객체를 변형하지 않고 links 로 그대로 전송
+      payload.links = (body && body.links && typeof body.links === "object") ? body.links : {};
+    }
+    return postJsonTimed(
+      "refs/groups",
+      payload,
+      GROUPS_WRITE_TIMEOUT_MS,
+      "레퍼런스 그룹 요청 시간이 초과되었습니다 — 잠시 후 다시 확인해 주세요."
+    );
+  }
+
+  const createRefGroup = (root, rev, body) => mutateRefGroups(root, rev, "create", body);
+  const updateRefGroup = (root, rev, body) => mutateRefGroups(root, rev, "update", body);
+  const deleteRefGroup = (root, rev, id) => mutateRefGroups(root, rev, "delete", { id });
+  const applyRefGroup = (root, rev, body) => mutateRefGroups(root, rev, "apply", body);
+  const undoRefGroup = (root, rev, links) => mutateRefGroups(root, rev, "undo", { links });
+
   // ── 4. 파이프라인 · 계획 · 진행 · 후보 채택 · 중단 · 내보내기 ──
   const getPipeline = (root) => getJson("pipeline?" + qs({ root }));
   const savePipelineSettings = (root, rev, section, values) => postJson("pipeline/settings", { root, rev, section, values });
-  const getPlan = (root, only, style) => getJson("pipeline/plan?" + qs(only ? { root, only, style: style ? "1" : "0" } : { root }));
+  const getPlan = (root, only, style, retry) => {
+    const q = only ? { root, only, style: style ? "1" : "0" } : { root };
+    if (retry) q.retry = retry;
+    return getJson("pipeline/plan?" + qs(q));
+  };
   const getProgress = (root) => getJson("pipeline/progress?" + qs({ root }));
   const pickCandidate = (root, body) => postJson("pick", Object.assign({ root }, body));
   const rejectCandidate = (root, key, value) => postJson("reject", { root, key, value });
@@ -529,8 +604,9 @@ window.DPV2Api = (() => {
     apiUrl, can,
     listProjects, listArchivedProjects, openProject, createProjectFile, updateProjectMeta,
     getState, getLayout, startLayout, mutateCrop, reorderZ,
-    getRefs, listSheets, sheetUrl, uploadSheet, cutRef, saveRef, linkRef, setRefRole, setSendAll, setMainRef,
+    getRefs, listSheets, sheetUrl, uploadSheet, cutRef, saveRef, linkRef, setRefRole, setSendAll, setMainRef, holdPoolRef, deletePoolRefs,
     getStyle, saveStyle, describeStyle,
+    mutateRefGroups, createRefGroup, updateRefGroup, deleteRefGroup, applyRefGroup, undoRefGroup,
     getPipeline, savePipelineSettings, getPlan, getProgress,
     pickCandidate, rejectCandidate, drainRun,
     getSeams, saveToForge, exportDownloadUrl,
