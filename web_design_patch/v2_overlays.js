@@ -909,6 +909,10 @@ window.DPV2Overlays = (() => {
               if (r2 && r2.ok !== false && !r2.unsupported) {
                 autoSendAll = true;
                 if (typeof r2.rev === "number") lastRev = r2.rev;
+              } else if (r2 && r2.ok === false && !r2.unsupported) {
+                autoSendAllErr = Object.assign(new Error(r2.error || "다중 전송 자동 켜기 실패"), {
+                  data: { error: r2.error || "다중 전송 자동 켜기 실패", reason: r2.reason || "write_failed" },
+                });
               }
             } catch (e) {
               autoSendAllErr = e;
@@ -928,13 +932,23 @@ window.DPV2Overlays = (() => {
       }
       if (typeof Store.notifyRoleDropped === "function") Store.notifyRoleDropped(saved);
       Store.invalidateAllSpecs();
-      const okShift = !(saved && saved._autoSendAllErr);
+      // BL-72 ②: set_send_all 실패(_autoSendAllErr) 시 후속 재조회 완료까지 실패 메타를 보존해 그 틈새의 생성/AI 작성을 차단한다
+      const autoErr = saved && saved._autoSendAllErr;
+      const okShift = !autoErr;
       const refSync = typeof Store.refreshAfterRefWrite === "function"
-        ? Store.refreshAfterRefWrite(okShift ? { expectedRefsRev: saved ? saved._lastRev : null, cropIds: shiftCropIds, allowSelfShift: true } : {})
+        ? Store.refreshAfterRefWrite(okShift
+          ? { expectedRefsRev: saved ? saved._lastRev : null, cropIds: shiftCropIds, allowSelfShift: true }
+          : {
+            failedWriteInfo: {
+              kind: "ref_send_all",
+              reason: (autoErr.data && autoErr.data.reason) || (autoErr.isTimeout ? "timeout" : "write_failed"),
+              error: (autoErr.data && autoErr.data.error) || autoErr.message || "다중 전송 자동 켜기 실패",
+            },
+          })
         : Store.refreshAll(true);
       closeSheetOverlay();
-      if (saved && saved._autoSendAllErr) {
-        Store.toast(`시트 컷을 연결했지만 다중 전송 자동 켜기에 실패했습니다: ${saved._autoSendAllErr.message}`, "err");
+      if (autoErr) {
+        Store.toast(`시트 컷을 연결했지만 다중 전송 자동 켜기에 실패했습니다: ${autoErr.message}`, "err");
       } else if (cropId) {
         Store.toast(
           saved && saved._autoSendAll
@@ -949,8 +963,17 @@ window.DPV2Overlays = (() => {
     } catch (err) {
       if (saveAttempted) {
         Store.invalidateAllSpecs();
-        if (typeof Store.refreshAfterRefWrite === "function") Store.refreshAfterRefWrite();
-        else Store.refreshAll(true);
+        if (typeof Store.refreshAfterRefWrite === "function") {
+          Store.refreshAfterRefWrite({
+            failedWriteInfo: {
+              kind: "ref_cut_save",
+              reason: (err && err.data && err.data.reason) || (err && err.isTimeout ? "timeout" : "write_failed"),
+              error: (err && ((err.data && err.data.error) || err.message)) || "시트 컷 저장 실패",
+            },
+          });
+        } else {
+          Store.refreshAll(true);
+        }
       }
       Store.toast(`시트 컷 저장 실패: ${err.message}`, "err");
     } finally {
@@ -1834,6 +1857,19 @@ window.DPV2Overlays = (() => {
     });
 
     const actions = [{ id: "btn-exp-close", label: "닫기", cls: "btn-secondary", onClick: closeModal }];
+    if (Api.can("v2_psd_reimport") && window.DPV2Reimport && typeof window.DPV2Reimport.openReimportModal === "function") {
+      actions.push({
+        id: "btn-exp-open-reimport",
+        label: "재반입 · 다음 라운드",
+        cls: "btn-secondary",
+        title: "포토샵 수정 마스크 재반입 또는 다음 라운드 분기 (무료)",
+        onClick: () => {
+          if (savingExportOpt || loadingPipeline || confirming409) return;
+          closeModal();
+          window.DPV2Reimport.openReimportModal({ initialTab: "sync_masks" });
+        },
+      });
+    }
     if (Api.can("forge_save")) {
       actions.push({
         id: "btn-exp-forge-save",
@@ -2510,6 +2546,22 @@ window.DPV2Overlays = (() => {
     return { id: "ready", label: "준비됨", tone: "muted" };
   }
 
+  function buildHomeRoundBadgeNode(roundInfo) {
+    if (!roundInfo || typeof roundInfo !== "object" || !roundInfo.round) return null;
+    if (window.DPV2Reimport && typeof window.DPV2Reimport.buildHomeRoundBadge === "function") {
+      return window.DPV2Reimport.buildHomeRoundBadge(roundInfo);
+    }
+    const label = roundInfo.parent_name
+      ? `R${roundInfo.round} · ${roundInfo.parent_name}`
+      : `R${roundInfo.round}`;
+    const cls = [
+      "proj-round-badge",
+      roundInfo.parent_changed ? "is-changed" : "",
+      roundInfo.parent_missing ? "is-missing" : "",
+    ].filter(Boolean).join(" ");
+    return Data.el("span", { className: cls, text: label });
+  }
+
   function formatExportMeta(proj) {
     if (!proj || proj.openable === false) return "";
     const ex = proj.export_last;
@@ -2675,6 +2727,7 @@ window.DPV2Overlays = (() => {
       ),
       Data.el("div", { className: "home-resume-title-row" },
         Data.el("h2", { text: dispName, title: dispName }),
+        buildHomeRoundBadgeNode(recent.round_info),
         hasCustomTitle ? Data.el("span", { className: "proj-folder-sub", text: recent.name, title: `폴더 이름: ${recent.name}` }) : null,
       ),
       Data.el("div", { className: "home-resume-stats" },
@@ -2796,7 +2849,10 @@ window.DPV2Overlays = (() => {
         thumbWrap.append(Data.el("span", { className: "proj-status-badge proj-thumb-badge tone-warn", text: "보관됨" }));
       }
       const titleRow = Data.el("div", { className: "proj-title-row" },
-        Data.el("strong", { text: dispName, title: hasCustomTitle ? `${dispName} (폴더: ${proj.name})` : dispName }),
+        Data.el("div", { className: "proj-title-main" },
+          Data.el("strong", { text: dispName, title: hasCustomTitle ? `${dispName} (폴더: ${proj.name})` : dispName }),
+          buildHomeRoundBadgeNode(proj.round_info),
+        ),
         hasCustomTitle ? Data.el("span", { className: "proj-folder-sub", text: proj.name, title: `폴더 이름: ${proj.name}` }) : null,
         proj.meta_error ? Data.el("span", { className: "proj-status-badge tone-err proj-meta-err-badge", text: "설정 파일 오류", title: "프로젝트 설정 파일(project_meta.json)을 읽지 못했습니다 — 관리자에게 문의해 주세요" }) : null,
       );
@@ -3075,7 +3131,10 @@ window.DPV2Overlays = (() => {
       }
 
       const titleRow = Data.el("div", { className: "proj-title-row" },
-        Data.el("strong", { text: dispName, title: hasCustomTitle ? `${dispName} (폴더: ${proj.name})` : dispName }),
+        Data.el("div", { className: "proj-title-main" },
+          Data.el("strong", { text: dispName, title: hasCustomTitle ? `${dispName} (폴더: ${proj.name})` : dispName }),
+          buildHomeRoundBadgeNode(proj.round_info),
+        ),
         hasCustomTitle ? Data.el("span", { className: "proj-folder-sub", text: proj.name, title: `폴더 이름: ${proj.name}` }) : null,
         canHome && proj.meta_error ? Data.el("span", { className: "proj-status-badge tone-err proj-meta-err-badge", text: "설정 파일 오류", title: "프로젝트 설정 파일(project_meta.json)을 읽지 못했습니다 — 관리자에게 문의해 주세요" }) : null,
       );
