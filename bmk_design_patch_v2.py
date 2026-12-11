@@ -117,13 +117,15 @@ def spec_view(root: str, crop_id: str) -> dict:
         if error:
             raise board._Reject(422, error)
         model, spec, roles, rendered = _inputs(root, m, crop, ov)
-        project = dprompt.load_style_project(root, vlm)
+        project, unreadable = dprompt.read_style_project(root, vlm)
         seen = _token(vlm, root, crop_id, roles, crop=crop)
         full = full_fields(root, m, crop)
     # 전체 화면 크롭(D762)은 _v2 가 없어도 기본 지시로 본다 — 늘 본문 경로(템플릿 상태가 없다)
     v2 = dprompt.v2_effective(dprompt.v2_of(ov), bool(full))
     style = dprompt.v2_effective_style(project, spec, v2)
-    state = dprompt.v2_state(v2, model, roles, len(rendered["images"]), style_note=style, is_full=bool(full))
+    # 프로젝트 스펙을 읽지 못하는 동안 프로젝트 화풍을 따르는 AI 작성본은 쓰지 않는다(D826 — 반영·crop_gen 과 같은 판정)
+    state = dprompt.v2_state(v2, model, roles, len(rendered["images"]), style_note=style, is_full=bool(full),
+                             style_unreadable=unreadable and dprompt.v2_follows_project_style(spec, v2))
     send_all = crop.get("refs_send_all") is True
     if send_all:
         problem = dprompt.send_all_problem(p for t in spec["targets"] for p in t["refs"])

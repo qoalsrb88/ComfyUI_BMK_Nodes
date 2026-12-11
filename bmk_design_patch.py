@@ -2124,6 +2124,7 @@ class BMKDesignPatchPrepare:
         glossary = _glossary(root, m)
         old_jobs = {j["cell_key"]: j for j in m["jobs"]}
         project_spec = ...  # v2 상태를 처음 판정할 때 읽고, 파일 없음(None)도 이번 반영 동안 재사용한다.
+        project_unreadable = False  # 프로젝트 스펙이 있는데 읽지 못함(D826) — project_spec 과 함께 한 번만 정해진다
         jobs, tiles, warn_lines, dup_lines = [], [], [], []
         body_crops = blocked_crops = model_overrides = 0
         adopt_pending = False  # 채택 가드가 'Import 가 반영할 차이'로 건너뛴 크롭이 있음 → 입력 지문을 올리지 않는다
@@ -2237,10 +2238,11 @@ class BMKDesignPatchPrepare:
                 blocked_why = dprompt.send_all_problem(flat_paths, pixel_shas={r: sha_of[p] for r, p in flat_paths.items()})
             if not blocked_why and v2 is not None:
                 if project_spec is ...:
-                    project_spec = dprompt.load_style_project(root, dvlm)
+                    project_spec, project_unreadable = dprompt.read_style_project(root, dvlm)
                 style = dprompt.v2_effective_style(project_spec, spec, v2)
                 state = dprompt.v2_state(v2, crop_model, input_roles, len(dprompt.render(spec)["images"]), style_note=style,
-                                         is_full=full_crop)
+                                         is_full=full_crop,
+                                         style_unreadable=project_unreadable and dprompt.v2_follows_project_style(spec, v2))
                 if state["state"] == "body" and dprompt.v2_layout(spec) != input_layout:
                     # 그림 수가 같아도 자리마다 맡은 역할이 달라졌으면(한쪽이 갈라지고 다른 쪽이 합쳐짐) 글의 @imageN 이 다른 그림이다
                     state = {"state": "blocked", "why": dprompt.IMAGES_MOVED}

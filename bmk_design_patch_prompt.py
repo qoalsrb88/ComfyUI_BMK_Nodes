@@ -926,13 +926,24 @@ def style_note_problem(text: str) -> str | None:
     return None
 
 
-def load_style_project(root: str, vlm) -> dict | None:
-    """작성·생성에서 쓸 프로젝트 스펙. 손상되었거나 읽을 수 없으면 프로젝트 화풍을 생략한다."""
+STYLE_UNREADABLE = ("프로젝트 설정 파일(_project.json)을 읽지 못해 프로젝트 화풍을 확인할 수 없습니다"
+                    " — 파일을 바로잡은 뒤 다시 시도해 주세요")
+
+
+def read_style_project(root: str, vlm) -> tuple[dict | None, bool]:
+    """작성·생성에서 쓸 프로젝트 스펙과 「있는데 읽지 못함」 여부 → (프로젝트 스펙 | None, 읽지 못함).
+    파일이 없으면 (None, False) — 화풍 없음. JSON 오류·UTF-8 아님·최상위가 객체가 아님·읽기 실패·지나치게 깊은 중첩이면 (None, True):
+    화풍이 켜져 있었는지 알 수 없으므로 프로젝트 화풍을 따르는 AI 작성본은 쓰지 않는다(v2_state 의 style_unreadable — D826)."""
     try:
-        project, _ = vlm._load_spec(root, vlm.PROJECT_SPEC_ID)
-        return project
+        project, error = vlm._load_spec(root, vlm.PROJECT_SPEC_ID)
     except (ValueError, RecursionError):
-        return None
+        return None, True
+    return (None, True) if error else (project, False)
+
+
+def load_style_project(root: str, vlm) -> dict | None:
+    """작성·생성에서 쓸 프로젝트 스펙. 손상되었거나 읽을 수 없으면 프로젝트 화풍을 생략한다(읽지 못함 여부까지는 read_style_project)."""
+    return read_style_project(root, vlm)[0]
 
 
 def project_style_note(project) -> str | None:
@@ -959,14 +970,17 @@ def style_v(project) -> str | None:
     return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
 
 
+def v2_follows_project_style(spec, v2) -> bool:
+    """이 크롭의 AI 작성이 프로젝트 화풍을 보는가: 유효한 v2 이고, 크롭에서 끄지 않았고(use_project_style), 크롭 자체 화풍(style_note)이 없다."""
+    if v2 is None or "invalid" in v2 or v2.get("use_project_style") is False:
+        return False
+    crop_style = spec.get("style_note")
+    return not (isinstance(crop_style, str) and crop_style.strip())
+
+
 def v2_effective_style(project, spec, v2) -> str | None:
     """크롭 화풍이 우선한다. 유효한 v2 크롭이 프로젝트 화풍을 따를 때만 작성용 화풍을 돌려준다."""
-    if v2 is None or "invalid" in v2 or v2.get("use_project_style") is False:
-        return None
-    crop_style = spec.get("style_note")
-    if isinstance(crop_style, str) and crop_style.strip():
-        return None
-    return project_style_note(project)
+    return project_style_note(project) if v2_follows_project_style(spec, v2) else None
 
 
 def v2_update(overrides, *, purpose=None, user_instruction_ko=None, ai_auto=None, prompt=..., use_project_style=None) -> dict:
@@ -1169,14 +1183,17 @@ def v2_input_hash(v2: dict, model: str, roles: list, *, manual: bool = False, st
     return _roles_hash(roles, **fields)
 
 
-def v2_state(v2, model: str, roles: list, image_count: int | None = None, *, style_note=None, is_full: bool = False) -> dict:
+def v2_state(v2, model: str, roles: list, image_count: int | None = None, *, style_note=None, is_full: bool = False,
+             style_unreadable: bool = False) -> dict:
     """이 크롭이 지금 어느 경로로 가는가 → {"state": "template" | "body" | "blocked", "why": str | None, "body": str | None,
     "source": str | None, "input_hash": 지금 입력의 AI 작성 지문 | None}.
     - template: _v2 가 없거나, 쓸 글이 없고 지시문도 없고 목적이 correct·add — 지금 템플릿 글 그대로.
     - body: 쓸 글이 있다 — 직접 입력 글(레퍼런스 구성이 쓸 때와 같음) 또는 AI 작성본(AI 자동이 켜져 있고 입력이 쓸 때와 같음).
     - blocked: 지시문이 있거나 목적이 remove·vary·detail 인데 쓸 글이 없다(없음·낡음·AI 자동 꺼짐·그림 번호 어긋남) — 작업을
       만들지 않는다(과금 없음, D503).
-    is_full(전체 화면 크롭 — D762): 템플릿 경로가 없다 — _v2 가 없어도 기본 지시로 보고, 쓸 글이 없으면 blocked."""
+    is_full(전체 화면 크롭 — D762): 템플릿 경로가 없다 — _v2 가 없어도 기본 지시로 보고, 쓸 글이 없으면 blocked.
+    style_unreadable(D826 — 부르는 쪽이 「프로젝트 스펙을 읽지 못함 + 이 크롭이 프로젝트 화풍을 따름」일 때만 True): AI 작성본은 쓰지
+    않는다(blocked · STYLE_UNREADABLE). 직접 입력 글·템플릿 경로·지문(input_hash)은 그대로다."""
     v2 = v2_effective(v2, is_full)
     if v2 is None:
         return {"state": "template", "why": None, "body": None, "source": None, "input_hash": None}
@@ -1189,6 +1206,8 @@ def v2_state(v2, model: str, roles: list, image_count: int | None = None, *, sty
         manual = prompt["source"] == "manual"
         if not manual and not v2["ai_auto"]:
             why = "AI 자동이 꺼져 있습니다 — 영문 프롬프트를 직접 입력해 주세요"
+        elif not manual and style_unreadable:
+            why = STYLE_UNREADABLE
         elif prompt["input_hash"] != (v2_input_hash(v2, model, roles, manual=True, is_full=is_full) if manual else current):
             why = ("레퍼런스 구성이 바뀌어 직접 입력한 프롬프트의 그림 번호를 다시 확인해야 합니다 — 프롬프트를 다시 저장해 주세요" if manual
                    else "지시·모델·레퍼런스가 바뀌어 작성본이 낡았습니다 — 다시 작성해 주세요")

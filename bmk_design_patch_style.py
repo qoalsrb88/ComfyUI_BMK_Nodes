@@ -23,6 +23,7 @@ from PIL import Image
 try:
     from . import bmk_design_patch_assist as assist
     from . import bmk_design_patch_board as board
+    from . import bmk_design_patch_cropgen as cropgen
     from . import bmk_design_patch_forge as forge
     from . import bmk_design_patch_prompt as dprompt
     from . import bmk_design_patch_refs as drefs
@@ -31,6 +32,7 @@ try:
 except ImportError:
     import bmk_design_patch_assist as assist
     import bmk_design_patch_board as board
+    import bmk_design_patch_cropgen as cropgen
     import bmk_design_patch_forge as forge
     import bmk_design_patch_prompt as dprompt
     import bmk_design_patch_refs as drefs
@@ -240,7 +242,10 @@ def _extracted(previous, name, sha, note, summary, cached):
 
 
 def _save(root, seen, change, before_commit=None):
+    """화풍을 저장하고 GET /style 과 같은 조회 + rewrite_needed(이번 저장으로 다시 작성 대상이 된 AI 작성 영역 수 — D828:
+    바뀐 것이 없어 쓰지 않은 저장은 0, 세지 못하면 null)를 돌려준다."""
     vlm = board._vlm()
+    rewrite = [0]
 
     def decide(cur):
         _check_seen(root, seen)
@@ -254,6 +259,7 @@ def _save(root, seen, change, before_commit=None):
                     updated[key] = style
                 updated[field] = value
             updated[key] = style
+            rewrite[0] = cropgen.rewrite_needed(root, cur, updated)
         if before_commit:
             before_commit()
         return vlm.MergeResult(updated, updated is not None and updated != cur, [], False, False, [])
@@ -265,7 +271,7 @@ def _save(root, seen, change, before_commit=None):
             raise board._Reject(422, _ENCODING_ERROR) from None
         except (ValueError, RecursionError) as exc:
             raise board._Reject(422, str(exc)) from None
-        return _view(root)
+        return {**_view(root), "rewrite_needed": rewrite[0]}
 
 
 def _prepare(root, seen, name, force, token):

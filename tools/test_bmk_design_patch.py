@@ -71442,6 +71442,108 @@ def _w1ar_followup(dp, out):
     check(row()["pick"] == cut and not rf.load_refs(root)["files"], "W1F9 역할을 되돌리면 예전 자동 선택")
 
 
+def _w1ar_main_gone(dp, out):
+    """§12.7 ⑦(전부 보내는 영역의 대표 파일이 사라지면 화면의 대표 = 실제로 맨 앞에 나가는 그림 — D823·D824) ·
+    ⑧(대표가 빠질 때 새 대표는 디스크에 있는 그림에서 — D825)."""
+    bd, rf = dp.board, dp.refs
+    cut, side, guide = "001_panel_t.png", "001_panel_side.png", "guide.png"
+    root, folder, apply = _w1ar_project(dp, out)
+    Image.new("L", (1, 1), 200).save(Path(folder, side))
+    os.utime(Path(folder, side), (1700000000, 1700000000))
+    one = apply()[0]
+    cid = one["id"]
+    ov = {"targets": [{"id": "A", "detail": "gold rim"}]}
+
+    def rev():
+        return (rf.load_refs(root) or {}).get("rev")
+
+    def link(op, **data):
+        return bd.ref_link(root, rev(), op, {"crop_id": cid, **data}, smart_refs=True)
+
+    def row(**kw):
+        return bd.refs_state(root, **kw)["crops"][0]
+
+    def doc_link():
+        return rf.load_refs(root)["links"][cid]
+
+    def check_of(r, code):
+        return [c["msg"] for c in r["checks"] if c["code"] == code]
+
+    def notes():
+        return rf.resolve_refs(str(folder), one, rf.load_refs(root))["notes"]
+
+    # ── ⑦ 준비: 연결 순서 [guide, side, cut] · 대표 cut · 전부 보내기 → 대표 파일이 사라짐
+    link("fix")
+    link("add", name=guide)
+    link("move", name=guide, to=0)
+    link("main", name=cut)
+    link("move", name=cut, to=2)
+    on = link("set_send_all", send_all=True)
+    check(doc_link()["files"] == [guide, side, cut] and doc_link()["main"] == cut and on["crop"]["pick"] == cut
+          and P.auto_pick_ref("001_panel", [guide, side]) == side, "W1F10 준비: 대표가 맨 뒤인 전부 보내기 영역 · 이름 규칙은 side 를 고른다")
+    refs_bytes = Path(root, rf.REFS_NAME).read_bytes()
+    Path(folder, cut).unlink()  # 이 시험이 만든 레퍼런스(대표 파일이 사라진 경우)
+    a, plain = row(smart_refs=True), row()
+    old_msg = f"대표 파일 {cut} 이 없음(사라짐·보류) — Prepare 가 이름 규칙으로 {side} 을 고름"
+    check(a["send_all"] is True and a["pick"] == guide == plain["pick"] and bd.build_state(root)["crops"][0]["refs"]["main"] == guide,
+          "W1F10 전부 보내는 영역의 대표가 사라지면 pick·refs.main = 연결 순서의 첫 그림(플래그와 무관 — D712)")
+    check(check_of(a, "R-main") == [f"대표 파일 {cut} 이 없음(사라짐·보류) — 전부 보내는 영역이라 연결 순서대로 보냄(첫 그림 {guide})"]
+          and check_of(a, "R-missing") == [f"연결된 파일이 사라짐: {cut}"]
+          and [(f["name"], f["role"], f["missing"]) for f in a["files"]] == [(guide, "aux", False), (side, "aux", False), (cut, "main", True)]
+          and a["match_pick"] == side and Path(root, rf.REFS_NAME).read_bytes() == refs_bytes,
+          "W1F10 R-main 안내 문구 · 파일 행 역할과 고정 풀기 미리보기는 그대로 · refs.json 은 고쳐 쓰지 않음")
+    check(f"대표 파일 없음: {cut} — 전부 보내는 영역이라 연결 순서대로 보냄" in notes(), "W1F10 Import 보고의 대표 없음 한 줄")
+    one = apply()[0]
+    sent = P.spec_from_manifest(one, None, str(folder), {}, ov)["targets"][0]["refs"]
+    check(one["refs_send_all"] is True and "refs_main" not in one and sent == [os.path.join(str(folder), n) for n in (guide, side)]
+          and os.path.basename(sent[0]) == row(smart_refs=True)["pick"] and row(smart_refs=True)["status"] == "same",
+          "W1F10 반영 뒤 실제로 맨 앞에 나가는 그림 = 화면의 대표")
+    link("set_send_all", send_all=False)
+    b = row(smart_refs=True)
+    check(b["pick"] == side and check_of(b, "R-main") == [old_msg] and bd.build_state(root)["crops"][0]["refs"]["main"] == side
+          and f"대표 파일 없음: {cut} — Prepare 가 이름 규칙으로 고름" in notes(),
+          "W1F10 전부 보내기를 끈 영역은 예전대로 이름 규칙 · 예전 문구")
+
+    # ── ⑧ 순수 함수: 새 대표는 디스크에 있는 그림에서 · refs_dir 를 주지 않으면 예전 규칙 · 전부 사라졌으면 예전 규칙
+    def dropped(files, main, name, refs_dir):
+        ln = {"files": list(files), "main": main}
+        bd._drop_name(ln, name, "001_panel", None, refs_dir)
+        return ln
+
+    check(P.auto_pick_ref("001_panel", [guide, cut]) == cut
+          and dropped([side, guide, cut], side, side, None) == {"files": [guide, cut], "main": cut}
+          and dropped([side, guide, cut], side, side, str(folder)) == {"files": [guide, cut], "main": guide},
+          "W1F11 대표가 빠질 때 사라진 파일 대신 디스크에 있는 그림을 대표로(refs_dir 없이 부르면 예전 규칙)")
+    check(dropped([side, cut], side, side, str(folder)) == {"files": [cut], "main": cut}
+          and dropped([side], side, side, str(folder)) == {"files": [], "main": None}
+          and dropped([guide, side, cut], guide, side, str(folder)) == {"files": [guide, cut], "main": guide}
+          and dropped([side, guide], side, cut, str(folder)) == {"files": [side, guide], "main": side},
+          "W1F11 남은 것이 전부 사라졌으면 예전 규칙 · 남은 것이 없으면 null · 대표가 아닌 파일·없는 이름은 대표 그대로")
+    Path(folder, "001_panel_b.png").write_bytes(Path(folder, guide).read_bytes())
+    present = [side, "001_panel_b.png", guide]
+    check(all(dropped(present, n, n, str(folder)) == dropped(present, n, n, None) for n in present),
+          "W1F11 남은 파일이 모두 디스크에 있으면 예전과 같은 대표")
+    Path(folder, "001_panel_b.png").unlink()  # 이 시험이 만든 파일
+
+    # ── ⑧ 라우트: 연결 끊기 · 보류 — 사라진 cut 이 아니라 디스크의 guide 가 대표
+    link("main", name=side)
+    removed = link("remove", name=side)
+    check(doc_link() == {**doc_link(), "files": [guide, cut], "main": guide} and removed["crop"]["pick"] == guide
+          and [f["name"] for f in removed["crop"]["files"] if f["role"] == "main"] == [guide] and not check_of(removed["crop"], "R-main"),
+          "W1F11 연결 끊기: 새 대표는 디스크에 있는 그림(R-main 경고 없음)")
+    one = apply()[0]
+    check(one["refs_main"] == guide and one["refs_auto"] == [guide], "W1F11 반영 뒤 매니페스트의 대표도 그 그림")
+    link("add", name=side)
+    link("main", name=side)
+    held = link("hold", name=side)
+    check(doc_link()["files"] == [guide, cut] and doc_link()["main"] == guide and held["crop"]["pick"] == guide,
+          "W1F11 보류: 새 대표는 디스크에 있는 그림")
+    last = link("remove", name=guide)
+    check(doc_link()["files"] == [cut] and doc_link()["main"] == cut and last["crop"]["pick"] is None
+          and check_of(last["crop"], "R-main") == [f"대표 파일 {cut} 이 없음(사라짐·보류) — Prepare 가 이름 규칙으로 없음 을 고름"],
+          "W1F11 남은 연결 파일이 전부 사라졌으면 예전 규칙(파일이 남았으면 대표는 그 안의 이름 — refs.json 검증 통과)")
+
+
 def wave1a_refs_unit():
     """Wave 1 묶음 1-A 갈래 R — 선택 키의 바이트 호환성·Import·편집·역할 보존."""
     section("Wave 1 묶음 1-A — 레퍼런스 데이터·라우트 (wave1a_refs_unit)")
@@ -71456,6 +71558,7 @@ def wave1a_refs_unit():
         _w1ar_preserve(dp, root, folder)
         _w1ar_ps_role(dp, out / "ps")
         _w1ar_followup(dp, out / "followup")
+        _w1ar_main_gone(dp, out / "main_gone")
         asyncio.run(_w1ar_routes(dp, root, socket=False))
         asyncio.run(_w1ar_routes(dp, root, socket=True))
 
@@ -71983,6 +72086,16 @@ def _w1bc_end_to_end(dp, out):
             first = await write(view)
             plain_text = api.writer_input["prompt"]
             plain = await spec()
+            cropgen = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_cropgen")
+
+            def stale_rows():  # GET /crop_gen 의 prompt_stale 인 영역 — rewrite_needed 가 세는 판정과 같다(D829)
+                rows = {"gpt-image-2.6-sunburst": dp.models.describe("gpt-image-2.6-sunburst")}
+                scope_token = api.bd.set_scope(api.scope)
+                try:
+                    return {r["crop_id"] for r in cropgen._request(api.key, lambda scope: (rows, False))["crops"] if r["prompt_stale"]}
+                finally:
+                    api.bd.reset_scope(scope_token)
+
             await _w1bs_deep_project(api, plain)
             state0 = await api.call("GET", "state")
             check(first["status"] == "written" and plain["state"] == "body" and "project_style" not in plain
@@ -72002,14 +72115,21 @@ def _w1bc_end_to_end(dp, out):
                 check(style.get("summary_ko") == "먹선" and style.get("ref_file") == "붓.png", "W2C5 요약과 파일 이름에서 서러게이트 제거 " + label)
                 check(style.get("source") == "vlm" and style.get("written_at") == "", "W2C5 출처와 작성 시각에서 서러게이트 제거 " + label)
                 conflict = await api.edit({"seen": "old", "active": False}, status=409)
-                check(conflict.get("reason") == "stale" and conflict.get("style") == style,
+                check(conflict.get("reason") == "stale" and conflict.get("style") == style and "rewrite_needed" not in style,
                       "W2C5 낡은 편집 표지에도 같은 화풍 표시값 반환 " + label)
                 await api.call("GET", "state")
                 check(api.path.read_bytes() == raw, "W2C5 조회와 충돌 응답 뒤에도 손으로 고친 파일 바이트 보존 " + label)
             api.path.unlink()  # 이 시험에서 만든 프로젝트 스펙
 
+            before_rows = stale_rows()
             got = await api.describe()
             note = api.reply["style_note_en"]
+            check(before_rows == set() and stale_rows() == {api.cid} and got["rewrite_needed"] == 1
+                  and "rewrite_needed" not in await api.call("GET", "style"),
+                  "W2C6 화풍 추출 저장: 쓸 수 있던 AI 작성본 1개가 다시 작성 대상 — rewrite_needed 1 · GET /style 에는 없음")
+            same = await api.edit({"style_note_en": note, "active": True})
+            check(same["rewrite_needed"] == 0 and (await api.describe())["rewrite_needed"] == 0,
+                  "W2C6 바뀐 것이 없는 저장·이미 낡은 작성본은 세지 않는다 — 0")
             polled = await api.call("GET", "state", {"since_rev": state0["rev"]})
             styled = await spec()
             check(got["status"] == "written" and got["active"] and got["style_note_en"] == note and got["forge_calls"] == 1,
@@ -72032,14 +72152,27 @@ def _w1bc_end_to_end(dp, out):
 
             off = await api.edit({"active": False})
             dropped = await spec()
+            check(off["rewrite_needed"] == 1 and stale_rows() == {api.cid}, "W2C6 끄는 저장도 같은 식으로 센다(화풍으로 쓴 작성본이 낡음)")
             check(off["active"] is False and off["style_note_en"] == note and "project_style" not in dropped
                   and dropped["input_hash"] == plain["input_hash"] and dropped["state"] == "blocked",
                   "W2C5 프로젝트 화풍을 끄면 화풍 없는 지문 — 화풍으로 쓴 작성본은 낡음")
             on = await api.edit({"active": True})
             check(on["active"] is True and (await spec())["state"] == "body", "W2C5 다시 켜면 그 작성본이 다시 유효(재작성 없이)")
+            check(on["rewrite_needed"] == 0 and stale_rows() == set(), "W2C6 작성본이 다시 유효해지는 저장은 0")
+            glossary = api.root / "glossary.json"
+            check(not glossary.exists(), "W2C6 준비: 이 프로젝트에는 용어집 파일이 없다")
+            glossary.write_bytes(b"{")
+            try:
+                unread = await api.edit({"summary_ko": "요약만 고침"})
+                check(unread["rewrite_needed"] is None and unread["summary_ko"] == "요약만 고침" == api.read()["_v2_style"]["summary_ko"]
+                      and (await api.edit({"summary_ko": "요약만 고침"}))["rewrite_needed"] == 0,
+                      "W2C6 판정 재료(용어집)를 읽지 못하면 null — 저장은 된다 · 쓰지 않은 저장은 그때도 0")
+            finally:
+                glossary.unlink()  # 이 시험이 만든 깨진 용어집
 
             edited = await api.edit({"style_note_en": "flat gouache, visible paper grain"})
             moved = await spec()
+            check(edited["rewrite_needed"] == 1, "W2C6 화풍 글을 고친 저장")
             check(edited["source"] == "manual" and moved["project_style"] == edited["style_note_en"] and moved["state"] == "blocked"
                   and moved["input_hash"] not in (plain["input_hash"], styled["input_hash"]),
                   "W2C5 화풍 글을 직접 고치면 작성 지문이 달라짐")
@@ -72052,8 +72185,9 @@ def _w1bc_end_to_end(dp, out):
 
             # 직접 입력 본문: 글·지문은 화풍과 무관하다. project_style 키는 「이 크롭에서 AI 작성을 하면 실릴 화풍」이라 그대로 나온다
             manual = await spec(raw_prompt_override="Repair the rim in @image1.")
-            await api.edit({"active": False})
+            manual_saved = await api.edit({"active": False})
             manual_off = await spec()
+            check(manual_saved["rewrite_needed"] == 0, "W2C6 직접 입력 본문 영역은 세지 않는다")
             check(manual["state"] == "body" and manual["v2"]["prompt"]["source"] == "manual"
                   and manual["project_style"] == edited["style_note_en"] and "project_style" not in manual_off
                   and manual_off["state"] == "body" and manual_off["prompt_en"] == manual["prompt_en"]
@@ -72507,16 +72641,19 @@ async def _w1bs_deep_project(api, plain):
         except RecursionError:
             check(False, "W2C5 깊은 프로젝트 스펙이 영역 스펙 조회를 중단")
         else:
-            check(view == plain, "W2C5 깊은 프로젝트 스펙에서도 화풍 없는 AI 작성본과 같은 조회 결과")
+            check(view == dict(plain, state="blocked", why=P.STYLE_UNREADABLE, prompt_en="") and plain["state"] == "body",
+                  "W2C5 깊은 프로젝트 스펙은 읽지 못함 — 프로젝트 화풍을 따르는 AI 작성본은 막힘(지문·저장값은 그대로 — D826)")
         # Prepare는 화풍을 읽기 전에 별도로 입력 지문(store._spec_paths)을 계산한다.
-        check(api.dp.dprompt.load_style_project(root, api.dp.dvlm) is None, "W2C5 Prepare의 프로젝트 화풍 읽기는 깊은 JSON에서 없음")
+        check(api.dp.dprompt.load_style_project(root, api.dp.dvlm) is None
+              and api.dp.dprompt.read_style_project(root, api.dp.dvlm) == (None, True), "W2C5 Prepare의 프로젝트 화풍 읽기는 깊은 JSON에서 없음·읽지 못함")
         try:
             with api.style.store.manifest_lock(root):
                 inputs, _ = cropgen._prompt_inputs(root, store.load_manifest(root))
         except RecursionError:
             check(False, "W2C5 깊은 프로젝트 스펙이 영역별 생성 설정 조회를 중단")
         else:
-            check(api.cid in inputs and not P.project_style_note(inputs[api.cid][3]), "W2C5 영역별 생성 설정의 프로젝트 화풍 없음")
+            check(api.cid in inputs and not P.project_style_note(inputs[api.cid][3]) and inputs[api.cid][4] is True,
+                  "W2C5 영역별 생성 설정의 프로젝트 화풍 없음·읽지 못함 표지")
         await api.call("GET", "style", status=422)
         check((await api.call("GET", "state"))["style_v"] is None and api.path.read_bytes() == raw,
               "W2C5 깊은 프로젝트 스펙의 상태 지문 null·파일 보존")
@@ -72530,7 +72667,7 @@ async def _w1bs_manual(api):
     check(await api.call("GET", "style") == empty and not api.path.exists(), "W2S2 빈 프로젝트 응답·파일 없음")
     null_state = await api.call("GET", "state")
     check(null_state["style_v"] is None and not api.path.exists(), "W2S2 전체 state 화풍 없음·파일 없음")
-    check(await api.edit({"active": False}) == empty and not api.path.exists(), "W2S2 빈 프로젝트 끄기 무기록")
+    check(await api.edit({"active": False}) == dict(empty, rewrite_needed=0) and not api.path.exists(), "W2S2 빈 프로젝트 끄기 무기록")
     legacy = {"style_note": "legacy finish", "other": [3, 1], "_draft": {"written": {"style_note": "draft"}}}
     api.put(legacy)
     original = api.stamp()
@@ -72566,7 +72703,10 @@ async def _w1bs_manual(api):
     check(await api.edit({"style_note_en": manual["style_note_en"], "active": True}) == v and api.stamp() == stamp,
           "W2S2 같은 글·활성·시각·바이트 무변화")
     stale = await api.edit({"seen": "old", "summary_ko": "다른 창"}, status=409)
-    check(stale["reason"] == "stale" and stale["style"] == v and api.stamp() == stamp, "W2S2 수동 편집 stale의 현재 본문")
+    check(stale["reason"] == "stale" and "rewrite_needed" not in stale["style"] and dict(stale["style"], rewrite_needed=0) == v
+          and api.stamp() == stamp, "W2S2 수동 편집 stale의 현재 본문(충돌 응답의 style 에는 rewrite_needed 가 없다)")
+    check("rewrite_needed" not in await api.call("GET", "style") and v["rewrite_needed"] == 0 == manual["rewrite_needed"],
+          "W2S2 rewrite_needed 는 저장 응답에만 — AI 작성 영역이 없으면 0")
     for malformed in ("wrong", {"active": True, "style_note_en": 2, "summary_ko": [], "source": {},
                                 "ref_file": False, "written_at": 0}, {"active": True, "style_note_en": "x" * 241}):
         api.put({**doc, "_v2_style": malformed})
@@ -72599,7 +72739,7 @@ async def _w1bs_extraction(api):
                     (("GET", "/style"), ("POST", "/style"), ("POST", "/style/describe"))}, "W2S3 플래그 켠 앱의 라우트 셋")
     result = await api.describe()
     view = await api.call("GET", "style")
-    check(result == dict(view, cached=False, status="written", forge_calls=1) and view["active"] and view["source"] == "vlm"
+    check(result == dict(view, cached=False, status="written", forge_calls=1, rewrite_needed=0) and view["active"] and view["source"] == "vlm"
           and view["ref_file"] == api.name and not view["stale_ref"] and all(view[k] == v for k, v in api.reply.items()),
           "W2S3 추출 성공 응답과 읽기 일치")
     check(len(api.fake.calls) == calls + 1 and list(api.fake.calls)[-1] == ("POST", "/api/image/prompt/assist"), "W2S3 작성기 1회만")
@@ -72622,11 +72762,11 @@ async def _w1bs_extraction(api):
           and list(entry) == ["style_note_en", "summary_ko", "extractor", "written_at"], "W2S3 원본 파일 sha256·캐시 필드")
     for active in (False, True):
         toggled = await api.edit({"style_note_en": view["style_note_en"], "active": active})
-        check(toggled == dict(view, active=active, seen=toggled["seen"]) and api.read()["_v2_style"]["cache"] == {sha: entry},
+        check(toggled == dict(view, active=active, seen=toggled["seen"], rewrite_needed=0) and api.read()["_v2_style"]["cache"] == {sha: entry},
               f"W2S3 같은 글·활성 {active}·추출 출처 보존")
     await api.edit({"active": False})
     restored = await api.edit({"active": True})
-    check(restored == dict(view, seen=restored["seen"]), "W2S3 활성만으로 저장된 추출 글·출처 되살림")
+    check(restored == dict(view, seen=restored["seen"], rewrite_needed=0), "W2S3 활성만으로 저장된 추출 글·출처 되살림")
     path.write_bytes(raw + b"changed")
     check((await api.call("GET", "style"))["stale_ref"], "W2S3 레퍼런스 바이트 변경")
     path.unlink()
@@ -72695,7 +72835,8 @@ async def _w1bs_extraction(api):
         check((await api.describe(status=409))["reason"] == "no_backend", "W2S3 mock 우선 프로젝트")
     count = len(api.fake.calls)
     stale = await api.describe(changes={"seen": "old", "force": True}, status=409)
-    check(stale["style"] == cleared and stale["reason"] == "stale" and len(api.fake.calls) == count, "W2S3 Forge 전 stale")
+    check(dict(stale["style"], rewrite_needed=0) == cleared and "rewrite_needed" not in stale and stale["reason"] == "stale"
+          and len(api.fake.calls) == count, "W2S3 Forge 전 stale")
 
 
 async def _w1bs_writer_notes(api):
@@ -73148,6 +73289,29 @@ def _w1bp_rules():
             if source == "manual":
                 check(fingerprint == "b9d8c602cf82269ec93c6dcb", f"W2P3 직접 입력 지문 바이트 보존 {saved_style!r}")
 
+    # 프로젝트 스펙을 읽지 못하는 동안(D826·D827): AI 작성본만 막는다 · 우선순위 = AI 자동 꺼짐 → 읽지 못함 → 낡음 · 지문은 그대로
+    assist_ok = dict(v2, prompt=dict(record, input_hash=old_hash))
+    assist_old = dict(v2, prompt=dict(record, input_hash="old"))
+    direct = dict(v2, prompt=dict(record, source="manual", input_hash=P.v2_input_hash(v2, "m", roles, manual=True)))
+    for label, entry, state, why in (
+        ("유효한 AI 작성본", assist_ok, "blocked", P.STYLE_UNREADABLE), ("낡은 AI 작성본", assist_old, "blocked", P.STYLE_UNREADABLE),
+        ("AI 자동이 꺼진 AI 작성본", dict(assist_ok, ai_auto=False), "blocked", "AI 자동이 꺼져 있습니다 — 영문 프롬프트를 직접 입력해 주세요"),
+        ("직접 입력 본문", direct, "body", None), ("글이 없는 영역", v2, "blocked", P.v2_state(v2, "m", roles, 4)["why"]),
+        ("_v2 없음", None, "template", None), ("잘못된 _v2", {"invalid": "오류"}, "blocked", "오류"),
+    ):
+        got, usual = P.v2_state(entry, "m", roles, 4, style_unreadable=True), P.v2_state(entry, "m", roles, 4)
+        check(got["state"] == state and got["why"] == why and got["input_hash"] == usual["input_hash"]
+              and P.v2_state(entry, "m", roles, 4, style_unreadable=False) == usual
+              and (got == usual or (entry in (assist_ok, assist_old) and got["body"] is None)),
+              f"W2P8 읽지 못하는 동안의 판정 — {label}")
+    check(P.v2_state(assist_ok, "m", roles, 4)["state"] == "body" and "작성본이 낡았습니다" in P.v2_state(assist_old, "m", roles, 4)["why"]
+          and "_project.json" in P.STYLE_UNREADABLE and "다시 작성" not in P.STYLE_UNREADABLE, "W2P8 준비·문구: 재작성으로 이끌지 않는다")
+    for label, crop_note, entry, expected in (
+        ("따름", "", v2, True), ("공백인 크롭 화풍", " \t", v2, True), ("크롭 화풍", "ink", v2, False),
+        ("크롭에서 끔", "", dict(v2, use_project_style=False), False), ("_v2 없음", "", None, False), ("잘못된 _v2", "", {"invalid": "오류"}, False),
+    ):
+        check(P.v2_follows_project_style({"style_note": crop_note}, entry) is expected, f"W2P8 프로젝트 화풍을 따르는 영역 — {label}")
+
 
 def _w1bp_writer(assist, root, view):
     prefix = "Style / Finish guidance (apply rendering finish only; do not alter pose, composition, or subject): "
@@ -73226,9 +73390,23 @@ async def _w1bp_project(dp, out):
     for doc in ({"style_note": "M3.", "_draft": {}}, {"_v2_style": {"active": False, "style_note_en": "Off."}}, {"_v2_style": []}):
         store.write_json_atomic(str(project_path), doc)
         check(await call("GET", "spec", ai) == initial, "W2P5 적용할 프로젝트 화풍이 없으면 GET 응답 불변")
+    check(P.read_style_project(root, dp.dvlm) == ({"_v2_style": []}, False), "W2P8 읽을 수 있는 프로젝트 스펙")
     project_path.write_bytes(b"{")
-    check(await call("GET", "spec", ai) == initial and prepare()[0] == baseline and not stale_crops()
-          and ai_path.read_bytes() == crop_bytes, "W2P5 깨진 프로젝트 JSON은 화풍 없음·크롭 스펙 바이트 보존")
+    broken = await call("GET", "spec", ai)
+    others = [await call("GET", "spec", cid) for cid in (manual, template, own)]
+    jobs, report = prepare()
+    check(P.read_style_project(root, dp.dvlm) == (None, True) and P.load_style_project(root, dp.dvlm) is None
+          and broken == dict(initial, state="blocked", why=P.STYLE_UNREADABLE, prompt_en="") and "project_style" not in broken
+          and stale_crops() == {ai} and ai not in jobs
+          and [line.split("작업 없음 - ", 1)[1] for line in report.splitlines() if ai in line and "작업 없음 - " in line] == [P.STYLE_UNREADABLE]
+          and ai_path.read_bytes() == crop_bytes,
+          "W2P5 깨진 프로젝트 JSON: 프로젝트 화풍을 따르는 AI 작성본은 막힘 — GET /spec·crop_gen·반영이 같은 판정 · 크롭 스펙 바이트 보존")
+    check(others == [direct, base_template, base_own] and base_own["state"] == "body" == direct["state"] and base_template["state"] == "template"
+          and all(jobs[cid] == baseline[cid] for cid in (manual, template, own)),
+          "W2P5 깨진 동안에도 직접 입력·템플릿·자체 화풍 영역의 조회·작업·셀 키는 그대로")
+    project_path.unlink()  # 이 시험이 만든 깨진 프로젝트 스펙 — 파일이 없는 것은 「화풍 없음」이다
+    check(P.read_style_project(root, dp.dvlm) == (None, False) and await call("GET", "spec", ai) == initial and not stale_crops()
+          and prepare()[0] == baseline, "W2P5 파일을 바로잡으면(없음 포함) 재작성 없이 원래 판정·작업으로 돌아간다")
     manifest = store.load_manifest(root)
     before_fp = store.prepare_inputs_fp(root, manifest)
     note = "Dry ink on paper."
