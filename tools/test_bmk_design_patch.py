@@ -75845,6 +75845,9 @@ def wave2b_sync_unit():
             edit_b = _w2b_edited(B["psd"], B["rows"], {B["keys"][0]: _w2b_hole(B["rects"][B["keys"][0]])})
             tb = (await preview(B, edit_b))["token"]
             check(tokens() == sorted([tx, tb]), "W2BS7 계정당 미적용 토큰은 둘까지 — 가장 오래된 것부터 자리를 낸다")
+            failed = await preview(X, edit_b, 422)
+            check(failed.get("reason") == "no_matching_export" and tokens() == sorted([tx, tb]),
+                  "W2BS7 실패한 미리 보기는 다른 프로젝트의 유효한 미리 보기를 밀어내지 않는다(리뷰 1차 #3)")
             await call("POST", "/psd/reimport/cancel", {"root": B["key"], "token": tb, "x": 1}, 400)
             await call("POST", "/psd/reimport/cancel", {"root": B["key"], "token": "zz"}, 400)
             await call("POST", "/psd/reimport/cancel", {"root": B["key"], "token": tb}, 404, account=bob)
@@ -75856,6 +75859,10 @@ def wave2b_sync_unit():
             with patch.object(rounds, "TOKEN_TTL", -1):
                 expired = await call("POST", "/psd/reimport/apply", {"root": A["key"], "token": tx, "seen": {}}, 404)
             check(expired.get("reason") == "token_expired" and tokens() == [], "W2BS7 15분이 지난 토큰: 404 token_expired · 폴더 삭제")
+            ty = (await preview(A, edit1))["token"]
+            with patch.object(rounds, "TOKEN_TTL", -1):
+                await call("GET", "/psd/reimport/exports?root=" + X["key"])
+            check(bool(ty) and tokens() == [], "W2BS7 만료된 미리 보기는 재반입 창을 열 때(Export 목록)도 지워진다(리뷰 1차 #4)")
 
             # ── 서버 전역 잠금(D766) · 상한 · 디스크
             check(rounds._PREVIEW_LOCK.acquire(blocking=False), "W2BS8 미리 보기 잠금은 요청이 끝나면 풀려 있다")
@@ -75919,6 +75926,36 @@ def wave2b_sync_unit():
             check(cross["changed"] == [] and cross["token"] is None and len(reasons) == 2 and all("SO 원본 이름" in r for r in reasons),
                   f"W2BS10 줄마다: 사이드카의 key 와 SO 원본 이름의 key 가 다르면 그 줄을 건너뛴다 {reasons}")
             side.write_bytes(side_before)
+
+            # ── 리뷰 1차 #2: PS 에서 내용을 바꾼 SO(원본 이름이 key 꼴이 아닌 이름)도 그 줄을 건너뛴다 · #7: 건너뛴 까닭에 서버 경로 없음
+            def so_layer(name):
+                return types.SimpleNamespace(smart_object=types.SimpleNamespace(filename=name))
+
+            check(dm.so_key(so_layer("수정본.png")) == "수정본" and dm.so_key(so_layer("C:\\work\\retouch v2.psb")) == "retouch v2"
+                  and dm.so_key(so_layer(xk0 + ".png")) == xk0 and dm.so_key(so_layer("")) is None and dm.so_key(so_layer(None)) is None
+                  and dm.so_key(types.SimpleNamespace()) is None,
+                  "W2BS10 SO 원본 이름: 읽은 이름은 key 꼴이 아니어도 그대로 돌려준다(교체된 SO) · 읽지 못하면 None")
+            real_so_key = dm.so_key
+            with patch.object(dm, "so_key", lambda layer: "수정본" if real_so_key(layer) == xk0 else real_so_key(layer)):
+                swapped = await preview(X, both)
+            check([r["key"] for r in swapped["changed"]] == [xk1] and any("SO 원본 이름" in r["reason"] for r in swapped["skipped"]),
+                  f"W2BS10 내용을 바꾼 SO 의 줄은 가져오지 않고 나머지는 그대로 {swapped['changed']} {swapped['skipped']}")
+            real_import = dm.import_ps_masks
+            gone = os.path.join(str(X["root"]), "masks", "gone.png")
+
+            def leaky(*args, **kwargs):
+                got = real_import(*args, **kwargs)
+                got["skipped"].append({"key": xk0, "label": "L", "reason": f"[Errno 2] No such file or directory: '{gone}'"})
+                return got
+
+            with patch.object(dm, "import_ps_masks", leaky):
+                leak = await preview(X, both)
+            leak_reasons = [r["reason"] for r in leak["skipped"]]
+            check(any("No such file" in r or "gone.png" in r or "경로" in r or "오류" in r for r in leak_reasons[-1:])
+                  and all(str(scope["input"]) not in r and str(X["root"]) not in r and gone not in r for r in leak_reasons),
+                  f"W2BS10 건너뛴 까닭에 서버 경로를 싣지 않는다 {leak_reasons[-1:]}")
+            for tok in {swapped["token"], leak["token"]} - {None}:
+                await call("POST", "/psd/reimport/cancel", {"root": X["key"], "token": tok})
 
             # ── 모호한 Export(D768) · _patch.psd(D770) · 마스크 필터가 구워진 Export
             token = bd.set_scope(scope)
@@ -76213,6 +76250,22 @@ def wave2b_round_unit():
                 a = await call("GET", f"/state?root={made['key']}&since_rev={rev2}")
                 parent_loads = sum(1 for c in loaded.call_args_list if Path(c.args[0]) == proot)
                 check(a["round_info"] == info and signed.call_count == 0 and parent_loads == 0, f"W2BR4 부모가 그대로면 폴링이 부모를 다시 읽지 않는다(stat 캐시) {parent_loads}")
+                pref_file = proot / st.BOARD_PREF_NAME
+                pref_was = pref_file.read_bytes() if pref_file.exists() else None
+                pref_file.write_bytes((pref_was or b"{}") + b"\n")
+                with patch.object(bd, "_composite_sig", return_value="ee" * 8):
+                    moved = await call("GET", f"/state?root={made['key']}&since_rev={rev2}")
+                    moved_row = {r["id"]: r for r in (await call("GET", "/projects"))["projects"]}[made["key"]]["round_info"]
+                if pref_was is None:
+                    pref_file.unlink()
+                else:
+                    pref_file.write_bytes(pref_was)
+                settled = await call("GET", f"/state?root={made['key']}&since_rev={rev2}")
+                check(st.load_manifest(P["root"])["rev"] == pm["rev"] and moved["round_info"]["parent_changed"] is True and moved_row["parent_changed"] is True
+                      and settled["round_info"]["parent_changed"] is False,
+                      "W2BR4 부모의 rev 가 그대로여도 합성본이 달라지면(보드 설정 파일만 바뀜) parent_changed true — 되돌리면 false(리뷰 1차 #5)")
+                signed.reset_mock()
+                loaded.reset_mock()
                 st.update_manifest(P["root"], lambda mm: mm.setdefault("w2b_note", []).append(1))
                 check(st.load_manifest(P["root"])["rev"] == pm["rev"] + 1, "W2BR4 fixture: 부모 rev 만 오름(합성본은 그대로)")
                 signed.reset_mock()
@@ -76316,6 +76369,13 @@ def wave2b_round_unit():
                   and not (rb / "specs").exists() and not (rb / "glossary.json").exists() and (rb / "paint.psd").is_file()
                   and pl.load(str(rb))["export"]["filename_prefix"] == "Bare" and pl.load(str(rb))["prepare"] == pl.defaults(str(rb))["prepare"],
                   f"W2BR8 승계를 끄면 빈 레퍼런스 폴더·기본 설정으로 시작(미반영 확인 없이 올린 그림으로) {bare.get('inherited')}")
+            sheets_only = await upload(P["key"], "SheetsOnly", png, inherit_refs="0", inherit_style="0", inherit_settings="0")
+            rs = root_of("SheetsOnly")
+            sdoc = json.loads((rs / drefs.REFS_NAME).read_text(encoding="utf-8")) if (rs / drefs.REFS_NAME).exists() else {}
+            check(sheets_only["inherited"] == {"refs": 0, "groups": 0, "sheets": 1, "style": False, "settings": False, "auto_full": False}
+                  and list((rs / "refs").iterdir()) == [] and sdoc.get("files") == {} and not sdoc.get("groups") and sdoc.get("links") == {}
+                  and sdoc.get("sheets") == [{"path": "sheets/sheet1.png", "layer": None, "view": None}] and drefs.validate_refs(sdoc) == [],
+                  f"W2BR8 시트만 승계해도 최근 시트 목록은 잇는다(레퍼런스 기록·그룹은 비움 — 리뷰 1차 #6) {sdoc.get('sheets')}")
             with patch.object(rounds.os, "link", side_effect=OSError("cross-device")):
                 copied = await upload(P["key"], "Copied", png)
             rc = root_of("Copied")

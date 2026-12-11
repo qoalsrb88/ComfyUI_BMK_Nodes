@@ -281,6 +281,10 @@ def _export_public(row: dict) -> dict:
 
 
 def _exports(root: str) -> dict:
+    with contextlib.suppress(board._Reject, OSError):  # 재반입 창을 열 때 이 계정의 만료된 미리 보기를 치운다(D767 지연 정리)
+        folder = _stage_home()
+        with _TOKENS_LOCK:
+            _sweep_tokens(folder)
     return {"ok": True, "exports": [_export_public(r) for r in _export_rows(store.load_manifest(root))[:EXPORTS_MAX]]}
 
 
@@ -381,7 +385,9 @@ def _preview_work(root: str, folder: str, token: str, part: str, filename: str, 
             psd = None
         out = {"ok": True, "token": None, "expires_in": 0,
                "export": {"hash": export["hash"], "rev": export.get("rev"), "filename": _export_public(row)["filename"]},
-               "changed": result["changed"], "skipped": result["skipped"], "warnings": result["warnings"], "seen": None}
+               "changed": result["changed"], "warnings": result["warnings"], "seen": None,
+               "skipped": [dict(s, reason=board.public_error(s["reason"], board.current_scope())) if isinstance(s.get("reason"), str) else s
+                           for s in result["skipped"]]}  # 파일을 못 읽은 줄의 까닭에는 OS 오류 글(서버 경로)이 실릴 수 있다
         if not staged:
             return out  # 가져올 것이 없다 — 토큰을 남기지 않는다(부르는 쪽이 폴더를 지운다)
         keys = [s["key"] for s in staged]
@@ -403,6 +409,8 @@ def _preview_work(root: str, folder: str, token: str, part: str, filename: str, 
         store.write_json_atomic(os.path.join(tdir, "meta.json"), {
             "schema": _STAGE_SCHEMA, "token": token, "root_key": rk, "account": scope.get("account"), "org": scope.get("org"),
             "created": time.time(), "filename": filename, "export": out["export"], "seen": seen, "items": rows})
+        with _TOKENS_LOCK:  # 실패한 올리기가 다른 프로젝트의 유효한 미리 보기를 밀어내지 않게, 자리 내기는 여기서(새 토큰은 _CLAIMED 라 빠진다)
+            _sweep_tokens(folder, root_key=rk)
         return dict(out, token=token, expires_in=TOKEN_TTL, seen=seen)
     finally:
         psd = None
@@ -439,7 +447,7 @@ async def _preview(request, max_upload: int) -> dict:
         def begin():
             with _TOKENS_LOCK:
                 home_dir = _stage_home(create=True)
-                _sweep_tokens(home_dir, root_key=rk)
+                _sweep_tokens(home_dir)  # 만료된 것만 — 이전 미리 보기를 대신하는 것은 새 것이 다 만들어진 뒤(_preview_work)
                 os.mkdir(_token_dir(home_dir, token))
                 _CLAIMED.add(token)  # 만드는 동안에는 정리·적용·취소가 건드리지 않는다
             return home_dir
@@ -688,7 +696,13 @@ def _parent_refs_dir(parent: str, m: dict) -> str:
 
 def _inherit_plan(parent: str, m: dict, opts: dict) -> dict:
     """승계할 것을 부모에서 읽어 둔다(쓰지 않음). 파일 수가 상한을 넘으면 400(D774). 읽지 못한 것은 notes 에 적고 그 항목만 뺀다."""
-    plan = {"refs": [], "refs_doc": None, "sheets": [], "style": None, "glossary": None, "settings": None, "notes": []}
+    plan = {"refs": [], "refs_doc": None, "sheets_doc": None, "sheets": [], "style": None, "glossary": None, "settings": None, "notes": []}
+    doc = None
+    if opts["inherit_refs"] or opts["inherit_sheets"]:
+        try:
+            doc = drefs.load_refs(parent)
+        except ValueError:
+            plan["notes"].append("부모의 레퍼런스 연결 파일을 읽지 못해 역할·그룹·최근 시트 목록은 승계하지 않았습니다")
     if opts["inherit_refs"]:
         refs_dir = _parent_refs_dir(parent, m)
         for name, path, size in _plain_files(refs_dir, store.REF_EXTS, parent):
@@ -700,14 +714,10 @@ def _inherit_plan(parent: str, m: dict, opts: dict) -> dict:
         if len(plan["refs"]) > INHERIT_REFS_MAX:
             raise _reject(400, f"레퍼런스 파일이 {INHERIT_REFS_MAX}개를 넘어 승계할 수 없습니다({len(plan['refs'])}개) — 정리하거나 레퍼런스 승계를 "
                                "끄고 다시 시도하세요", "too_many_files")
-        try:
-            doc = drefs.load_refs(parent)
-        except ValueError:
-            doc = None
-            plan["notes"].append("부모의 레퍼런스 연결 파일을 읽지 못해 역할·그룹은 승계하지 않았습니다")
         if doc is not None and drefs.same_refs_dir(doc["refs_dir"], refs_dir):
             plan["refs_doc"] = doc
     if opts["inherit_sheets"]:
+        plan["sheets_doc"] = doc
         plan["sheets"] = _plain_files(os.path.join(parent, "sheets"), drefs.SHEET_EXTS, parent)
         if len(plan["sheets"]) > INHERIT_SHEETS_MAX:
             raise _reject(400, f"시트 파일이 {INHERIT_SHEETS_MAX}개를 넘어 승계할 수 없습니다({len(plan['sheets'])}개) — 정리하거나 시트 승계를 "
@@ -862,19 +872,19 @@ def _inherit_file(src: str, dst: str) -> bool:
         return False
 
 
-def _inherit_refs_doc(doc: dict, refs_dir: str, names: set, sheets: set) -> dict:
+def _inherit_refs_doc(doc: dict, refs_dir: str, names: set, sheets: set, *, with_refs: bool = True) -> dict:
     """부모 refs.json → 새 라운드의 것(D773): files(역할 ref_role 포함 — 승계한 파일의 기록만, 보류 기록 제외)와 groups 는 잇고,
     links·held·deleted 는 비우고 rev 0·refs_dir = 새 폴더. 크롭에 묶인 기록(for = 크롭 ID)은 새 라운드에 그 크롭이 없으므로 보관함 것으로
-    (for null). sheets(최근 시트)는 승계한 sheets/ 파일을 가리키는 것만."""
+    (for null). sheets(최근 시트)는 승계한 sheets/ 파일을 가리키는 것만. with_refs=False(레퍼런스 승계를 끔)면 files·groups 는 비운다."""
     out = drefs.new_refs(refs_dir)
-    for key, rec in doc.get("files", {}).items():
+    for key, rec in (doc.get("files", {}) if with_refs else {}).items():
         if "/" in key or drefs.ref_key(key) not in names or not isinstance(rec, dict):
             continue
         rec = copy.deepcopy(rec)
         if rec.get("for") is not None:
             rec["for"] = None
         out["files"][key] = rec
-    if doc.get("groups"):
+    if with_refs and doc.get("groups"):
         out["groups"] = copy.deepcopy(doc["groups"])
     out["sheets"] = [copy.deepcopy(s) for s in doc.get("sheets", []) if isinstance(s, dict) and s.get("path") in sheets]
     return out
@@ -902,8 +912,10 @@ def _round_finish(state: dict, target: str) -> dict:
         inherited["sheets"] = len(plan["sheets"])
     if copied:
         notes.append(f"파일 {copied}개는 하드링크가 되지 않아 복사했습니다")
-    if plan["refs_doc"] is not None:
-        doc = _inherit_refs_doc(plan["refs_doc"], os.path.join(root, "refs"), names, sheets)
+    source_doc = plan["refs_doc"] if plan["refs_doc"] is not None else plan["sheets_doc"]
+    doc = None if source_doc is None else _inherit_refs_doc(source_doc, os.path.join(root, "refs"), names, sheets,
+                                                             with_refs=plan["refs_doc"] is not None)
+    if doc is not None and (plan["refs_doc"] is not None or doc["sheets"]):
         try:
             drefs.validate_refs(doc)
             store.write_json_atomic(os.path.join(tmp, drefs.REFS_NAME), doc)

@@ -8758,9 +8758,9 @@ def _round_parent_root(meta: dict) -> str | None:
 def round_info(root: str, *, precise: bool = True) -> dict | None:
     """라운드 프로젝트(round_meta.json 있음)의 계보 요약 — 없으면 None(state·목록에 키를 싣지 않는다).
     parent_key = 부모 폴더의 지금 보드 키([이전 라운드 열기] 용 — 부모가 없으면 분기 때의 키), parent_rev = 분기 때 부모 매니페스트 rev.
-    parent_changed: 부모 rev 가 분기 때와 같으면 false. 다르면 precise(GET /state)일 때 부모의 ★ 합성 서명을 분기 때 서명과 대조해 같으면
-    false(후보 생성처럼 합성본이 그대로인 쓰기) — 분기 때 서명이 없으면 rev 만 본다. precise=False(GET /projects)는 서명을 계산하지 않는다
-    (rev 비교 — 같은 부모 상태에 대해 GET /state 가 이미 남긴 답이 있으면 그 답).
+    parent_changed: precise(GET /state)면 부모의 ★ 합성 서명을 분기 때 서명과 대조한다 — rev 만 오르고 합성본이 같으면(후보 생성 등) false,
+    rev 가 그대로여도 합성본이 달라졌으면(보드 설정 파일만 바뀌는 길 — 분석 설정·마지막 Export 선택) true. 분기 때 서명이 없으면(올린 그림)
+    rev 만 본다. precise=False(GET /projects)는 서명을 계산하지 않는다(rev 비교 — 같은 부모 상태에 대해 GET /state 가 이미 남긴 답이 있으면 그 답).
     부모 매니페스트·보드 설정 파일의 stat 이 같은 동안은 부모를 다시 읽지 않는다(폴링 — D775). 부모를 못 읽으면 parent_missing."""
     meta = _round_meta(root)
     if meta is None:
@@ -8789,15 +8789,15 @@ def round_info(root: str, *, precise: bool = True) -> dict | None:
         return out
     changed = rev != meta["parent_rev"]
     want = meta["parent_composite_sig"]
-    if changed and want is not None and (precise or want in sigs):  # 목록(precise=False)은 계산하지 않고, state 가 남긴 답이 있으면 그것을 쓴다
+    if want is not None and (precise or want in sigs):  # 목록(precise=False)은 계산하지 않고, state 가 남긴 답이 있으면 그것을 쓴다
         if want not in sigs:
             try:
                 pm = pm if pm is not None else store.load_manifest(parent)
                 key = store.root_key(parent)
                 _ensure_pref(key, parent)
                 same = bool(pm.get("base")) and _composite_sig(parent, pm, _PREF.get(key)) == want
-            except Exception:  # 서명을 만들 수 없는 부모(파일 없음 등) — rev 가 달라졌으니 바뀐 것으로 본다
-                same = False
+            except Exception:  # 서명을 만들 수 없는 부모(파일 없음 등) — rev 로 판정한다
+                same = not changed
             sigs = dict(sigs, **{want: same})
         changed = not sigs[want]
     with _ROUND_MEMO_LOCK:

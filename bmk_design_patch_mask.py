@@ -374,15 +374,13 @@ def export_mask(root: str, snapshot: dict, row: dict, mask_source: str, *, use_r
         raise ValueError(f"Export 때 마스크를 다시 만들 수 없음: {e or '후보·크롭 기록 없음'}") from e
 
 
-_SO_KEY_RE = re.compile(r"[A-Za-z0-9_\-]{1,96}")  # 후보 key 의 꼴(Export 가 SO 원본 이름으로 심는다)
-
-
 class PSDReadError(ValueError):
     """PS 가져오기에서 PSD 전체를 읽지 못함 — 보드는 422로 전달한다."""
 
 
 def so_key(layer) -> str | None:
-    """Export 가 SO 에 심은 원본 파일 이름(<후보 key>.<확장자>)의 key — 이름이 없거나 key 꼴이 아니면 None."""
+    """Export 가 SO 에 심은 원본 파일 이름(<후보 key>.<확장자>)에서 확장자를 뗀 이름 — 원본 이름을 읽을 수 없으면 None.
+    PS 에서 SO 의 내용을 다른 파일로 바꾸면 그 파일의 이름이 나온다(후보 key 와 다르다 — 대조는 부르는 쪽이 한다)."""
     try:
         name = layer.smart_object.filename
     except Exception:  # psd-tools 가 SO 자료를 읽지 못하는 꼴(외부 편집·손상)
@@ -390,7 +388,7 @@ def so_key(layer) -> str | None:
     if not isinstance(name, str):
         return None
     stem = os.path.splitext(name.replace("\\", "/").rsplit("/", 1)[-1])[0]
-    return stem if _SO_KEY_RE.fullmatch(stem) else None
+    return stem or None
 
 
 def import_ps_masks(root: str, psd_path: str, sidecar: dict, *, manifest: dict, target: Callable,
@@ -464,7 +462,7 @@ def import_ps_masks(root: str, psd_path: str, sidecar: dict, *, manifest: dict, 
             if layer.kind != "smartobject":
                 raise ValueError("pixel 모드 Export 등 SO 매핑 불가 — Candidate In 수확 이용")
             if check_so_key and (embedded := so_key(layer)) is not None and embedded != key:
-                raise ValueError("SO 원본 이름이 이 Export 의 후보와 다름 — 다른 Export·다른 프로젝트의 PSD")
+                raise ValueError("SO 원본 이름이 이 Export 의 후보와 다름 — 다른 Export·다른 프로젝트의 PSD 이거나 PS 에서 SO 의 내용을 바꿈")
             group = layer.parent
             if group_counts.get(id(group), 0) > 1:
                 raise ValueError("여러 ★가 같은 그룹 마스크를 가리킴 — 관련 행 모두 매핑 불가")
