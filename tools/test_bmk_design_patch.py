@@ -76537,10 +76537,12 @@ def bridge3d_unit():
     bridge_meta.json) · 캔버스 모드 · v1.0 번들 · 사각형 보정 · 다중 레퍼런스 계약(역할·다중 전송·그룹) · 전체 화면 크롭 · 거절(요청·ZIP 경로·
     링크·암호·압축·크기·manifest·그림)마다 프로젝트·임시 파일 0 · 실패 롤백 · 기존 프로젝트 바이트 불변 · 첫 Import. --quick 포함."""
     section("3D 번들 임포트 브리지 (bridge3d_unit)")
+    import errno
     import stat
     import zipfile
     from tempfile import mkdtemp
     from unittest.mock import Mock, patch
+    from PIL import ImageFilter
 
     dp = _dp_package()
     bd, st = dp.board, dp.store
@@ -76580,8 +76582,56 @@ def bridge3d_unit():
     check("extractall" not in src and ".extract(" not in src and "unpack_archive" not in src, "B3D0 구조: ZIP 을 디스크에 풀지 않는다(extract 없음)")
     check(not re.search(r"https?://|\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|[A-Za-z]:[\\/]{1,2}[A-Za-z]", src), "B3D0 구조: 모듈에 주소·IP·로컬 경로 없음")
 
+    # ── 도우미: 한도 장부 · 16비트 회색 · 해상도가 다른 패스의 사각형 · 띠 단위 합성 · 소품 자르기
+    with patch.object(bridge, "MAX_EXTRACT_TOTAL", 10), patch.object(bridge, "MAX_DECODE_BYTES", 40):
+        book = bridge._Budget()
+        book.took(10), book.wrote(10), book.take(5, 2)
+        for label, spend in (("읽기", lambda: book.took(1)), ("쓰기", lambda: book.wrote(1)), ("래스터", lambda: book.take(1, 1))):
+            try:
+                spend()
+                check(False, f"B3D0 한도 장부 {label}: 넘었는데 거절하지 않음")
+            except bd._Reject as e:
+                check(e.status == 413 and e.extra.get("reason") == "too_large", f"B3D0 한도 장부 {label}: 한도까지는 받고 넘으면 413 too_large")
+    gray16 = Image.fromarray(np.array([[0, 30000, 65535]], np.uint16))
+    rgb8 = Image.new("RGB", (2, 2), (1, 2, 3))
+    check(gray16.mode.startswith("I;16") and bridge._to8(gray16).mode == "L" and list(bridge._to8(gray16).getdata()) == [0, 117, 255]
+          and bridge._to8(rgb8) is rgb8 and list(bridge._to8(Image.fromarray(np.array([[-5, 30000, 70000]], np.int32))).getdata()) == [0, 117, 255],
+          "B3D0 16비트 회색은 8비트로 줄인다(255 위를 자르지 않음) · 그 밖의 모드는 그대로")
+    check(bridge._pixel_box([20, 30, 90, 200], (160, 240), (160, 240)) == (20, 30, 90, 200)
+          and bridge._pixel_box([20, 30, 90, 200], (160, 240), (80, 120)) == (10, 15, 45, 100)
+          and bridge._pixel_box([-5, -5, 0, 0], (160, 240), (160, 240)) == (0, 0, 1, 1)
+          and bridge._pixel_box([150.4, 10, 1e12, 1e12], (160, 240), (320, 480)) == (301, 20, 320, 480),
+          "B3D0 사각형: 렌더 좌표 → 그 그림의 픽셀(해상도가 달라도 같은 자리 · 그림 안 · 1픽셀 이상)")
+    rng = np.random.default_rng(9)
+    pass_img = Image.fromarray(rng.integers(0, 256, (40, 30, 3), dtype=np.uint8))
+    mask_a = rng.integers(0, 256, (40, 30), dtype=np.uint8)
+    alphas = {"a": (5.0, rng.integers(0, 256, (40, 30), dtype=np.uint8)), "b": (3.0, rng.integers(0, 256, (40, 30), dtype=np.uint8)),
+              "c": (4.0, rng.integers(0, 256, (20, 15), dtype=np.uint8))}
+    whole = [0, 0, 30, 40]
+    with patch.object(bridge, "_BAND_ROWS", 7):
+        banded = np.asarray(bridge._crop_guide(pass_img, "lineart", whole, (30, 40), mask_a, bridge._Budget()))
+        vis_banded = bridge._visible_mask("a", whole, (30, 40), alphas)
+    plain = np.asarray(bridge._crop_guide(pass_img, "lineart", whole, (30, 40), mask_a, bridge._Budget()))
+    m = mask_a.astype(np.float64)[..., None] / 255.0
+    exact = np.rint(np.asarray(pass_img, dtype=np.float64) * m + 255.0 * (1.0 - m)).astype(np.uint8)
+    mine = np.asarray(Image.fromarray(alphas["a"][1]).filter(ImageFilter.MaxFilter(5)), dtype=np.float64)
+    front = np.asarray(Image.fromarray(alphas["b"][1]).filter(ImageFilter.MaxFilter(9)), dtype=np.float64)
+    check(np.array_equal(banded, plain) and np.array_equal(plain, exact) and bridge._BAND_ROWS >= 64
+          and np.array_equal(vis_banded, bridge._visible_mask("a", whole, (30, 40), alphas))
+          and np.array_equal(vis_banded, np.rint(mine * (255.0 - front) / 255.0).astype(np.uint8))
+          and np.array_equal(bridge._visible_mask("b", whole, (30, 40), alphas), np.asarray(Image.fromarray(alphas["b"][1]).filter(ImageFilter.MaxFilter(5))))
+          and bridge._visible_mask("zz", whole, (30, 40), alphas) is None
+          and np.array_equal(np.asarray(bridge._crop_guide(pass_img, "openpose_2d", whole, (30, 40), mask_a, bridge._Budget())), np.asarray(pass_img)),
+          "B3D0 마스크 합성: 띠로 나눠도 같은 값(정확한 반올림) · 앞 인물만 뺀다(해상도가 다른 알파는 건너뜀) · 포즈 패스는 가리지 않음")
+    props, cut = bridge._stage_props([{"id": f"p{i}"} for i in range(5000)] + ["junk"], None)
+    few, cut_few = bridge._stage_props(["junk", {"id": "a"}, 3, {"label": "이름"}], {"stage_props": [{"id": "spec"}]})
+    from_spec, _ = bridge._stage_props([], {"stage_props": [{"id": "spec", "kind": "plane"}]})
+    check(len(props) == 128 and cut is True and props[-1]["id"] == "p127" and cut_few is False and [x["id"] for x in few] == ["a", "prop_04"]
+          and few[1]["label"] == "이름" and [(x["id"], x["kind"]) for x in from_spec] == [("spec", "plane")],
+          "B3D0 스테이지 소품: 128개에서 멈춤(잘랐다고 알림) · 객체가 아닌 항목은 건너뜀 · 비었으면 장면 명세의 것")
+
     good = _b3d_bundle(psd_bytes=300_000)
-    old = _b3d_bundle(version="1.0")
+    old = _b3d_bundle(version="1.0", raw=[("passes/", b"", 0, zipfile.ZIP_STORED), ("solo_crops/", b"", (0o40755 << 16) | 0x10, zipfile.ZIP_STORED)])
 
     def member(name, data=good):
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -76845,6 +76895,9 @@ def bridge3d_unit():
                 ("빈 경로 조각", {"data": _b3d_bundle(raw=[("passes//x.png", png, 0, DEF)])}, 400, "bad_bundle"),
                 ("폴더 항목의 ..", {"data": _b3d_bundle(raw=[("../up/", b"", 0, zipfile.ZIP_STORED)])}, 400, "bad_bundle"),
                 ("심볼릭 링크", {"data": _b3d_bundle(raw=[("link.png", b"passes/lineart.png", link, DEF)])}, 400, "bad_bundle"),
+                ("링크 표시가 붙은 폴더 항목", {"data": _b3d_bundle(raw=[("linkdir/", b"", link, zipfile.ZIP_STORED)])}, 400, "bad_bundle"),
+                ("폴더 항목 중복", {"data": _b3d_bundle(raw=[("dup/", b"", 0, zipfile.ZIP_STORED)] * 2)}, 400, "bad_bundle"),
+                ("파일과 같은 이름의 폴더 항목", {"data": _b3d_bundle(raw=[("manifest.json/", b"", 0, zipfile.ZIP_STORED)])}, 400, "bad_bundle"),
                 ("암호 표시", {"data": encrypted}, 400, "bad_bundle"),
                 ("중복 이름", {"data": _b3d_bundle(raw=[("passes/lineart.png", png, 0, DEF)])}, 400, "bad_bundle"),
                 ("BZIP2 압축", {"data": _b3d_bundle(raw=[("x.png", png, 0, zipfile.ZIP_BZIP2)])}, 400, "bad_bundle"),
@@ -76948,9 +77001,45 @@ def bridge3d_unit():
                   and not any(st.root_key(str(root_of(f"Roll{i}"))) in listed for i in range(1, 5)) and "error" in moved,
                   f"B3D9 실패 롤백: 도중 실패·옮긴 뒤 실패({seen_moved})·메모리 부족 모두 프로젝트·임시 파일 0 · 목록에 없음 {leftovers()}")
 
+            # ── 16비트 회색 원화 · 렌더와 해상도가 다른 패스(같은 자리를 자른다)
+            half_pose = texture(120, 80, 36)
+            half_line = np.full((120, 80, 3), 255, np.uint8)
+            half_line[15:100, 10:45] = 0
+            odd = _b3d_bundle(extra={"passes/clay_strobe.png": png_bytes(np.full((H, W), 30000, np.uint16)),
+                                     "passes/openpose_2d.png": png_bytes(half_pose), "passes/lineart.png": png_bytes(half_line)})
+            odd_made = await post("Odd", odd, canvas_mode="render")
+            ro = root_of("Odd")
+            odd_flat = np.asarray(Image.open(ro / "Odd_base.psd").convert("RGB"))
+            odd_pose = np.asarray(Image.open(ro / "refs" / "3d_hero_openpose_2d.png").convert("RGB"))
+            odd_line = np.asarray(Image.open(ro / "refs" / "3d_hero_lineart.png").convert("RGB"))
+            check(odd_made.get("ok") is True and odd_flat.shape == (H, W, 3) and np.all(odd_flat == 117) and "투명한 곳은 흰색으로 채웠습니다" not in odd_made["notes"],
+                  f"B3D9a 16비트 회색 원화: 중간 밝기가 남는다(흰색으로 잘리지 않음) {np.unique(odd_flat)[:4]}")
+            check(np.array_equal(odd_pose, half_pose[15:100, 10:45]) and odd_line.shape == (85, 35, 3) and tuple(odd_line[42, 20]) == (0, 0, 0)
+                  and tuple(odd_line[0, 0]) == (255, 255, 255) and read_json(ro / drefs.REFS_NAME)["files"]["3d_hero_openpose_2d.png"]["size"] == [35, 85],
+                  f"B3D9a 절반 해상도 패스: crop_box 를 그 그림의 픽셀로 환산해 같은 자리를 자른다 {odd_pose.shape} {odd_line[42, 20]}")
+
+            # ── 증폭 막기: 같은 그림을 인물마다 되풀이 · 가이드 래스터도 예산에 · 쓰는 도중 디스크가 참
+            def crowd(man):
+                man["characters"] += [{"id": f"x{i}", "solo_crop_png": "solo_crops/hero.png", "crop_box": [0, 0, W, H]} for i in range(40)]
+
+            with patch.object(bridge, "MAX_EXTRACT_TOTAL", total):
+                repeat = await post("Amp1", _b3d_bundle(edit=crowd), 413)
+            unit = W * H * 4
+            small = (70 * 170 + 70 * 160) * 4
+            with patch.object(bridge, "MAX_DECODE_BYTES", 11 * unit + small + 1000):
+                lean = await post("Lean", good, crop_pass_guides="0")
+                heavy = await post("Amp2", good, 413)
+            with patch.object(bridge, "_save_new", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                full_disk = await post("Amp3", good, 507)
+            check(repeat.get("reason") == "too_large" == heavy.get("reason") and lean.get("ok") is True and full_disk.get("reason") == "disk_low"
+                  and not any(root_of(f"Amp{i}").exists() for i in range(1, 4)) and leftovers() == [],
+                  f"B3D9b 같은 멤버를 되풀이해 읽기·쓰기를 불리면 413 · 잘라 만든 가이드도 래스터 예산에 든다 · 쓰는 도중 디스크가 차면 507 disk_low "
+                  f"{[x.get('reason') for x in (repeat, heavy, full_disk)]}")
+            listed = {row["id"] for row in (await call("GET", "/projects"))["projects"]}
+
             # ── 다른 프로젝트는 바이트 그대로(D818) · 성공한 것만 목록에
             check(_w2b_tree(keep["root"]) == keep_tree and (r / bridge.BRIDGE_META_NAME).read_bytes() == meta_bytes
-                  and {made["key"], rend["key"], v10["key"], mess["key"], fit["key"], titled["key"]} <= listed and leftovers() == [],
+                  and {made["key"], rend["key"], v10["key"], mess["key"], fit["key"], titled["key"], odd_made["key"], lean["key"]} <= listed and leftovers() == [],
                   "B3D10 가져오기는 기존 프로젝트를 건드리지 않는다(파일 해시 동일) · 임시 폴더 비어 있음")
 
         # ── 다중 레퍼런스 계약 + 전체 편집이 켜진 서버(D812 · D813)

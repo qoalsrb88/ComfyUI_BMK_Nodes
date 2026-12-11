@@ -17,16 +17,20 @@
 - 출처·카메라·ID 색          → bridge_meta.json(읽기 전용 기록 — project_meta.json 은 만들지도 고치지도 않는다, D814)
 번들의 .psd 는 읽지 않는다(디스크 절감). 번들 ZIP 은 읽은 직후 지운다 — 성공·실패 모두 서버에 남지 않는다.
 
-안전(D808): ZIP 은 디스크에 풀지 않고 필요한 멤버만 메모리로 읽는다. 멤버 이름(역슬래시·':'·절대 경로·'..'·제어 문자)·심볼릭 링크·
-암호·중복 이름·STORED/DEFLATED 밖의 압축은 번들 전체를 거절한다. 파일 수 ≤ MAX_MEMBERS, .psd 밖 멤버 하나 ≤ MAX_MEMBER, 합 ≤
-MAX_EXTRACT_TOTAL. 그림은 PNG 만, 한 장의 크기는 board 의 새 프로젝트 한도(긴 변·넓이), 요청 하나가 디코드하는 래스터의 합은
-MAX_DECODE_BYTES 까지.
+안전(D808): ZIP 은 디스크에 풀지 않고 필요한 멤버만 메모리로 읽는다. 항목(폴더 항목 포함)의 이름(역슬래시·':'·절대 경로·'..'·제어
+문자)·심볼릭 링크·암호·중복 이름·STORED/DEFLATED 밖의 압축은 번들 전체를 거절한다. 항목 수 ≤ MAX_MEMBERS, .psd 밖 멤버 하나 ≤
+MAX_MEMBER, 합 ≤ MAX_EXTRACT_TOTAL — 실제로 읽은 바이트의 합과 레퍼런스로 쓴 바이트의 합도 각각 그 값까지(같은 멤버를 여러 번
+가리키는 manifest 가 불리지 못한다). 그림은 PNG 만, 한 장의 크기는 board 의 새 프로젝트 한도(긴 변·넓이), 요청 하나가 펼치는
+래스터(디코드 · 키운 원화 · 잘라 만든 가이드)의 합은 MAX_DECODE_BYTES 까지.
+
+응답을 받기 전에 연결이 끊겨도 변환은 끝까지 간다(새 프로젝트·다음 라운드와 같다) — 다시 올리면 409 name_exists 이고, 목록에 이미 있다.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -74,7 +78,8 @@ MAX_MEMBERS = 128                        # D808 — ZIP 의 항목 수
 MAX_JSON_MEMBER = 16 * 1024 ** 2         # manifest.json · scene_spec_v2.json
 MAX_CD_BYTES = MAX_MEMBERS * 1024        # 중앙 디렉터리 크기 — 항목 수를 세기 전에 zipfile 이 만드는 객체 수를 묶는다
 MAX_CHARACTERS = MAX_MEMBERS             # characters · stage_props 항목 수(파일 수 상한과 같은 값)
-MAX_DECODE_BYTES = 2 * 1024 ** 3         # 요청 하나가 디코드하는 래스터(w × h × 4)의 합 — board._MAX_UPLOAD 와 같은 값
+MAX_DECODE_BYTES = 2 * 1024 ** 3         # 요청 하나가 펼치는 래스터(w × h × 4)의 합 — board._MAX_UPLOAD 와 같은 값
+_BAND_ROWS = 512                         # 마스크 합성을 나눠 하는 띠의 높이(임시 배열 크기를 묶는다)
 FULL_PASSES = ("lineart", "normal_map", "depth_mist", "openpose_2d")   # refs/3d_full_<패스>.png 로 두는 전체 패스
 CROP_PASSES = ("lineart", "normal_map", "openpose_2d")                 # 인물마다 crop_box 로 잘라 두는 패스
 CROP_TARGET = "character full body"      # D810 — 크롭의 타깃 A 문구(영문 고정)
@@ -204,16 +209,17 @@ def _members(zf: zipfile.ZipFile) -> dict:
     infos = zf.infolist()
     if len(infos) > MAX_MEMBERS:
         raise _reject(400, f"3D 번들 ZIP 의 파일이 너무 많습니다({MAX_MEMBERS}개까지)", "bad_bundle")
-    members, total = {}, 0
+    members, seen, total = {}, set(), 0
     for info in infos:
         raw = info.orig_filename
-        if raw.endswith("/"):  # 폴더 항목 — 이름만 본다
-            _member_name(raw[:-1])
-            continue
-        name = _member_name(raw)
-        if (stat.S_ISLNK((info.external_attr >> 16) & 0xFFFF) or info.flag_bits & 0x1 or name in members
+        folder = raw.endswith("/")
+        name = _member_name(raw[:-1] if folder else raw)
+        if (stat.S_ISLNK((info.external_attr >> 16) & 0xFFFF) or info.flag_bits & 0x1 or name in seen
                 or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
             raise _reject(400, _BAD_MEMBER, "bad_bundle")
+        seen.add(name)
+        if folder:  # 폴더 항목 — 검사는 파일과 같이 하고, 읽을 것은 없다
+            continue
         if not name.lower().endswith(".psd"):  # .psd 는 읽지 않는다 — 크기도 세지 않는다
             total += info.file_size
             if info.file_size > MAX_MEMBER or total > MAX_EXTRACT_TOTAL:
@@ -249,8 +255,34 @@ def _bundle(path: str):
         zf.close()
 
 
-def _read(zf: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) -> bytes:
-    """멤버 하나를 메모리로(limit 바이트까지 — 넘으면 413). 깨진 압축·CRC 는 400."""
+class _Budget:
+    """요청 하나의 한도 장부 — 넘으면 413.
+    - 펼치는 래스터(디코드한 그림 · 키운 원화 · 잘라 만든 가이드)의 w × h × 4 합 ≤ MAX_DECODE_BYTES
+    - ZIP 에서 읽은 바이트의 합 ≤ MAX_EXTRACT_TOTAL · 레퍼런스로 쓴 바이트의 합 ≤ MAX_EXTRACT_TOTAL
+      (manifest 가 같은 멤버를 여러 번 가리키거나 넓은 사각형을 인물마다 되풀이해 읽기·쓰기를 불리지 못하게)"""
+
+    def __init__(self):
+        self.pixels = self.read = self.written = 0
+
+    def take(self, w: int, h: int) -> None:
+        self.pixels += int(w) * int(h) * 4
+        if self.pixels > MAX_DECODE_BYTES:
+            raise _reject(413, _BIG_IMAGES, "too_large")
+
+    def took(self, size: int) -> None:
+        self.read += size
+        if self.read > MAX_EXTRACT_TOTAL:
+            raise _reject(413, _BIG_BUNDLE, "too_large")
+
+    def wrote(self, size: int) -> None:
+        self.written += size
+        if self.written > MAX_EXTRACT_TOTAL:
+            raise _reject(413, _BIG_BUNDLE, "too_large")
+
+
+def _read(zf: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int, budget: _Budget) -> bytes:
+    """멤버 하나를 메모리로(limit 바이트까지 — 넘으면 413 · 읽은 만큼 장부에 적는다). 깨진 압축·CRC 는 400."""
+    budget.took(min(info.file_size, limit + 1))  # 풀기 전에 선언 크기로 먼저 본다(ZipExtFile 은 선언 크기까지만 준다)
     try:
         with zf.open(info) as f:
             data = f.read(limit + 1)
@@ -261,27 +293,31 @@ def _read(zf: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) -> bytes:
     return data
 
 
-def _json_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo):
+def _json_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo, budget: _Budget):
     """JSON 멤버 → 값. 크기 초과는 413, 읽지 못하면 ValueError."""
     if info.file_size > MAX_JSON_MEMBER:
         raise _reject(413, _BIG_BUNDLE, "too_large")
-    raw = _read(zf, info, MAX_JSON_MEMBER)
+    raw = _read(zf, info, MAX_JSON_MEMBER, budget)
     try:
         return json.loads(raw.decode("utf-8-sig"))
     except RecursionError:
         raise ValueError("JSON 이 너무 깊습니다") from None
 
 
-class _Budget:
-    """요청 하나가 디코드하는 래스터 바이트(w × h × 4)의 합 — MAX_DECODE_BYTES 를 넘으면 413."""
+_GRAY16_TO_8 = None
 
-    def __init__(self):
-        self.used = 0
 
-    def take(self, w: int, h: int) -> None:
-        self.used += int(w) * int(h) * 4
-        if self.used > MAX_DECODE_BYTES:
-            raise _reject(413, _BIG_IMAGES, "too_large")
+def _to8(image: Image.Image) -> Image.Image:
+    """16비트 회색(I;16 계열 · I) 그림을 8비트 L 로 줄인다(값 ÷ 257) — convert 가 255 위를 흰색으로 잘라 버리지 않게. 그 밖은 그대로."""
+    global _GRAY16_TO_8
+    if not (image.mode.startswith("I;16") or image.mode == "I"):
+        return image
+    if _GRAY16_TO_8 is None:
+        _GRAY16_TO_8 = ((np.arange(65536, dtype=np.uint32) * 255 + 32767) // 65535).astype(np.uint8)
+    values = np.asarray(image)
+    if values.dtype != np.uint16:
+        values = np.clip(values, 0, 65535).astype(np.uint16)
+    return Image.fromarray(_GRAY16_TO_8[values])
 
 
 def _png_size(data: bytes) -> tuple[int, int]:
@@ -295,7 +331,7 @@ def _png_size(data: bytes) -> tuple[int, int]:
 
 
 def _decode(data: bytes, budget: _Budget) -> Image.Image:
-    """PNG 바이트 → 다 읽은 PIL 그림(머리의 크기를 한도·예산과 먼저 대조). 깨졌으면 400."""
+    """PNG 바이트 → 다 읽은 PIL 그림(머리의 크기를 한도·예산과 먼저 대조 · 16비트 회색은 8비트로). 깨졌으면 400."""
     w, h = _png_size(data)
     budget.take(w, h)
     try:
@@ -307,7 +343,7 @@ def _decode(data: bytes, budget: _Budget) -> Image.Image:
         raise _reject(400, "3D 번들의 그림이 깨졌거나 잘렸습니다 — 내보내기를 다시 해서 올려 주세요", "bad_bundle") from None
     if image.format != "PNG" or image.size != (w, h):
         raise _reject(400, "3D 번들의 그림이 깨졌거나 잘렸습니다 — 내보내기를 다시 해서 올려 주세요", "bad_bundle")
-    return image
+    return _to8(image)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -347,6 +383,8 @@ def _stage_props(raw, spec) -> tuple[list[dict], bool]:
     for i, item in enumerate(items if isinstance(items, list) else [], start=1):
         if not isinstance(item, dict):
             continue
+        if len(out) >= MAX_CHARACTERS:  # 기록하지 않을 항목은 만들지도 않는다
+            return out, True
         pid = _text(item.get("id"), 128) or f"prop_{i:02d}"
         rgba, u8 = _id_colors(item.get("id_rgba"), item.get("id_rgb_u8"))
         out.append({"id": pid, "label": _text(item.get("label"), 128) or pid, "kind": _text(item.get("kind"), 32) or "box",
@@ -354,7 +392,7 @@ def _stage_props(raw, spec) -> tuple[list[dict], bool]:
                     "include_in_depth": item.get("include_in_depth", True) is not False,
                     "include_in_id_mask": item.get("include_in_id_mask", True) is not False,
                     "visible": item.get("visible", True) is not False})
-    return out[:MAX_CHARACTERS], len(out) > MAX_CHARACTERS
+    return out, False
 
 
 def _manifest(raw, spec, zip_sha: str, warnings: list[str]) -> dict:
@@ -481,44 +519,57 @@ def _unique(token: str, taken: set, limit: int) -> str:
     return cand
 
 
-def _visible_mask(cid: str, box: tuple[int, int, int, int], alphas: dict) -> np.ndarray | None:
-    """그 인물이 보이는 곳(0–1, box 크기)의 마스크: 솔로 알파(조금 넓힘)에서 카메라에 더 가까운 인물들의 솔로 알파(더 넓힘)를 뺀다.
-    솔로 패스가 없으면 None(가리지 않는다)."""
+def _pixel_box(box, canvas: tuple[int, int], size: tuple[int, int]) -> tuple[int, int, int, int]:
+    """렌더 캔버스 좌표의 사각형 → 그 그림(size)의 픽셀 사각형(그림 안 · 1픽셀 이상). 패스가 렌더와 다른 해상도여도 같은 자리를 자른다."""
+    w, h = size
+    sx, sy = w / float(canvas[0]), h / float(canvas[1])
+    limit = store._LAYOUT_COORD_MAX
+    vals = [int(round(max(-limit, min(limit, v)) * s)) for v, s in zip(box, (sx, sy, sx, sy))]
+    x0 = max(0, min(w - 1, vals[0]))
+    y0 = max(0, min(h - 1, vals[1]))
+    return x0, y0, max(x0 + 1, min(w, vals[2])), max(y0 + 1, min(h, vals[3]))
+
+
+def _visible_mask(cid: str, box, canvas: tuple[int, int], alphas: dict) -> np.ndarray | None:
+    """그 인물이 보이는 곳(uint8 0–255 · 솔로 알파의 해상도로 자른 box 크기)의 마스크: 솔로 알파(조금 넓힘)에서 카메라에 더 가까운
+    인물들의 솔로 알파(더 넓힘)를 뺀다. 솔로 패스가 없으면 None(가리지 않는다)."""
     if cid not in alphas:
         return None
     depth, alpha = alphas[cid]
     h, w = alpha.shape[:2]
-    x0 = max(0, min(w - 1, box[0]))
-    y0 = max(0, min(h - 1, box[1]))
-    x1 = max(x0 + 1, min(w, box[2]))
-    y1 = max(y0 + 1, min(h, box[3]))
-    mine = np.asarray(Image.fromarray(alpha[y0:y1, x0:x1]).filter(ImageFilter.MaxFilter(5)), dtype=np.float32) / 255.0
-    front = np.zeros_like(mine)
+    x0, y0, x1, y1 = _pixel_box(box, canvas, (w, h))
+    mine = np.asarray(Image.fromarray(alpha[y0:y1, x0:x1]).filter(ImageFilter.MaxFilter(5)), dtype=np.uint8)
+    front = None
     for other, (other_depth, other_alpha) in alphas.items():
         if other == cid or other_depth >= depth - 1e-4 or other_alpha.shape[:2] != (h, w):
             continue
-        cut = Image.fromarray(other_alpha[y0:y1, x0:x1]).filter(ImageFilter.MaxFilter(9))
-        front = np.maximum(front, np.asarray(cut, dtype=np.float32) / 255.0)
-    return np.clip(mine * (1.0 - front), 0.0, 1.0)
+        cut = np.asarray(Image.fromarray(other_alpha[y0:y1, x0:x1]).filter(ImageFilter.MaxFilter(9)), dtype=np.uint8)
+        front = cut if front is None else np.maximum(front, cut)
+    if front is None:
+        return mine
+    out = np.empty_like(mine)
+    for y in range(0, mine.shape[0], _BAND_ROWS):  # 띠 단위 — 큰 크롭에서도 임시 배열이 띠 하나 크기를 넘지 않는다
+        band = mine[y:y + _BAND_ROWS].astype(np.uint16) * (255 - front[y:y + _BAND_ROWS])
+        out[y:y + _BAND_ROWS] = (band + 127) // 255
+    return out
 
 
-def _crop_guide(full: Image.Image, key: str, box: tuple[int, int, int, int], mask: np.ndarray | None) -> Image.Image:
-    """전체 패스를 box 로 자른 RGB 그림. lineart·normal_map 은 mask(보이는 곳) 밖을 그 패스의 바탕색으로 채운다."""
-    fw, fh = full.size
-    x0 = max(0, min(fw - 1, box[0]))
-    y0 = max(0, min(fh - 1, box[1]))
-    x1 = max(x0 + 1, min(fw, box[2]))
-    y1 = max(y0 + 1, min(fh, box[3]))
+def _crop_guide(full: Image.Image, key: str, box, canvas: tuple[int, int], mask: np.ndarray | None, budget: _Budget) -> Image.Image:
+    """전체 패스에서 box(렌더 캔버스 좌표)의 자리를 자른 RGB 그림. lineart·normal_map 은 mask(보이는 곳) 밖을 그 패스의 바탕색으로 채운다."""
+    x0, y0, x1, y1 = _pixel_box(box, canvas, full.size)
+    budget.take(x1 - x0, y1 - y0)
     cropped = full.crop((x0, y0, x1, y1)).convert("RGB")
     if mask is None or key not in _PASS_BG:
         return cropped
     if mask.shape[:2] != (cropped.height, cropped.width):
-        mask = np.asarray(Image.fromarray((mask * 255.0).astype(np.uint8)).resize(cropped.size, Image.Resampling.BILINEAR),
-                          dtype=np.float32) / 255.0
-    pixels = np.asarray(cropped, dtype=np.float32)
-    bg = np.array(_PASS_BG[key], dtype=np.float32)[None, None, :]
-    mixed = pixels * mask[..., None] + bg * (1.0 - mask[..., None])
-    return Image.fromarray(np.clip(mixed + 0.5, 0, 255).astype(np.uint8), mode="RGB")
+        mask = np.asarray(Image.fromarray(mask).resize(cropped.size, Image.Resampling.BILINEAR), dtype=np.uint8)
+    pixels = np.asarray(cropped)
+    out = np.empty_like(pixels)
+    bg = np.array(_PASS_BG[key], dtype=np.uint16)[None, None, :]
+    for y in range(0, pixels.shape[0], _BAND_ROWS):
+        m = mask[y:y + _BAND_ROWS].astype(np.uint16)[..., None]
+        out[y:y + _BAND_ROWS] = (pixels[y:y + _BAND_ROWS] * m + bg * (255 - m) + 127) // 255
+    return Image.fromarray(out, mode="RGB")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -532,7 +583,8 @@ def _sha256(path: str) -> str:
     return digest.hexdigest()
 
 
-def _save_new(path: str, data: bytes) -> None:
+def _save_new(path: str, data: bytes, budget: _Budget) -> None:
+    budget.wrote(len(data))
     with open(path, "xb") as f:  # 새로 만든 임시 폴더 안 — 같은 이름이 있으면 만든 쪽의 잘못이다(덮어쓰지 않는다)
         f.write(data)
 
@@ -550,17 +602,18 @@ def _convert(state: dict, part: str) -> dict:
     warnings: list[str] = []
     notes: list[str] = state["notes"]
     zip_sha = _sha256(part)
+    budget = _Budget()
     with _bundle(part) as (zf, members):
         if "manifest.json" not in members:
             raise _reject(400, "3D 번들 ZIP 에 manifest.json 이 없습니다 — 3D 번들(.zip)을 올려 주세요", "bad_bundle")
         try:
-            raw = _json_member(zf, members["manifest.json"])
+            raw = _json_member(zf, members["manifest.json"], budget)
         except (UnicodeDecodeError, ValueError):
             raise _bad_manifest("JSON 으로 읽을 수 없습니다") from None
         spec = None
         if "scene_spec_v2.json" in members and members["scene_spec_v2.json"].file_size <= MAX_JSON_MEMBER:
             try:  # v1.0 번들의 ID 색·스테이지 소품을 채우는 보조 자료 — 읽지 못하면 없는 것으로
-                spec = _json_member(zf, members["scene_spec_v2.json"])
+                spec = _json_member(zf, members["scene_spec_v2.json"], budget)
             except (UnicodeDecodeError, ValueError):
                 spec = None
         man = _manifest(raw, spec, zip_sha, warnings)
@@ -577,14 +630,14 @@ def _convert(state: dict, part: str) -> dict:
         clay = man["passes"].get("clay_strobe")
         if not isinstance(clay, str) or clay not in members or not clay.lower().endswith(".png"):
             raise _bad_manifest("원화로 쓸 passes.clay_strobe 그림이 번들에 없습니다")
+        # 디스크: 원화 PSD + 레퍼런스. 레퍼런스로 쓰는 합은 장부가 MAX_EXTRACT_TOTAL 로 묶는다(그 합은 _disk_guard 의 최소 여유보다 작다).
         rounds._disk_guard(state["tmp"], dst[0] * dst[1] * 8 + sum(i.file_size for n, i in members.items() if not n.lower().endswith(".psd")))
-        budget = _Budget()
         os.mkdir(stage)
         refs = os.path.join(stage, "refs")
         os.mkdir(refs)
 
         # ── 원화: clay_strobe 를 흰 바탕에 얹고 캔버스 크기로 맞춰 I2I_base 한 장짜리 PSD 로
-        image = _decode(_read(zf, members[clay], MAX_MEMBER), budget).convert("RGBA")
+        image = _decode(_read(zf, members[clay], MAX_MEMBER, budget), budget).convert("RGBA")
         if image.getchannel("A").getextrema()[0] < 255:
             notes.append("투명한 곳은 흰색으로 채웠습니다")
         base = Image.alpha_composite(Image.new("RGBA", image.size, (255, 255, 255, 255)), image).convert("RGB")
@@ -603,10 +656,10 @@ def _convert(state: dict, part: str) -> dict:
             info = _arc(man["passes"].get(key), members, f"passes.{key}", warnings)
             if info is None:
                 continue
-            data = _read(zf, info, MAX_MEMBER)
+            data = _read(zf, info, MAX_MEMBER, budget)
             picture = _decode(data, budget)
             fname = drefs.check_ref_name(f"3d_full_{key}.png")
-            _save_new(os.path.join(refs, fname), data)
+            _save_new(os.path.join(refs, fname), data, budget)
             files[fname] = {"size": [picture.width, picture.height], **role}
             if key in CROP_PASSES and opts["crop_pass_guides"]:
                 full[key] = picture
@@ -617,7 +670,7 @@ def _convert(state: dict, part: str) -> dict:
             for ch in man["characters"]:
                 info = _arc(ch["solo_pass"], members, f"{ch['id']} solo_pass", warnings) if ch["crop_box"] is not None else None
                 if info is not None:
-                    solo = _decode(_read(zf, info, MAX_MEMBER), budget)
+                    solo = _decode(_read(zf, info, MAX_MEMBER, budget), budget)
                     alphas[ch["id"]] = (ch["depth"] if ch["depth"] is not None else 9999.0,
                                         np.asarray(solo.convert("RGBA").getchannel("A"), dtype=np.uint8))
                     del solo
@@ -658,25 +711,25 @@ def _convert(state: dict, part: str) -> dict:
             linked: list[str] = []
             info = _arc(ch["solo_crop_png"], members, f"{ch['id']} solo_crop_png", warnings)
             if info is not None:
-                data = _read(zf, info, MAX_MEMBER)
+                data = _read(zf, info, MAX_MEMBER, budget)
                 picture = _decode(data, budget)
                 fname = drefs.check_ref_name(f"3d_{token}_clay.png")
-                _save_new(os.path.join(refs, fname), data)
+                _save_new(os.path.join(refs, fname), data, budget)
                 files[fname] = {"for": cid, "size": [picture.width, picture.height], **role}
                 linked.append(fname)
-                del picture
+                del picture, data
             if full and ch["crop_box"] is not None:
-                limit = store._LAYOUT_COORD_MAX
-                box = tuple(int(max(-limit, min(limit, v))) for v in ch["crop_box"])
-                mask = _visible_mask(ch["id"], box, alphas)
+                mask = _visible_mask(ch["id"], ch["crop_box"], canvas, alphas)
                 for key in CROP_PASSES:
                     if key not in full:
                         continue
-                    guide = _crop_guide(full[key], key, box, mask)
+                    guide = _crop_guide(full[key], key, ch["crop_box"], canvas, mask, budget)
                     fname = drefs.check_ref_name(f"3d_{token}_{key}.png")
-                    with open(os.path.join(refs, fname), "xb") as f:
-                        guide.save(f, format="PNG")
+                    packed = io.BytesIO()
+                    guide.save(packed, format="PNG")
+                    _save_new(os.path.join(refs, fname), packed.getvalue(), budget)
                     files[fname] = {"for": cid, "size": [guide.width, guide.height], **role}
+                    del packed
                     if key == "lineart":  # 기본 연결은 클레이 + 선화 — 노멀·포즈는 보관함에 둔다
                         linked.append(fname)
             if linked:
@@ -849,8 +902,10 @@ def routes(*, max_upload: int = MAX_BUNDLE_UPLOAD) -> tuple:
         except MemoryError:
             logger.exception("%s 3D 번들 가져오기 메모리 부족", _TAG)
             raise _reject(503, "그림이 커서 메모리가 부족합니다 — 잠시 뒤 다시 시도하세요", "memory") from None
-        except OSError:
+        except OSError as e:
             logger.exception("%s 3D 번들 가져오기 파일 작업 실패", _TAG)
+            if e.errno == errno.ENOSPC:  # 미리 본 여유와 달리 쓰는 도중 디스크가 찼다
+                raise _reject(507, rounds._DISK_LOW, "disk_low") from None
             raise board._Reject(500, "파일을 쓰지 못했습니다 — 디스크 공간·다른 프로그램의 잠금 확인") from None
         except Exception:
             logger.exception("%s 3D 번들 가져오기 실패", _TAG)
