@@ -73438,9 +73438,34 @@ async def _w1bp_project(dp, out):
     check(others == [direct, base_template, base_own] and base_own["state"] == "body" == direct["state"] and base_template["state"] == "template"
           and all(jobs[cid] == baseline[cid] for cid in (manual, template, own)),
           "W2P5 깨진 동안에도 직접 입력·템플릿·자체 화풍 영역의 조회·작업·셀 키는 그대로")
+    # BL-71(명세 §15.7 1번 — 12/12 민규 결정 1-A): 읽지 못하는 동안 프로젝트 화풍을 따르는 영역의 작성 요청은 409 — 직접 입력 본문이
+    # 있는 영역도(12/12 민규 결정 — 쓰이지 않을 AI 작성본으로 직접 입력 본문을 바꾸지 않게) · force 와 무관 · Forge 호출 0 · 스펙 바이트 그대로
+    paths = {cid: Path(root, "specs", cid + ".json") for cid in (ai, manual, template, own)}
+    kept = {cid: p.read_bytes() if p.exists() else None for cid, p in paths.items()}
+    forge_before, access_before = (len(fake.calls), len(fake.prompt_calls)), accounts.ensure_access.await_count
+    flags = {cid: assist.specs.spec_view_and_unreadable(root, cid) for cid in paths}
+    check({cid: flag for cid, (_, flag) in flags.items()} == {ai: True, manual: True, template: False, own: False}
+          and [flags[cid][0] for cid in (ai, manual, template, own)] == [broken, *others],
+          "W2P9 읽지 못함 판정 — 화풍을 따르는 AI 작성·직접 입력 영역만 · 응답은 spec_view 그대로(새 키 없음)")
+    for cid, view, force in ((ai, broken, False), (ai, broken, True), (manual, others[0], True), (manual, others[0], False)):
+        rejected = await call("POST", "prompt/assist", cid, view=view, status=409, force=force)
+        check(rejected == {"error": P.STYLE_UNREADABLE, "reason": "style_unreadable"} and broken["why"] == P.STYLE_UNREADABLE,
+              f"W2P9 {'AI 작성' if cid == ai else '직접 입력'} 영역 force={force}: 409 style_unreadable · GET /spec 의 why 와 같은 문구")
+    check((len(fake.calls), len(fake.prompt_calls)) == forge_before and accounts.ensure_access.await_count == access_before
+          and {cid: p.read_bytes() if p.exists() else None for cid, p in paths.items()} == kept,
+          "W2P9 409 동안 Forge 호출 0 · 접근 확인 0 · 크롭 스펙 바이트 그대로(AI 작성본·직접 입력 본문)")
+    own_cached = await call("POST", "prompt/assist", own, view=others[2])
+    no_text = await call("POST", "prompt/assist", template, view=others[1], status=400)
+    check(own_cached["status"] == "written" and own_cached["cached"] and own_cached["forge_calls"] == 0
+          and no_text.get("reason") == "no_instruction" and (len(fake.calls), len(fake.prompt_calls)) == forge_before,
+          "W2P9 깨진 동안에도 자체 화풍 영역은 예전처럼 통과(같은 지문 — 호출 0) · 지시문 저장값이 없는 영역은 예전 400")
     project_path.unlink()  # 이 시험이 만든 깨진 프로젝트 스펙 — 파일이 없는 것은 「화풍 없음」이다
     check(P.read_style_project(root, dp.dvlm) == (None, False) and await call("GET", "spec", ai) == initial and not stale_crops()
           and prepare()[0] == baseline, "W2P5 파일을 바로잡으면(없음 포함) 재작성 없이 원래 판정·작업으로 돌아간다")
+    restored = await call("POST", "prompt/assist", ai, view=initial)
+    check(not any(assist.specs.spec_view_and_unreadable(root, cid)[1] for cid in paths)
+          and restored["cached"] and restored["forge_calls"] == 0 and len(fake.prompt_calls) == forge_before[1],
+          "W2P9 파일이 없으면(바로잡음) 409 없이 예전처럼 — 같은 지문이면 호출 0")
     manifest = store.load_manifest(root)
     before_fp = store.prepare_inputs_fp(root, manifest)
     note = "Dry ink on paper."
@@ -73461,6 +73486,11 @@ async def _w1bp_project(dp, out):
     check(off["v2"]["use_project_style"] is False and "project_style" not in off and off["state"] == "body"
           and off["input_hash"] == initial["input_hash"] and not stale_crops() and prepare()[0] == baseline,
           "W2P5 크롭에서 화풍을 끄면 화풍 없는 작성본·반영 작업 복원")
+    project_path.write_bytes(b"{")
+    off_cached = await call("POST", "prompt/assist", ai, view=off)
+    check(assist.specs.spec_view_and_unreadable(root, ai)[1] is False and off_cached["cached"] and off_cached["forge_calls"] == 0,
+          "W2P9 영역에서 화풍을 끄면(use_project_style false) 깨진 동안에도 409 없이 예전처럼")
+    set_style(note)
     styled = await call("POST", "spec", ai, view=off, use_project_style=True)
     check("use_project_style" not in styled["v2"] and styled["project_style"] == note and ai_path.read_bytes() == crop_bytes,
           "W2P5 다시 프로젝트 화풍을 따를 때 스펙 바이트 복원")
@@ -73498,10 +73528,30 @@ async def _w1bp_project(dp, out):
     check(changed.await_count == 1 and conflict.get("reason") == "stale" and ai_path.read_bytes() == previous
           and stale_crops() == {ai}, "W2P6 작성 중 바뀐 화풍은 409 stale·기존 작성본 바이트 보존")
 
+    # BL-71: 작성하는 사이에 프로젝트 스펙이 깨지면 저장하지 않는다(409 style_unreadable — 지문 비교보다 먼저)
+    async def break_while_writing(*args, **kwargs):
+        reply = await writer(*args, **kwargs)
+        project_path.write_bytes(b"{")
+        return reply
+
+    with patch.object(client, "prompt_assist", side_effect=break_while_writing) as broke:
+        late = await call("POST", "prompt/assist", ai, view=saved, force=True, status=409)
+    check(broke.await_count == 1 and late == {"error": P.STYLE_UNREADABLE, "reason": "style_unreadable"}
+          and ai_path.read_bytes() == previous, "W2P9 작성 중 깨진 프로젝트 스펙은 409 style_unreadable · 기존 작성본 바이트 보존")
+    own_view = await call("GET", "spec", own)
+    used = len(fake.prompt_calls)
+    own_written = await call("POST", "prompt/assist", own, view=own_view, force=True)
+    own_after = await call("GET", "spec", own)
+    check(own_written["status"] == "written" and not own_written["cached"] and len(fake.prompt_calls) == used + 1
+          and own_after["state"] == "body" and own_after["v2"]["prompt"]["input_hash"] == own_written["input_hash"]
+          and "project_style" not in own_after,
+          "W2P9 깨진 동안에도 자체 화풍 영역의 다시 작성(force)은 예전처럼 Forge 까지 가서 저장·쓰임")
+
 
 def wave1b_prompt_unit():
     """Wave 1 묶음 1-B 갈래 P(명세 D732·D733 · §4.2 ④) — 유효 화풍의 우선순위 · 작성 해시의 조건부 재료 · 작성기 글의 화풍 줄 ·
-    use_project_style · GET /spec 의 조건부 키 · 반영(Prepare)·패치별 모델 판정과의 일치. --quick 포함."""
+    use_project_style · GET /spec 의 조건부 키 · 반영(Prepare)·패치별 모델 판정과의 일치 · 프로젝트 스펙을 읽지 못하는 동안의 작성 409
+    (W2P9 — BL-71). --quick 포함."""
     section("Wave 1 묶음 1-B — 화풍의 프롬프트 적용 (wave1b_prompt_unit)")
     from tempfile import mkdtemp
     from unittest.mock import patch

@@ -79,6 +79,12 @@ _BUSY = "앞선 프롬프트 작성이 끝난 뒤 다시 눌러 주세요."
 _LOGGER = logging.getLogger(__name__)
 
 
+def _style_unreadable():
+    """프로젝트 스펙(_project.json)이 있는데 읽지 못하는 동안, 프로젝트 화풍을 따르는 크롭의 작성 요청(BL-71 — 명세 §15.7 1번 · 12/12 민규 결정).
+    그동안 쓴 AI 작성본은 쓰이지 않으므로(D826) 작성 창구를 부르지 않고 저장된 본문(직접 입력 포함)도 그대로 둔다. 문구는 GET /spec 의 why 와 같다."""
+    return board._Reject(409, dprompt.STYLE_UNREADABLE, reason="style_unreadable")
+
+
 def _access_error(exc):
     if exc.reason == "unauthorized":
         return board._Reject(401, "Forge 로그인 정보를 다시 받아야 합니다 — 잠시 뒤 자동으로 다시 시도합니다.", reason="forge_auth")
@@ -203,7 +209,9 @@ def _save(root, view, prompt, disconnected):
         if crop is None or vlm.crop_signature(crop) != view["crop_sig"]:
             raise vlm.SpecConflict(_STALE)
         # 표지(seen)는 스펙 파일 + 레퍼런스 구성이다. 모델은 스펙 파일을 쓰지 않고도 달라질 수 있어 입력 지문도 본다.
-        now = specs.spec_view(root, crop_id)
+        now, unreadable = specs.spec_view_and_unreadable(root, crop_id)
+        if unreadable:  # 작성하는 사이에 프로젝트 스펙이 깨졌다 — 쓰이지 않을 글로 저장된 본문을 바꾸지 않는다(BL-71)
+            raise _style_unreadable()
         if now["seen"] != view["seen"] or now["input_hash"] != view["input_hash"]:
             raise vlm.SpecConflict(_STALE)
         v2 = view["v2"]
@@ -266,7 +274,7 @@ def routes(accounts, *, model: str | None = None, timeout: float = 90.0, per_min
 
     def applied_view(root, crop_id):
         with store.manifest_lock(root):
-            view = specs.spec_view(root, crop_id)
+            view = specs.spec_view_and_unreadable(root, crop_id)
             _check_applied_rect(root, crop_id)
             return view
 
@@ -387,7 +395,7 @@ def routes(accounts, *, model: str | None = None, timeout: float = 90.0, per_min
         root = await asyncio.to_thread(board._root_param, data["root"])
         if await asyncio.to_thread(backend.backend_name, root) != backend.BACKEND_FORGE:
             raise board._Reject(409, "Forge 생성 백엔드가 연결되지 않았습니다.", reason="no_backend")
-        view = await asyncio.to_thread(applied_view, root, data["crop_id"])
+        view, unreadable = await asyncio.to_thread(applied_view, root, data["crop_id"])
         if any(data[k] != view[k] for k in ("seen", "crop_sig")):
             raise board._Reject(409, _STALE, reason="stale")
         v2 = view["v2"]
@@ -398,6 +406,8 @@ def routes(accounts, *, model: str | None = None, timeout: float = 90.0, per_min
             raise board._Reject(400, "AI 자동이 꺼져 있습니다 — 켜거나 영문 프롬프트를 직접 입력해 주세요", reason="ai_off")
         if v2 is None or (not v2["user_instruction_ko"].strip() and v2["purpose"] in ("correct", "add")):
             raise board._Reject(400, "지시문을 적어 주세요", reason="no_instruction")
+        if unreadable:  # force 와 무관 · 부하 한도를 잡기 전(Forge 호출 0 · 스펙 쓰기 0)
+            raise _style_unreadable()
         previous = v2.get("prompt") or {}
         if (not data.get("force") and previous.get("source") == "assist" and previous.get("input_hash") == view["input_hash"]
                 and view["state"] == "body"):

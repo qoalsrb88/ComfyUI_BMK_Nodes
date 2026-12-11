@@ -108,6 +108,12 @@ def _token(vlm, root, crop_id, roles, *, crop=None):
 
 def spec_view(root: str, crop_id: str) -> dict:
     """계정 범위 검사가 끝난 프로젝트에서 저장 시점의 토큰과 편집 미리보기를 읽는다."""
+    return spec_view_and_unreadable(root, crop_id)[0]
+
+
+def spec_view_and_unreadable(root: str, crop_id: str) -> tuple[dict, bool]:
+    """spec_view 와 같은 응답 + 「프로젝트 스펙(_project.json)이 있는데 읽지 못함 + 이 크롭이 프로젝트 화풍을 따름」 여부(D826 — v2_state 의
+    style_unreadable 과 같은 값). 응답에는 싣지 않는다(사유 코드 키 없음 — 명세 §15.7 3번). AI 작성 라우트가 그동안 작성을 막는 데 쓴다(BL-71)."""
     vlm = board._vlm()
     with store.manifest_lock(root):
         m = store.load_manifest(root)
@@ -124,8 +130,9 @@ def spec_view(root: str, crop_id: str) -> dict:
     v2 = dprompt.v2_effective(dprompt.v2_of(ov), bool(full))
     style = dprompt.v2_effective_style(project, spec, v2)
     # 프로젝트 스펙을 읽지 못하는 동안 프로젝트 화풍을 따르는 AI 작성본은 쓰지 않는다(D826 — 반영·crop_gen 과 같은 판정)
+    unreadable = unreadable and dprompt.v2_follows_project_style(spec, v2)
     state = dprompt.v2_state(v2, model, roles, len(rendered["images"]), style_note=style, is_full=bool(full),
-                             style_unreadable=unreadable and dprompt.v2_follows_project_style(spec, v2))
+                             style_unreadable=unreadable)
     send_all = crop.get("refs_send_all") is True
     if send_all:
         problem = dprompt.send_all_problem(p for t in spec["targets"] for p in t["refs"])
@@ -149,7 +156,7 @@ def spec_view(root: str, crop_id: str) -> dict:
             "v2": None if v2 and "invalid" in v2 else v2, "images": images,
             "state": state["state"], "why": state["why"], "prompt_en": "" if state["state"] == "blocked" else prompt,
             "input_hash": state["input_hash"], "model": model, **({"send_all": True} if send_all else {}),
-            **({"project_style": style} if style else {}), **full}
+            **({"project_style": style} if style else {}), **full}, unreadable
 
 
 def _validate(data):
