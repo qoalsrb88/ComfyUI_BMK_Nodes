@@ -76597,6 +76597,14 @@ def bridge3d_unit():
     check(gray16.mode.startswith("I;16") and bridge._to8(gray16).mode == "L" and list(bridge._to8(gray16).getdata()) == [0, 117, 255]
           and bridge._to8(rgb8) is rgb8 and list(bridge._to8(Image.fromarray(np.array([[-5, 30000, 70000]], np.int32))).getdata()) == [0, 117, 255],
           "B3D0 16비트 회색은 8비트로 줄인다(255 위를 자르지 않음) · 그 밖의 모드는 그대로")
+    keyed = Image.fromarray(np.array([[0, 30000, 0, 65535]], np.uint16))
+    keyed.info["transparency"] = 0
+    keyed8 = bridge._to8(keyed)
+    plain16 = Image.fromarray(np.array([[0, 30000]], np.uint16))
+    plain16.info["transparency"] = 77
+    check(keyed8.mode == "LA" and list(keyed8.getdata()) == [(0, 0), (117, 255), (0, 0), (255, 255)]
+          and list(keyed8.convert("RGBA").getchannel("A").getdata()) == [0, 255, 0, 255] and bridge._to8(plain16).mode == "L",
+          "B3D0 16비트 회색의 투명색(tRNS)은 투명으로 남는다(그 값의 픽셀이 없으면 L 그대로)")
     check(bridge._pixel_box([20, 30, 90, 200], (160, 240), (160, 240)) == (20, 30, 90, 200)
           and bridge._pixel_box([20, 30, 90, 200], (160, 240), (80, 120)) == (10, 15, 45, 100)
           and bridge._pixel_box([-5, -5, 0, 0], (160, 240), (160, 240)) == (0, 0, 1, 1)
@@ -76616,21 +76624,34 @@ def bridge3d_unit():
     exact = np.rint(np.asarray(pass_img, dtype=np.float64) * m + 255.0 * (1.0 - m)).astype(np.uint8)
     mine = np.asarray(Image.fromarray(alphas["a"][1]).filter(ImageFilter.MaxFilter(5)), dtype=np.float64)
     front = np.asarray(Image.fromarray(alphas["b"][1]).filter(ImageFilter.MaxFilter(9)), dtype=np.float64)
+    front_c = np.asarray(Image.fromarray(alphas["c"][1]).resize((30, 40), Image.Resampling.BILINEAR).filter(ImageFilter.MaxFilter(9)), dtype=np.float64)
+    only_b = {k: v for k, v in alphas.items() if k != "c"}
+    check(np.array_equal(bridge._visible_mask("a", whole, (30, 40), only_b), np.rint(mine * (255.0 - front) / 255.0).astype(np.uint8))
+          and not np.array_equal(bridge._visible_mask("a", whole, (30, 40), alphas), bridge._visible_mask("a", whole, (30, 40), only_b)),
+          "B3D0 가림: 앞 인물의 솔로 패스만 해상도가 달라도 건너뛰지 않는다(결과가 달라짐)")
+    front = np.maximum(front, front_c)
     check(np.array_equal(banded, plain) and np.array_equal(plain, exact) and bridge._BAND_ROWS >= 64
           and np.array_equal(vis_banded, bridge._visible_mask("a", whole, (30, 40), alphas))
           and np.array_equal(vis_banded, np.rint(mine * (255.0 - front) / 255.0).astype(np.uint8))
           and np.array_equal(bridge._visible_mask("b", whole, (30, 40), alphas), np.asarray(Image.fromarray(alphas["b"][1]).filter(ImageFilter.MaxFilter(5))))
           and bridge._visible_mask("zz", whole, (30, 40), alphas) is None
           and np.array_equal(np.asarray(bridge._crop_guide(pass_img, "openpose_2d", whole, (30, 40), mask_a, bridge._Budget())), np.asarray(pass_img)),
-          "B3D0 마스크 합성: 띠로 나눠도 같은 값(정확한 반올림) · 앞 인물만 뺀다(해상도가 다른 알파는 건너뜀) · 포즈 패스는 가리지 않음")
-    props, cut = bridge._stage_props([{"id": f"p{i}"} for i in range(5000)] + ["junk"], None)
+          "B3D0 마스크 합성: 띠로 나눠도 같은 값(정확한 반올림) · 앞 인물만 뺀다(해상도가 다른 알파는 같은 자리로 맞춰) · 포즈 패스는 가리지 않음")
+    with patch.object(bridge, "_id_colors", wraps=bridge._id_colors) as colors:
+        props, cut = bridge._stage_props([{"id": f"p{i}"} for i in range(5000)] + ["junk"], None)
+    check(colors.call_count == 128, f"B3D0 스테이지 소품: 129번째부터는 변환하지 않는다(호출 {colors.call_count})")
     few, cut_few = bridge._stage_props(["junk", {"id": "a"}, 3, {"label": "이름"}], {"stage_props": [{"id": "spec"}]})
     from_spec, _ = bridge._stage_props([], {"stage_props": [{"id": "spec", "kind": "plane"}]})
     check(len(props) == 128 and cut is True and props[-1]["id"] == "p127" and cut_few is False and [x["id"] for x in few] == ["a", "prop_04"]
           and few[1]["label"] == "이름" and [(x["id"], x["kind"]) for x in from_spec] == [("spec", "plane")],
           "B3D0 스테이지 소품: 128개에서 멈춤(잘랐다고 알림) · 객체가 아닌 항목은 건너뜀 · 비었으면 장면 명세의 것")
 
-    good = _b3d_bundle(psd_bytes=300_000)
+    spec_json = json.dumps({"characters": [{"id": "hero", "id_rgba": [0.5, 0.0, 0.0, 1.0]}], "stage_props": [{"id": "from_spec"}]}).encode("utf-8")
+    good = _b3d_bundle(psd_bytes=300_000, extra={"scene_spec_v2.json": spec_json})
+    check(bridge._needs_spec({"stage_props": [{"id": "a"}], "characters": [{"id": "h", "id_rgba": [1, 0, 0, 1]}]}) is False
+          and bridge._needs_spec({"stage_props": [], "characters": [{"id": "h", "id_rgba": [1, 0, 0, 1]}]}) is True
+          and bridge._needs_spec({"stage_props": [{"id": "a"}], "characters": [{"id": "h"}]}) is True and bridge._needs_spec([]) is False,
+          "B3D0 장면 명세는 manifest 에 소품이나 ID 색이 빠졌을 때만 필요하다")
     old = _b3d_bundle(version="1.0", raw=[("passes/", b"", 0, zipfile.ZIP_STORED), ("solo_crops/", b"", (0o40755 << 16) | 0x10, zipfile.ZIP_STORED)])
 
     def member(name, data=good):
@@ -76712,7 +76733,7 @@ def bridge3d_unit():
                   and not list(r.rglob("*.zip")) and not list(r.rglob("*.part")) and leftovers() == base_left == [],
                   f"B3D2 폴더: 원화 PSD 하나 · 번들의 PSD·ZIP 없음 · project_meta.json 을 만들지 않음 · 임시 파일 0 {top} {leftovers()}")
             check("scene.psd" not in read_names and "manifest.json" in read_names and "passes/id_mask.png" not in read_names
-                  and "passes/openpose_2d.json" not in read_names, f"B3D2 번들의 PSD 는 읽지 않는다(쓰는 멤버만) {sorted(set(read_names))}")
+                  and "passes/openpose_2d.json" not in read_names and "scene_spec_v2.json" not in read_names, f"B3D2 번들의 PSD 는 읽지 않는다(쓰는 멤버만) {sorted(set(read_names))}")
             flat = np.asarray(Image.open(psd).convert("RGB"))
             layers = [x.name for x in PSDImage.open(psd).descendants()]
             check(flat.shape == (2 * H, 2 * W, 3) and tuple(flat[2, 2]) == (255, 255, 255) and tuple(flat[300, 200]) != (255, 255, 255) and len(layers) == 1,
@@ -77020,10 +77041,36 @@ def bridge3d_unit():
 
             # ── 증폭 막기: 같은 그림을 인물마다 되풀이 · 가이드 래스터도 예산에 · 쓰는 도중 디스크가 참
             def crowd(man):
-                man["characters"] += [{"id": f"x{i}", "solo_crop_png": "solo_crops/hero.png", "crop_box": [0, 0, W, H]} for i in range(40)]
+                man["characters"] += [{"id": f"x{i}", "solo_crop_png": "solo_crops/hero.png"} for i in range(40)]  # 같은 멤버를 40번 읽게
 
-            with patch.object(bridge, "MAX_EXTRACT_TOTAL", total):
-                repeat = await post("Amp1", _b3d_bundle(edit=crowd), 413)
+            def sprawl(man):  # 솔로 크롭 없이 넓은 사각형만 — 읽기는 한 번씩이고, 잘라 만든 가이드가 쓰기를 불린다
+                man["characters"] += [{"id": f"y{i}", "crop_box": [0, 0, W, H]} for i in range(40)]
+
+            def declared(data):
+                with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                    return sum(i.file_size for i in zf.infolist() if not i.filename.endswith(".psd"))
+
+            tripped = []
+
+            def spy(name):
+                real = getattr(bridge._Budget, name)
+
+                def inner(self, size):
+                    try:
+                        return real(self, size)
+                    except bd._Reject:
+                        tripped.append(name)
+                        raise
+                return inner
+
+            crowded, sprawled = _b3d_bundle(edit=crowd), _b3d_bundle(edit=sprawl)
+            with patch.object(bridge._Budget, "took", spy("took")), patch.object(bridge._Budget, "wrote", spy("wrote")):
+                with patch.object(bridge, "MAX_EXTRACT_TOTAL", declared(crowded)):
+                    repeat = await post("Amp1", crowded, 413)
+                with patch.object(bridge, "MAX_EXTRACT_TOTAL", declared(sprawled)):
+                    spread = await post("Amp0", sprawled, 413)
+            check(tripped == ["took", "wrote"] and spread.get("reason") == "too_large" and not root_of("Amp0").exists(),
+                  f"B3D9b 선언 크기 합은 한도 안인데 — 같은 멤버 되풀이는 읽기 장부에서, 넓은 가이드 되풀이는 쓰기 장부에서 막힌다 {tripped}")
             unit = W * H * 4
             small = (70 * 170 + 70 * 160) * 4
             with patch.object(bridge, "MAX_DECODE_BYTES", 11 * unit + small + 1000):

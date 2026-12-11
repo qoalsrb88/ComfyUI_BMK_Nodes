@@ -3207,11 +3207,11 @@ AI 프롬프트 작성(`[AI로 작성]`)에서 패치 이름이 한글이면(영
 | 출처·카메라·ID 색 | `bridge_meta.json` — 읽기 전용 기록 |
 
 - **크롭의 자리**: `target_4k_box`(4K 기준)가 있으면 그것을, 없으면 `crop_box`(렌더 기준)를 원화 크기에 맞춰 옮깁니다. 캔버스 밖으로 나간 사각형은 안으로 옮기고, 긴 변이 짧은 변의 3배를 넘으면 짧은 변을 가운데에서 넓힙니다. 좌표가 없는 인물은 캔버스 전체가 됩니다. 고친 것은 `warnings` 와 `bridge_meta.json` 에 적힙니다.
-- **패스의 해상도**: `crop_box` 는 렌더 캔버스 좌표입니다. 패스 그림이 렌더와 다른 해상도여도 같은 비율의 자리를 자릅니다. 16비트 회색 PNG 는 8비트로 줄여 씁니다(밝기를 자르지 않음).
-- **패스 크롭의 가리기**: 선화·노멀 크롭은 그 인물의 솔로 패스 알파(조금 넓힘) 안만 남기고, 카메라에 더 가까운 인물이 가린 곳은 뺍니다(`camera_depth_m` 비교). 밖은 선화 = 흰색, 노멀 = 평면 노멀 색으로 채웁니다. 포즈 패스는 자르기만 합니다. 솔로 패스가 없는 인물은 가리지 않고 자릅니다.
+- **패스의 해상도**: `crop_box` 는 렌더 캔버스 좌표입니다. 패스 그림이 렌더와 다른 해상도여도 같은 비율의 자리를 자릅니다. 16비트 회색 PNG 는 8비트로 줄여 씁니다(밝기를 자르지 않고, 투명색 지정은 투명으로 남김).
+- **패스 크롭의 가리기**: 선화·노멀 크롭은 그 인물의 솔로 패스 알파(조금 넓힘) 안만 남기고, 카메라에 더 가까운 인물이 가린 곳은 뺍니다(`camera_depth_m` 비교 — 솔로 패스끼리 해상도가 달라도 같은 자리로 맞춰 뺌). 밖은 선화 = 흰색, 노멀 = 평면 노멀 색으로 채웁니다. 포즈 패스는 자르기만 합니다. 솔로 패스가 없는 인물은 가리지 않고 자릅니다.
 - **연결의 성격**: 자동으로 붙인 연결은 「편집용 · 자동」으로 고정됩니다(`fixed: {why: "edit", auto: true}`) — 화면에서 고치면 사용자의 연결이 됩니다.
 - **다중 레퍼런스가 켜진 서버**(`v2_smart_refs`): 3D 가이드에 역할 `pose_guide` 를 적고, 두 장 이상 연결된 크롭은 「모두 보내기」(`send_all`)로 두며, 인물마다 레퍼런스 그룹을 하나씩 만듭니다(그룹은 32개까지 — 넘는 인물은 그룹 없이). 꺼진 서버에서는 연결만 적습니다.
-- **`bridge_meta.json`**(`schema: "bmk.design_patch.bridge_3d/1"`): `bundle_version` · `bundle_sha256`(번들에 없으면 올린 ZIP 의 sha256) · `scene_revision` · `id_color_space` · `source_project` · `variant_id` · `source_zip`(올린 파일 이름) · `source_zip_sha256` · `base_origin` · `canvas_mode` · `canvas` · `render_canvas` · `target_4k_size` · `camera` · `lighting` · `wave1_meta` · `characters[]`(`source_id` ↔ `dps_crop_id`·`dps_crop_name` · `rect` · `camera_depth_m` · `id_rgba`(선형) · `id_rgb_u8`(sRGB 8비트) · `linked_refs`) · `stage_props[]` · `warnings`. 프로젝트의 다른 문서(`project_meta.json` 4키 · 매니페스트 · 레이아웃)는 이 기록 때문에 모양이 달라지지 않고, Design Patch 는 이 파일을 다시 읽지 않습니다. v1.0 번들은 ID 색·스테이지 소품을 `scene_spec_v2.json` 에서 채웁니다.
+- **`bridge_meta.json`**(`schema: "bmk.design_patch.bridge_3d/1"`): `bundle_version` · `bundle_sha256`(번들에 없으면 올린 ZIP 의 sha256) · `scene_revision` · `id_color_space` · `source_project` · `variant_id` · `source_zip`(올린 파일 이름) · `source_zip_sha256` · `base_origin` · `canvas_mode` · `canvas` · `render_canvas` · `target_4k_size` · `camera` · `lighting` · `wave1_meta` · `characters[]`(`source_id` ↔ `dps_crop_id`·`dps_crop_name` · `rect` · `camera_depth_m` · `id_rgba`(선형) · `id_rgb_u8`(sRGB 8비트) · `linked_refs`) · `stage_props[]` · `warnings`. 프로젝트의 다른 문서(`project_meta.json` 4키 · 매니페스트 · 레이아웃)는 이 기록 때문에 모양이 달라지지 않고, Design Patch 는 이 파일을 다시 읽지 않습니다. manifest 에 ID 색이나 스테이지 소품이 없으면(v1.0 번들) `scene_spec_v2.json` 에서 채웁니다 — 다 있으면 그 파일은 읽지 않습니다.
 - **읽지 않는 것**: 번들 안의 `.psd`(크기 한도에도 세지 않음) · ID 마스크 · 포즈 JSON · 그 밖의 파일.
 
 ### 안전과 한도
@@ -3220,7 +3220,7 @@ AI 프롬프트 작성(`[AI로 작성]`)에서 패치 이름이 한글이면(영
 - **번들 전체를 거절하는 항목**(400 `bad_bundle` — 폴더 항목도 같은 검사): 이름에 역슬래시·`:`·절대 경로·`..`·빈 조각·제어 문자 · 심볼릭 링크 · 암호 표시 · 같은 이름 두 번 · STORED/DEFLATED 밖의 압축 · 항목 129개 이상.
 - **크기**: 올리는 ZIP 512 MiB 까지(서버 설정 `bridge_3d_max_bytes` 로 낮출 수 있음) · `.psd` 밖 파일 하나 128 MiB · 그 합 512 MiB · `manifest.json` 16 MiB. 그림은 PNG 만 받고, 한 장의 크기는 새 프로젝트와 같은 한도(긴 변·넓이)입니다. 한 요청이 펼치는 그림(읽은 그림 · 키운 원화 · 잘라 만든 가이드)의 합(폭 × 높이 × 4바이트)은 2 GiB 까지입니다. manifest 가 같은 그림을 여러 번 가리켜도 ZIP 에서 읽는 합과 레퍼런스로 쓰는 합은 각각 512 MiB 를 넘지 못합니다. 넘으면 413 `too_large`.
 - **서버에 남는 것**: 올린 ZIP 은 읽은 직후 지웁니다 — 성공해도 실패해도 남지 않습니다. 실패하면 만들던 프로젝트 폴더와 임시 폴더를 모두 지웁니다(옮긴 뒤 실패해도 같음).
-- **응답 전에 연결이 끊기면**: 변환은 끝까지 갑니다(새 프로젝트·다음 라운드와 같음). 다시 올렸을 때 409 `name_exists` 면 이미 만들어진 것이니 목록을 새로고침합니다.
+- **응답 전에 연결이 끊기면**: 변환은 끝까지 갑니다(새 프로젝트·다음 라운드와 같음). 만들어졌는지는 프로젝트 목록을 새로고침해 확인합니다 — 다시 올렸을 때의 409 `name_exists` 는 그 이름이 쓰이고 있다는 뜻일 뿐(다른 프로젝트의 표시 이름일 수도 있음), 방금 것이 만들어졌다는 표시는 아닙니다.
 - **한 번에 한 건**: 계정 하나에서 프로젝트를 만드는 일(새 프로젝트 · 다음 라운드 · 3D 번들)은 한 번에 하나입니다 — 겹치면 409 `busy`.
 
 ### 오류

@@ -23,7 +23,7 @@ MAX_MEMBER, 합 ≤ MAX_EXTRACT_TOTAL — 실제로 읽은 바이트의 합과 �
 가리키는 manifest 가 불리지 못한다). 그림은 PNG 만, 한 장의 크기는 board 의 새 프로젝트 한도(긴 변·넓이), 요청 하나가 펼치는
 래스터(디코드 · 키운 원화 · 잘라 만든 가이드)의 합은 MAX_DECODE_BYTES 까지.
 
-응답을 받기 전에 연결이 끊겨도 변환은 끝까지 간다(새 프로젝트·다음 라운드와 같다) — 다시 올리면 409 name_exists 이고, 목록에 이미 있다.
+응답을 받기 전에 연결이 끊겨도 변환은 끝까지 간다(새 프로젝트·다음 라운드와 같다) — 만들어졌는지는 프로젝트 목록으로 확인한다.
 """
 
 from __future__ import annotations
@@ -308,16 +308,25 @@ _GRAY16_TO_8 = None
 
 
 def _to8(image: Image.Image) -> Image.Image:
-    """16비트 회색(I;16 계열 · I) 그림을 8비트 L 로 줄인다(값 ÷ 257) — convert 가 255 위를 흰색으로 잘라 버리지 않게. 그 밖은 그대로."""
+    """16비트 회색(I;16 계열 · I) 그림을 8비트 L 로 줄인다(값 ÷ 257) — convert 가 255 위를 흰색으로 잘라 버리지 않게. PNG 의 투명색(tRNS)이
+    있으면 그 값의 픽셀을 투명하게 둔 LA 로. 그 밖의 모드는 그대로."""
     global _GRAY16_TO_8
     if not (image.mode.startswith("I;16") or image.mode == "I"):
         return image
     if _GRAY16_TO_8 is None:
         _GRAY16_TO_8 = ((np.arange(65536, dtype=np.uint32) * 255 + 32767) // 65535).astype(np.uint8)
     values = np.asarray(image)
+    key = image.info.get("transparency")
+    clear = (values == key) if isinstance(key, int) and not isinstance(key, bool) else None
     if values.dtype != np.uint16:
         values = np.clip(values, 0, 65535).astype(np.uint16)
-    return Image.fromarray(_GRAY16_TO_8[values])
+    gray = Image.fromarray(_GRAY16_TO_8[values])
+    if clear is None or not clear.any():
+        return gray
+    out = Image.new("LA", gray.size)
+    out.paste(gray)
+    out.putalpha(Image.fromarray(np.where(clear, 0, 255).astype(np.uint8)))
+    return out
 
 
 def _png_size(data: bytes) -> tuple[int, int]:
@@ -393,6 +402,16 @@ def _stage_props(raw, spec) -> tuple[list[dict], bool]:
                     "include_in_id_mask": item.get("include_in_id_mask", True) is not False,
                     "visible": item.get("visible", True) is not False})
     return out, False
+
+
+def _needs_spec(raw) -> bool:
+    """manifest 에 스테이지 소품이나 어느 인물의 ID 색이 없어 장면 명세(scene_spec_v2.json)로 채울 것이 있는가 — 없으면 그 파일을 읽지 않는다."""
+    if not isinstance(raw, dict):
+        return False
+    props, chars = raw.get("stage_props"), raw.get("characters")
+    if not (isinstance(props, list) and props):
+        return True
+    return isinstance(chars, list) and any(isinstance(c, dict) and _id_colors(c.get("id_rgba"), None)[0] is None for c in chars[:MAX_CHARACTERS])
 
 
 def _manifest(raw, spec, zip_sha: str, warnings: list[str]) -> dict:
@@ -541,9 +560,13 @@ def _visible_mask(cid: str, box, canvas: tuple[int, int], alphas: dict) -> np.nd
     mine = np.asarray(Image.fromarray(alpha[y0:y1, x0:x1]).filter(ImageFilter.MaxFilter(5)), dtype=np.uint8)
     front = None
     for other, (other_depth, other_alpha) in alphas.items():
-        if other == cid or other_depth >= depth - 1e-4 or other_alpha.shape[:2] != (h, w):
+        if other == cid or other_depth >= depth - 1e-4:
             continue
-        cut = np.asarray(Image.fromarray(other_alpha[y0:y1, x0:x1]).filter(ImageFilter.MaxFilter(9)), dtype=np.uint8)
+        ox0, oy0, ox1, oy1 = _pixel_box(box, canvas, (other_alpha.shape[1], other_alpha.shape[0]))
+        piece = Image.fromarray(other_alpha[oy0:oy1, ox0:ox1])
+        if piece.size != (x1 - x0, y1 - y0):  # 그 인물의 솔로 패스만 해상도가 다르다 — 같은 자리를 이쪽 크기로 맞춘다
+            piece = piece.resize((x1 - x0, y1 - y0), Image.Resampling.BILINEAR)
+        cut = np.asarray(piece.filter(ImageFilter.MaxFilter(9)), dtype=np.uint8)
         front = cut if front is None else np.maximum(front, cut)
     if front is None:
         return mine
@@ -611,7 +634,7 @@ def _convert(state: dict, part: str) -> dict:
         except (UnicodeDecodeError, ValueError):
             raise _bad_manifest("JSON 으로 읽을 수 없습니다") from None
         spec = None
-        if "scene_spec_v2.json" in members and members["scene_spec_v2.json"].file_size <= MAX_JSON_MEMBER:
+        if _needs_spec(raw) and "scene_spec_v2.json" in members and members["scene_spec_v2.json"].file_size <= MAX_JSON_MEMBER:
             try:  # v1.0 번들의 ID 색·스테이지 소품을 채우는 보조 자료 — 읽지 못하면 없는 것으로
                 spec = _json_member(zf, members["scene_spec_v2.json"], budget)
             except (UnicodeDecodeError, ValueError):
