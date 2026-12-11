@@ -378,12 +378,30 @@ class PSDReadError(ValueError):
     """PS 가져오기에서 PSD 전체를 읽지 못함 — 보드는 422로 전달한다."""
 
 
+def so_key(layer) -> str | None:
+    """Export 가 SO 에 심은 원본 파일 이름(<후보 key>.<확장자>)에서 확장자를 뗀 이름 — 원본 이름을 읽을 수 없으면 None.
+    PS 에서 SO 의 내용을 다른 파일로 바꾸면 그 파일의 이름이 나온다(후보 key 와 다르다 — 대조는 부르는 쪽이 한다)."""
+    try:
+        name = layer.smart_object.filename
+    except Exception:  # psd-tools 가 SO 자료를 읽지 못하는 꼴(외부 편집·손상)
+        return None
+    if not isinstance(name, str):
+        return None
+    stem = os.path.splitext(name.replace("\\", "/").rsplit("/", 1)[-1])[0]
+    return stem or None
+
+
 def import_ps_masks(root: str, psd_path: str, sidecar: dict, *, manifest: dict, target: Callable,
-                    placed: Callable, source: Callable, dry_run: bool, seen) -> dict:
+                    placed: Callable, source: Callable, dry_run: bool, seen,
+                    staged: list | None = None, check_so_key: bool = False, opened=None) -> dict:
     """Export ★ SO의 바로 부모 그룹 마스크 → S4 새 판. target(cand, row)는 현재 창·마스크·당시 마스크·그룹을 준다.
 
     차이는 L8 절댓값 > 2인 픽셀 1개부터. seen은 미리보기의 source(PSD·sidecar stat), edits(file),
     targets(rect·base)이며 확인 후 파일·편집·창·기준이 바뀌면 409. PSD는 요청당 한 번만 연다.
+    웹 재반입(Wave 2 묶음 2-B D767·D768 — 로컬 가져오기는 둘 다 쓰지 않는다): staged(목록)를 주면 미리 보기(dry_run)가 가져올 마스크를
+    {key, arr, rect, base, big} 로 거기에 담는다(PSD 는 미리 보기 뒤 지워지므로 적용은 이것으로 한다). check_so_key 면 SO 에 심긴 원본
+    이름의 key 가 그 줄의 key 와 다를 때 건너뛴다(같은 템플릿으로 만든 다른 프로젝트·다른 Export 의 PSD). opened = 부르는 쪽이 이미 연
+    PSD(Export 를 고르느라 SO 이름을 먼저 읽은 경우 — 큰 파일을 두 번 열지 않는다).
     """
     try:
         from . import bmk_design_patch_psd as dpsd
@@ -402,7 +420,8 @@ def import_ps_masks(root: str, psd_path: str, sidecar: dict, *, manifest: dict, 
     if not isinstance(rows, list):
         raise ValueError("Export 사이드카에 export_layers 목록이 없습니다")
     try:
-        psd = dpsd.open_psd(psd_path)
+        psd = opened if opened is not None else dpsd.open_psd(psd_path)
+        opened = None
         layers = {}
         for layer in psd.descendants():
             layers.setdefault(layer.name, []).append(layer)
@@ -442,6 +461,8 @@ def import_ps_masks(root: str, psd_path: str, sidecar: dict, *, manifest: dict, 
             layer = found[0]
             if layer.kind != "smartobject":
                 raise ValueError("pixel 모드 Export 등 SO 매핑 불가 — Candidate In 수확 이용")
+            if check_so_key and (embedded := so_key(layer)) is not None and embedded != key:
+                raise ValueError("SO 원본 이름이 이 Export 의 후보와 다름 — 다른 Export·다른 프로젝트의 PSD 이거나 PS 에서 SO 의 내용을 바꿈")
             group = layer.parent
             if group_counts.get(id(group), 0) > 1:
                 raise ValueError("여러 ★가 같은 그룹 마스크를 가리킴 — 관련 행 모두 매핑 불가")
@@ -490,6 +511,8 @@ def import_ps_masks(root: str, psd_path: str, sidecar: dict, *, manifest: dict, 
             result["seen"]["targets"][key] = {"rect": t["rect"], "base": t["fp"]}
             result["changed"].append({"key": key, "crop": t["crop"], "label": name, "diff_px": diff, "outside_px": outside})
             pending.append((key, arr, t["rect"], t["fp"], t.get("preserve_mask"), bool(t.get("big"))))
+            if staged is not None:
+                staged.append({"key": key, "arr": arr, "rect": list(t["rect"]), "base": t["fp"], "big": bool(t.get("big"))})
         except (ValueError, OSError, AttributeError, TypeError, KeyError, IndexError) as e:
             result["skipped"].append(dict(skipped, reason=str(e)))
         finally:

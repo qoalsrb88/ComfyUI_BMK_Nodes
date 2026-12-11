@@ -409,7 +409,10 @@ PROJECT_HOME_ENABLED = web.AppKey("bmk_dp_project_home", bool)
 SMART_REFS_ENABLED = web.AppKey("bmk_dp_smart_refs", bool)  # Wave 1 묶음 1-A(D712) — 다중 레퍼런스 전송·역할 태그의 쓰기 op 와 GET /refs 의 추가 키
 # Wave 2 묶음 2-A·2-C(D753) — 전체 화면 크롭(is_full) 추가와 목적 extract_solo 로의 전환을 받는다. 저장된 것은 꺼져도 계속 읽고 쓴다
 FULL_EDIT_ENABLED = web.AppKey("bmk_dp_full_edit", bool)
-_SCOPE: contextvars.ContextVar = contextvars.ContextVar("bmk_dp_scope", default=None)
+# Wave 2 묶음 2-B(D753) — 웹 PSD 재반입(/psd/reimport/*)과 다음 라운드 분기(/projects/round) 라우트를 등록한다. 꺼진 서버에는
+# 라우트가 없다(404). 이미 만든 라운드 프로젝트의 계보(round_meta.json → round_info)는 이 값과 무관하게 읽는다
+PSD_REIMPORT_ENABLED = web.AppKey("bmk_dp_psd_reimport", bool)
+_SCOPE:contextvars.ContextVar = contextvars.ContextVar("bmk_dp_scope", default=None)
 _ENV_PROVIDER: list = []           # set_env_provider — 서버 모드의 GET /env 본문을 만드는 함수(request → dict)
 _SCOPE_ROOTS: dict = {}            # 정규화한 계정 프로젝트 폴더 → (mtime_ns, {key: root}), 최근 256개
 _SCOPE_ROOTS_LOCK = threading.Lock()
@@ -2472,6 +2475,49 @@ def mask_ps_list(root: str) -> list[dict]:
         group, key=lambda pair: (pair[0]["copy_of"] is not None, -pair[1], pair[0]["psd"].casefold()))]
 
 
+def _ps_items(root: str, m: dict, rk: str) -> tuple[dict, dict]:
+    """지금 ★ 합성 계획의 ({후보 key: (계획 크롭 줄, 슬라이스, 부모 그룹 이름)}, Compose 설정) — PS 그룹 마스크 가져오기가 후보마다 편집 창·
+    기준·그룹을 찾는 표. 계획을 만들지 못하면 ValueError(메시지만 — traceback 이 계획·배열을 붙잡지 않게)."""
+    try:
+        plan, _picks, _entries, cs, _warns = _star_plan(root, m, _PREF.get(rk))
+    except (ValueError, OSError, AttributeError, TypeError, KeyError, IndexError) as e:
+        raise ValueError(str(e)) from None
+    return ({it["cand"]["key"]: (p, it, t["label"] if len(t["slices"]) == 1 else f"{t['label']} · slice {i}")
+             for p in plan for t in p["targets"] for i, it in enumerate(t["slices"], 1)}, cs)
+
+
+def _ps_target(root: str, m: dict, snapshot: dict, export: dict, rk: str, plans: list | None = None):
+    """PS 그룹 마스크 가져오기(dmask.import_ps_masks)의 target(cand, row) — 지금 ★ 합성 계획에서 그 후보의 편집 창·기준 지문·지금 마스크·
+    Export 때 마스크·부모 그룹 이름을 준다. 계획은 처음 부를 때 한 번 만든다. 로컬 가져오기(mask_ps_import)와 웹 재반입
+    (bmk_design_patch_round — Wave 2 묶음 2-B)이 같이 쓴다. plans(빈 목록)를 주면 만든 계획 표(_ps_items 의 반환)를 거기에 남긴다."""
+    plans = [] if plans is None else plans
+    plan_error = None
+
+    def target(cand, row):
+        nonlocal plan_error
+        if plan_error is not None:
+            raise ValueError(plan_error)
+        if not plans:
+            try:
+                plans.append(_ps_items(root, m, rk))
+            except ValueError as e:
+                plan_error = str(e)
+                raise ValueError(plan_error) from None
+        items, cs = plans[0]
+        p, it, group = items[cand["key"]]
+        rect = dmask.edit_rect(dpsd.quad_bbox(it["quad"]), _canvas_wh(m))
+        big = _cand_big(m, cand)  # 전체 화면 크롭의 ★ 만 4096² 를 넘는 창을 저장한다(D760) — 미리 보기도 같은 한도로
+        dmask._check_rect(rect, limit=dmask.save_limit(big))
+        old_mask = dmask.export_mask(root, snapshot, row, (export.get("options") or {}).get("mask_source"),
+                                     use_registration=bool((export.get("compose") or {}).get("use_registration", True)))
+        return {"rect": rect, "quad": it["quad"], "fp": _base_fp(root, m, cand, it["entry"], cs["mask_source"]),
+                "mask": _window_l(it["mask"], rect), "export_mask": _window_l(old_mask, rect),
+                "preserve_mask": _brush_mask(root, _edit_rec(m, cand["key"]), it, rect),
+                "crop": p["crop"]["name"], "group": group, "big": big}
+
+    return target
+
+
 def mask_ps_import(root: str, data: dict) -> dict:
     m = store.load_manifest(root)
     psd, side, _original, export = _ps_export_match(data.get("psd"), m.get("exports") or [])
@@ -2490,32 +2536,7 @@ def mask_ps_import(root: str, data: dict) -> dict:
     if not isinstance(snapshot, dict):
         raise _Reject(400, "Export 사이드카가 객체가 아닙니다")
     rk = store.root_key(root)
-    plans = []
-    plan_error = None
-
-    def target(cand, row):
-        nonlocal plan_error
-        if plan_error is not None:
-            raise ValueError(plan_error)
-        if not plans:
-            try:
-                plan, _picks, _entries, cs, _warns = _star_plan(root, m, _PREF.get(rk))
-            except (ValueError, OSError, AttributeError, TypeError, KeyError, IndexError) as e:
-                plan_error = str(e)  # 예외 traceback이 계획·배열을 붙잡지 않게 메시지만 기억한다.
-                raise ValueError(plan_error) from None
-            plans.append(({it["cand"]["key"]: (p, it, t["label"] if len(t["slices"]) == 1 else f"{t['label']} · slice {i}")
-                           for p in plan for t in p["targets"] for i, it in enumerate(t["slices"], 1)}, cs))
-        items, cs = plans[0]
-        p, it, group = items[cand["key"]]
-        rect = dmask.edit_rect(dpsd.quad_bbox(it["quad"]), _canvas_wh(m))
-        big = _cand_big(m, cand)  # 전체 화면 크롭의 ★ 만 4096² 를 넘는 창을 저장한다(D760) — 미리 보기도 같은 한도로
-        dmask._check_rect(rect, limit=dmask.save_limit(big))
-        old_mask = dmask.export_mask(root, snapshot, row, (export.get("options") or {}).get("mask_source"),
-                                     use_registration=bool((export.get("compose") or {}).get("use_registration", True)))
-        return {"rect": rect, "quad": it["quad"], "fp": _base_fp(root, m, cand, it["entry"], cs["mask_source"]),
-                "mask": _window_l(it["mask"], rect), "export_mask": _window_l(old_mask, rect),
-                "preserve_mask": _brush_mask(root, _edit_rec(m, cand["key"]), it, rect),
-                "crop": p["crop"]["name"], "group": group, "big": big}
+    target = _ps_target(root, m, snapshot, export, rk)
 
     def placed(mm, key, fp):
         cand = dmask.star_cand(mm, key)
@@ -3002,6 +3023,9 @@ def build_state(root: str, since_rev: int | None = None, *, smart_refs: bool = F
             flags["crop_gen_rev"] = store.load_crop_gen(root)["rev"]
         except (ValueError, OSError):
             flags["crop_gen_rev"] = None
+    lineage = round_info(root)  # 라운드 프로젝트(round_meta.json 있음)에만 — unchanged 응답에도(부모만 바뀌면 이 프로젝트의 rev 는 그대로다, D775)
+    if lineage is not None:
+        flags["round_info"] = lineage
     external = [c for c in m["candidates"] if (c.get("origin_info") or {}).get("via") == "studio"]
     external_missing = ext.missing_candidates(external)
     if external:
@@ -7521,14 +7545,14 @@ def _drop(path: str | None) -> None:
             os.remove(path)
 
 
-async def recv_upload(request: web.Request, dest_dir: str, *, limit: int = _MAX_UPLOAD) -> str:
+async def recv_upload(request: web.Request, dest_dir: str, *, limit: int = _MAX_UPLOAD, too_large: str | None = None) -> str:
     """application/octet-stream 본문을 dest_dir/.upload_<토큰>.part 로 흘려 받아 그 경로를 돌려준다(D114 — 메모리에 다 올리지 않음).
     Content-Type 다름 415 · 상한 초과 413 · 빈 본문·Content-Length 와 받은 길이 다름(끊김) 400. 실패·취소면 .part 를 지운다.
-    dest_dir 는 부르는 쪽이 만든다. 확장자·머리 바이트는 finish_received 가 본다."""
+    dest_dir 는 부르는 쪽이 만든다. 확장자·머리 바이트는 finish_received 가 본다. too_large = limit 를 다르게 줄 때의 413 문구."""
     if not is_octet_stream(request):
         raise _Reject(415, "Content-Type 은 application/octet-stream 이어야 합니다")
     if request.content_length is not None and request.content_length > limit:
-        raise _Reject(413, "파일이 너무 큽니다(2GB 까지)")
+        raise _Reject(413, too_large or "파일이 너무 큽니다(2GB 까지)")
     part = _part_path(dest_dir)
     opener = asyncio.ensure_future(asyncio.to_thread(open, part, "xb"))
     try:
@@ -7542,7 +7566,7 @@ async def recv_upload(request: web.Request, dest_dir: str, *, limit: int = _MAX_
             async for chunk in request.content.iter_chunked(_UPLOAD_CHUNK):
                 n += len(chunk)
                 if n > limit:
-                    raise _Reject(413, "파일이 너무 큽니다(2GB 까지)")
+                    raise _Reject(413, too_large or "파일이 너무 큽니다(2GB 까지)")
                 pending = asyncio.ensure_future(asyncio.to_thread(f.write, chunk))
                 await asyncio.shield(pending)  # 취소돼도 쓰기는 끝까지 — 아래에서 기다린 뒤 닫는다
                 pending = None
@@ -8680,6 +8704,111 @@ def _full_edit_enabled(request) -> bool:
     return server_mode() and app_setting(request, FULL_EDIT_ENABLED, False) is True
 
 
+def _psd_reimport_enabled(request) -> bool:
+    """Wave 2 묶음 2-B(D753): 켜진 서버에만 웹 PSD 재반입·다음 라운드 분기 라우트가 있다(server 가 등록 — 꺼지면 404).
+    round_meta.json 을 읽어 state·목록에 싣는 round_info 는 이 값을 보지 않는다. 로컬판은 늘 꺼짐."""
+    return server_mode() and app_setting(request, PSD_REIMPORT_ENABLED, False) is True
+
+
+# ── 라운드 계보(D775): round_meta.json 이 있는 프로젝트의 round_info ─────────────────────────────
+_ROUND_META_MEMO: dict[str, tuple] = {}     # root → (round_meta.json stat, 문서 | None)
+_ROUND_PARENT_MEMO: dict[str, tuple] = {}   # 부모 root → (매니페스트·보드 설정 stat, rev, {기준 서명: 지금 서명과 같은가})
+_ROUND_MEMO_LOCK = threading.Lock()
+
+
+def _round_stat(path: str) -> tuple | None:
+    try:
+        s = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    return (s.st_ino, s.st_mtime_ns, s.st_size)
+
+
+def _round_meta(root: str) -> dict | None:
+    """round_meta.json(만든 뒤 고치지 않는 파일) — stat 이 같으면 다시 읽지 않는다. 없으면 stat 한 번으로 끝난다."""
+    stamp = _round_stat(os.path.join(root, store.ROUND_META_NAME))
+    if stamp is None:
+        return None
+    with _ROUND_MEMO_LOCK:
+        cached = _ROUND_META_MEMO.get(root)
+    if cached is not None and cached[0] == stamp and stamp[0]:
+        return cached[1]
+    doc = store.read_round_meta(root)
+    with _ROUND_MEMO_LOCK:
+        if len(_ROUND_META_MEMO) >= 512:
+            _ROUND_META_MEMO.clear()
+        _ROUND_META_MEMO[root] = (stamp, doc)
+    return doc
+
+
+def _round_parent_root(meta: dict) -> str | None:
+    """부모 프로젝트 폴더 — 같은 범위(계정 홈)의 같은 이름 폴더. 링크·범위 밖·매니페스트 없음이면 None(parent_missing)."""
+    base_dir = project_input()
+    if not base_dir:
+        return None
+    try:
+        root = store.project_root(base_dir, meta["parent_name"])
+    except ValueError:
+        return None
+    if _is_link(root) or not in_scope(root) or not os.path.isfile(os.path.join(root, store.MANIFEST_NAME)):
+        return None
+    return root
+
+
+def round_info(root: str, *, precise: bool = True) -> dict | None:
+    """라운드 프로젝트(round_meta.json 있음)의 계보 요약 — 없으면 None(state·목록에 키를 싣지 않는다).
+    parent_key = 부모 폴더의 지금 보드 키([이전 라운드 열기] 용 — 부모가 없으면 분기 때의 키), parent_rev = 분기 때 부모 매니페스트 rev.
+    parent_changed: precise(GET /state)면 부모의 ★ 합성 서명을 분기 때 서명과 대조한다 — rev 만 오르고 합성본이 같으면(후보 생성 등) false,
+    rev 가 그대로여도 합성본이 달라졌으면(보드 설정 파일만 바뀌는 길 — 분석 설정·마지막 Export 선택) true. 올린 그림으로 만든 라운드와
+    분기 때 서명이 없는 라운드, 서명을 만들 수 없는 부모는 rev 만 본다. precise=False(GET /projects)는 서명을 계산하지 않는다(rev 비교 — 같은 부모 상태에 대해 GET /state 가 이미 남긴 답이 있으면 그 답).
+    부모 매니페스트·보드 설정 파일의 stat 이 같은 동안은 부모를 다시 읽지 않는다(폴링 — D775). 부모를 못 읽으면 parent_missing."""
+    meta = _round_meta(root)
+    if meta is None:
+        return None
+    out = {"round": meta["round"], "source_type": meta["source_type"], "parent_key": meta["parent_key"], "parent_name": meta["parent_name"],
+           "parent_rev": meta["parent_rev"], "parent_changed": False, "parent_missing": True, "created_at": meta["created_at"]}
+    parent = _round_parent_root(meta)
+    if parent is None:
+        return out
+    stamp = (_round_stat(os.path.join(parent, store.MANIFEST_NAME)), _round_stat(os.path.join(parent, store.BOARD_PREF_NAME)))
+    if stamp[0] is None:
+        return out
+    with _ROUND_MEMO_LOCK:
+        cached = _ROUND_PARENT_MEMO.get(parent)
+    fresh = cached is not None and cached[0] == stamp and bool(stamp[0][0])
+    try:
+        pm = None
+        if fresh:
+            rev, sigs = cached[1], cached[2]
+        else:
+            pm = store.load_manifest(parent)
+            rev, sigs = pm["rev"], {}
+        if type(rev) is not int:
+            return out
+    except Exception:  # 부모 매니페스트가 깨졌거나 쓰는 중 — 자식 프로젝트의 폴링을 멈추지 않는다
+        return out
+    changed = rev != meta["parent_rev"]
+    want = meta["parent_composite_sig"] if meta["source_type"] == "composite" else None  # 올린 그림 라운드는 부모의 합성본을 쓰지 않았다 — rev 만
+    if want is not None and (precise or want in sigs):  # 목록(precise=False)은 계산하지 않고, state 가 남긴 답이 있으면 그것을 쓴다
+        if want not in sigs:
+            try:
+                pm = pm if pm is not None else store.load_manifest(parent)
+                key = store.root_key(parent)
+                _ensure_pref(key, parent)
+                same = bool(pm.get("base")) and _composite_sig(parent, pm, _PREF.get(key)) == want
+            except Exception:  # 서명을 만들 수 없는 부모(파일 없음 등) — 이 부모 상태에서는 다시 시도하지 않고, 자식마다 자기 parent_rev 로 판정
+                same = None
+            sigs = dict(sigs, **{want: same})
+        if sigs[want] is not None:
+            changed = not sigs[want]
+    with _ROUND_MEMO_LOCK:
+        if len(_ROUND_PARENT_MEMO) >= 512:
+            _ROUND_PARENT_MEMO.clear()
+        _ROUND_PARENT_MEMO[parent] = (stamp, rev, sigs)
+    out.update(parent_key=store.root_key(parent), parent_changed=bool(changed), parent_missing=False)
+    return out
+
+
 def _cand_big(m: dict, cand: dict) -> bool:
     """후보의 크롭이 전체 화면 크롭인가 — 마스크 편집 창을 4096² 너머(dmask.MAX_PIXELS 까지) 저장할 수 있는 후보(D760)."""
     crop = next((c for c in m.get("crops") or [] if c.get("id") == cand.get("crop_id")), None)
@@ -8749,6 +8878,9 @@ def _project_row(r: dict, project_home: bool) -> dict:
                 row["meta_error"] = True
             if meta["archived"] is not None:
                 row["archived_at"] = meta["archived"]["at"]
+        lineage = round_info(root, precise=False)  # 목록에서는 부모 rev 비교만(D775) — 라운드 프로젝트에만 키가 생긴다
+        if lineage is not None:
+            row["round_info"] = lineage
     return row
 
 

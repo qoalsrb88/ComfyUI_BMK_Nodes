@@ -2893,3 +2893,57 @@ def update_project_meta(root: str, mutate: Callable[[dict], None], *, expect_rev
             raise FileNotFoundError(PROJECT_META_NAME)
         write_json_atomic(os.path.join(root, PROJECT_META_NAME), updated)
         return updated, True
+
+
+# ── 라운드 계보(Wave 2 묶음 2-B — 명세 STUDIO_UX_V2_HYBRID_ROUND_SPEC D775) ─────────────────────────────
+# 「다음 라운드 분기」로 만든 프로젝트에만 있는 읽기 전용 파일. 만들 때 한 번 쓰고 고치지 않는다 — project_meta.json(키 넷 고정)과
+# 매니페스트에는 아무것도 더하지 않는다(이 파일이 없는 프로젝트의 바이트·응답은 그대로다).
+ROUND_META_NAME = "round_meta.json"
+ROUND_META_SCHEMA = "bmk.design_patch.round_meta/1"
+ROUND_SOURCES = ("composite", "upload")
+_ROUND_META_KEYS = frozenset({"schema", "round", "source_type", "parent_key", "parent_name", "parent_rev", "parent_composite_sig",
+                              "parent_export_hash", "base_sha", "created_at", "inherited"})
+_ROUND_INHERITED = {"refs": int, "groups": int, "sheets": int, "style": bool}
+
+
+def check_round_meta(doc: Any) -> dict:
+    """round_meta.json 의 모양 검사 — 어긋나면 ValueError. inherited 는 refs·groups·sheets(0 이상 정수)·style(bool)을 반드시 갖고
+    그 밖의 키(settings·auto_full 등)는 bool·정수면 받는다."""
+    def count(v):
+        return type(v) is int and v >= 0
+
+    def text(v, pattern=None):
+        return v is None or (isinstance(v, str) and (pattern is None or re.fullmatch(pattern, v) is not None))
+
+    inherited = doc.get("inherited") if isinstance(doc, dict) else None
+    ok = (isinstance(doc, dict) and doc.keys() == _ROUND_META_KEYS and doc["schema"] == ROUND_META_SCHEMA
+          and type(doc["round"]) is int and 2 <= doc["round"] <= 9999 and doc["source_type"] in ROUND_SOURCES
+          and isinstance(doc["parent_key"], str) and re.fullmatch(r"[0-9a-f]{12}", doc["parent_key"]) is not None
+          and count(doc["parent_rev"]) and text(doc["parent_composite_sig"], r"[0-9a-f]{8,64}")
+          and text(doc["parent_export_hash"], r"[0-9A-Za-z_\-]{1,64}")
+          and isinstance(doc["base_sha"], str) and re.fullmatch(r"[0-9a-f]{16}", doc["base_sha"]) is not None
+          and isinstance(doc["created_at"], str) and _REC_AT_RE.fullmatch(doc["created_at"]) is not None
+          and isinstance(inherited, dict) and all(type(inherited.get(k)) is t and (t is bool or inherited[k] >= 0)
+                                                  for k, t in _ROUND_INHERITED.items())
+          and all(isinstance(k, str) and type(v) in (bool, int) for k, v in inherited.items()))
+    if ok:
+        try:
+            ok = _check_project_name(doc["parent_name"]) == doc["parent_name"]
+        except ValueError:
+            ok = False
+    if not ok:
+        raise ValueError("라운드 계보 파일(round_meta.json) 형식이 잘못되었습니다")
+    return doc
+
+
+def read_round_meta(root: str) -> dict | None:
+    """<root>/round_meta.json — 없거나 링크이거나 읽지 못하거나 모양이 틀리면 None(라운드 표시만 사라진다 — 프로젝트는 그대로 열린다)."""
+    path = os.path.join(root, ROUND_META_NAME)
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return None
+        with open(path, encoding="utf-8") as f:
+            return check_round_meta(json.load(f))
+    except (OSError, ValueError, RecursionError):
+        return None

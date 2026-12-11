@@ -117,6 +117,10 @@ def _validate_config(config):
         raise ValueError("smart_refs 는 true 또는 false 여야 합니다")
     if type(config.full_edit) is not bool:
         raise ValueError("full_edit 는 true 또는 false 여야 합니다")
+    if type(config.psd_reimport) is not bool:  # 라우트 등록(참·거짓)과 env 의 값이 갈리지 않게
+        raise ValueError("psd_reimport 는 true 또는 false 여야 합니다")
+    if type(config.psd_reimport_max_bytes) is not int or not 1 <= config.psd_reimport_max_bytes <= 2 * 1024 ** 3:
+        raise ValueError("psd_reimport_max_bytes 는 1 이상 2GiB 이하 정수여야 합니다")
     origin = _origin(config.public_origin) if config.public_origin else None
     if config.cookie_samesite not in ("Lax", "Strict", "None"):
         raise ValueError("cookie_samesite 는 Lax·Strict·None 중 하나여야 합니다")
@@ -660,6 +664,8 @@ class ServerConfig:
     project_home: bool = False
     smart_refs: bool = False                   # 새 화면이 다중 레퍼런스·역할 계약(Wave 1 묶음 1-A)에 맞춘 뒤 켠다. 꺼도 저장된 값은 계속 쓰인다.
     full_edit: bool = False                    # 전체 화면 크롭 추가 · 목적 extract_solo 전환(Wave 2 묶음 2-A·2-C). 꺼도 저장된 것은 계속 쓰인다.
+    psd_reimport: bool = False                 # 웹 PSD 재반입 · 다음 라운드 분기 라우트(Wave 2 묶음 2-B). 꺼도 만든 라운드의 계보(round_info)는 계속 읽는다.
+    psd_reimport_max_bytes: int = 1024 ** 3    # 그 두 라우트가 받는 파일 하나의 상한(D766 — 기본 1 GiB)
 
 
 class DevVerifier:
@@ -868,6 +874,7 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
             # 쓰기 op·GET /refs 의 판정(board._smart_refs_enabled)과 같은 값: 요청이 속한 앱의 설정
             result["caps"]["v2_smart_refs"] = board.app_setting(request, board.SMART_REFS_ENABLED, config.smart_refs) is True
             result["caps"]["v2_full_edit"] = board.app_setting(request, board.FULL_EDIT_ENABLED, config.full_edit) is True
+            result["caps"]["v2_psd_reimport"] = board.app_setting(request, board.PSD_REIMPORT_ENABLED, config.psd_reimport) is True
             if accounts is not None:
                 result["caps"]["v2_forge_prompt"] = result["backend"] == "forge"
                 result["caps"].update(forge_import=bool(forge_routes), forge_save=bool(forge_routes))
@@ -1093,6 +1100,15 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
         app[board.PROJECT_HOME_ENABLED] = config.project_home
         app[board.SMART_REFS_ENABLED] = config.smart_refs
         app[board.FULL_EDIT_ENABLED] = config.full_edit
+        app[board.PSD_REIMPORT_ENABLED] = config.psd_reimport
+        round_routes = ()
+        if config.psd_reimport:
+            # 웹 PSD 재반입·다음 라운드 분기(Wave 2 묶음 2-B) — 플래그가 꺼진 서버에는 라우트가 없다(404)
+            try:
+                from . import bmk_design_patch_round as rounds
+            except ImportError:
+                import bmk_design_patch_round as rounds
+            round_routes = rounds.routes(runner, max_upload=config.psd_reimport_max_bytes)
         home_routes = ()
         if config.project_home:
             try:
@@ -1119,7 +1135,7 @@ def make_app(config: ServerConfig, *, verifier=None, jobs_module=None, clock=tim
                 import bmk_design_patch_post as post
             post_routes = post.routes(runner, accounts)
         for method, path, handler in (*jobs_module.routes(runner), *v2.routes(), *crop_routes, *stack_routes, *post_routes, *home_routes,
-                                      *style_routes, *group_routes):
+                                      *style_routes, *group_routes, *round_routes):
             app.router.add_route(method, path, handler)
         app.add_routes([web.get("/", index), web.get("/api/session", session_get), web.post("/api/session", session_post),
                         web.post("/api/session/logout", logout), web.get("/api/preferences", preferences),
@@ -1233,6 +1249,7 @@ def main(argv=None) -> int:
     parser.add_argument("--project-home", action="store_true")
     parser.add_argument("--smart-refs", action="store_true")
     parser.add_argument("--full-edit", action="store_true")
+    parser.add_argument("--psd-reimport", action="store_true")
     parser.add_argument("--mask-stack", action="store_true")
     parser.add_argument("--postprocess", action="store_true")
     parser.add_argument("--default-ui", choices=("v1", "v2"), default="v1")
@@ -1273,7 +1290,7 @@ def main(argv=None) -> int:
                           cookie_samesite=args.cookie_samesite, workers=args.workers, trusted_proxies=tuple(args.trusted_proxy),
                           forge=forge_config, assist_model=args.assist_model, crop_model=args.crop_model,
                           project_home=args.project_home, smart_refs=args.smart_refs, full_edit=args.full_edit,
-                          mask_stack=args.mask_stack, postprocess=args.postprocess, default_ui=args.default_ui)
+                          psd_reimport=args.psd_reimport, mask_stack=args.mask_stack, postprocess=args.postprocess, default_ui=args.default_ui)
     try:
         config = _validate_config(config)
     except ValueError as e:
