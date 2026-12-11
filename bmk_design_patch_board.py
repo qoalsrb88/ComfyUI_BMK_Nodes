@@ -8759,8 +8759,8 @@ def round_info(root: str, *, precise: bool = True) -> dict | None:
     """라운드 프로젝트(round_meta.json 있음)의 계보 요약 — 없으면 None(state·목록에 키를 싣지 않는다).
     parent_key = 부모 폴더의 지금 보드 키([이전 라운드 열기] 용 — 부모가 없으면 분기 때의 키), parent_rev = 분기 때 부모 매니페스트 rev.
     parent_changed: precise(GET /state)면 부모의 ★ 합성 서명을 분기 때 서명과 대조한다 — rev 만 오르고 합성본이 같으면(후보 생성 등) false,
-    rev 가 그대로여도 합성본이 달라졌으면(보드 설정 파일만 바뀌는 길 — 분석 설정·마지막 Export 선택) true. 분기 때 서명이 없으면(올린 그림)
-    rev 만 본다. precise=False(GET /projects)는 서명을 계산하지 않는다(rev 비교 — 같은 부모 상태에 대해 GET /state 가 이미 남긴 답이 있으면 그 답).
+    rev 가 그대로여도 합성본이 달라졌으면(보드 설정 파일만 바뀌는 길 — 분석 설정·마지막 Export 선택) true. 올린 그림으로 만든 라운드와
+    분기 때 서명이 없는 라운드, 서명을 만들 수 없는 부모는 rev 만 본다. precise=False(GET /projects)는 서명을 계산하지 않는다(rev 비교 — 같은 부모 상태에 대해 GET /state 가 이미 남긴 답이 있으면 그 답).
     부모 매니페스트·보드 설정 파일의 stat 이 같은 동안은 부모를 다시 읽지 않는다(폴링 — D775). 부모를 못 읽으면 parent_missing."""
     meta = _round_meta(root)
     if meta is None:
@@ -8788,7 +8788,7 @@ def round_info(root: str, *, precise: bool = True) -> dict | None:
     except Exception:  # 부모 매니페스트가 깨졌거나 쓰는 중 — 자식 프로젝트의 폴링을 멈추지 않는다
         return out
     changed = rev != meta["parent_rev"]
-    want = meta["parent_composite_sig"]
+    want = meta["parent_composite_sig"] if meta["source_type"] == "composite" else None  # 올린 그림 라운드는 부모의 합성본을 쓰지 않았다 — rev 만
     if want is not None and (precise or want in sigs):  # 목록(precise=False)은 계산하지 않고, state 가 남긴 답이 있으면 그것을 쓴다
         if want not in sigs:
             try:
@@ -8796,10 +8796,11 @@ def round_info(root: str, *, precise: bool = True) -> dict | None:
                 key = store.root_key(parent)
                 _ensure_pref(key, parent)
                 same = bool(pm.get("base")) and _composite_sig(parent, pm, _PREF.get(key)) == want
-            except Exception:  # 서명을 만들 수 없는 부모(파일 없음 등) — rev 로 판정한다
-                same = not changed
+            except Exception:  # 서명을 만들 수 없는 부모(파일 없음 등) — 이 부모 상태에서는 다시 시도하지 않고, 자식마다 자기 parent_rev 로 판정
+                same = None
             sigs = dict(sigs, **{want: same})
-        changed = not sigs[want]
+        if sigs[want] is not None:
+            changed = not sigs[want]
     with _ROUND_MEMO_LOCK:
         if len(_ROUND_PARENT_MEMO) >= 512:
             _ROUND_PARENT_MEMO.clear()

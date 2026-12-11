@@ -76285,6 +76285,12 @@ def wave2b_round_unit():
                 scoped(bd.apply_pick, P["root"], cand["crop_id"], cand["tid"], k0, "set")
                 e = await call("GET", f"/state?root={made['key']}&since_rev={rev2}")
                 check(e["round_info"]["parent_changed"] is False, "W2BR4 부모를 분기 때 합성본으로 되돌리면 다시 false")
+                bd._ROUND_PARENT_MEMO.clear()
+                with patch.object(bd, "_composite_sig", side_effect=OSError("gone")):
+                    f = await call("GET", f"/state?root={made['key']}&since_rev={rev2}")
+                check(f["round_info"]["parent_changed"] is True and [v for _s, _r, sg in bd._ROUND_PARENT_MEMO.values() for v in sg.values()] == [None],
+                      "W2BR4 부모의 서명을 만들 수 없으면 이 자식의 parent_rev 로 판정 — 그 답을 서명 캐시에 넣지 않는다(리뷰 2차 #4)")
+                bd._ROUND_PARENT_MEMO.clear()
             before = _w2b_tree(proot)
 
             # ── 하드링크 격리(D774): 새 라운드에서 지우기·보류·이름 바꾸기·같은 이름 새로 만들기 → 부모 바이트 불변
@@ -76369,6 +76375,14 @@ def wave2b_round_unit():
                   and not (rb / "specs").exists() and not (rb / "glossary.json").exists() and (rb / "paint.psd").is_file()
                   and pl.load(str(rb))["export"]["filename_prefix"] == "Bare" and pl.load(str(rb))["prepare"] == pl.defaults(str(rb))["prepare"],
                   f"W2BR8 승계를 끄면 빈 레퍼런스 폴더·기본 설정으로 시작(미반영 확인 없이 올린 그림으로) {bare.get('inherited')}")
+            bare_meta = json.loads((rb / st.ROUND_META_NAME).read_text(encoding="utf-8"))
+            bare_rev = (await call("GET", "/state?root=" + bare["key"]))["rev"]
+            bd._ROUND_PARENT_MEMO.clear()
+            with patch.object(bd, "_composite_sig", return_value="dd" * 8) as never:
+                bare_slim = await call("GET", f"/state?root={bare['key']}&since_rev={bare_rev}")
+            check(bare_meta["source_type"] == "upload" and bare_meta["parent_composite_sig"] is not None and bare_slim["round_info"]["parent_changed"] is False
+                  and never.call_count == 0, "W2BR8 올린 그림 라운드는 부모의 합성 서명을 대조하지 않는다(rev 만 — 리뷰 2차 #3)")
+            bd._ROUND_PARENT_MEMO.clear()
             sheets_only = await upload(P["key"], "SheetsOnly", png, inherit_refs="0", inherit_style="0", inherit_settings="0")
             rs = root_of("SheetsOnly")
             sdoc = json.loads((rs / drefs.REFS_NAME).read_text(encoding="utf-8")) if (rs / drefs.REFS_NAME).exists() else {}
