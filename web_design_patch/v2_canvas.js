@@ -390,6 +390,12 @@ window.DPV2Canvas = (() => {
     if (!targetId || !window.DPLayoutGeom) return { ok: false, reason: "no_patch" };
     try {
       const res = await Store.updateCropFresh(targetId, (p, lay) => {
+        if (p.isFull) {
+          return {
+            abort: true,
+            result: { ok: false, reason: "is_full", toast: `"${p.name}" 전체 화면 편집 영역은 캔버스 전체로 고정되어 모델 비율 맞춤을 사용할 수 없습니다.` },
+          };
+        }
         if (p.locked) {
           return {
             abort: true,
@@ -562,10 +568,11 @@ window.DPV2Canvas = (() => {
     const selIds = Store.state.selectedIds;
     const primary = Store.primaryPatch();
 
-    // Focus Dim: 선택된 영역이 1개 이상일 때만 바깥쪽 어둡게! 선택 해제 시 0% (밝은 원본 전체 표시)
+    // Focus Dim: 선택된 영역이 1개 이상일 때만 바깥쪽 어둡게! 선택 해제 또는 전체 화면 크롭(is_full · D781) 선택 시 0%
     const activeSel = patches.filter((p) => selIds.has(p.id) && !p.meta.hidden);
+    const hasFullSelected = activeSel.some((p) => p.isFull);
     const dimAlpha = (Store.state.prefs.focusDimAlpha ?? 36) / 100;
-    if (activeSel.length > 0 && dimAlpha > 0) {
+    if (activeSel.length > 0 && dimAlpha > 0 && !hasFullSelected) {
       let d = `M 0 0 H ${view.imgW} V ${view.imgH} H 0 Z`;
       for (const p of activeSel) {
         const [x1, y1, x2, y2] = p.rect;
@@ -575,6 +582,7 @@ window.DPV2Canvas = (() => {
         d,
         fill: `rgba(0, 0, 0, ${dimAlpha})`,
         "fill-rule": "evenodd",
+        "data-focus-dim": "1",
       }));
     }
 
@@ -596,10 +604,12 @@ window.DPV2Canvas = (() => {
       const isPrimary = !!(primary && primary.id === p.id);
       const [x1, y1, x2, y2] = p.rect;
       const rw = Math.max(1, x2 - x1), rh = Math.max(1, y2 - y1);
-      const col = isSel ? accent : (p.anyPicked ? "#4ade80" : "#a1a1aa");
+      const col = p.isFull
+        ? (isSel ? "#38bdf8" : "rgba(56, 189, 248, 0.55)")
+        : (isSel ? accent : (p.anyPicked ? "#4ade80" : "#a1a1aa"));
 
-      // AI 자동 크롭 확장 가이드
-      if (isSel && Store.state.prefs.showAutoCrop) {
+      // AI 자동 크롭 확장 가이드 (전체 화면 크롭 제외)
+      if (isSel && !p.isFull && Store.state.prefs.showAutoCrop) {
         const af = Data.computeAutoCropFrame(p.rect, view.imgW, view.imgH);
         svg.append(Data.svgEl("rect", {
           x: af.x, y: af.y, width: af.w, height: af.h,
@@ -608,12 +618,14 @@ window.DPV2Canvas = (() => {
         }));
       }
 
-      // 주 박스 (내부는 항상 fill="none" — 원본 색감 무왜곡!)
-      svg.append(Data.svgEl("rect", {
-        x: x1, y: y1, width: rw, height: rh,
+      // 주 박스 (내부는 항상 fill="none" — 원본 색감 무왜곡! 전체 화면 크롭은 내측 점선)
+      const boxInset = p.isFull ? Math.min(2.5 * inv, rw / 8, rh / 8) : 0;
+      svg.append(Data.svgEl("rect", Object.assign({
+        x: x1 + boxInset, y: y1 + boxInset,
+        width: Math.max(1, rw - boxInset * 2), height: Math.max(1, rh - boxInset * 2),
         fill: "none", stroke: col,
         "stroke-width": isSel ? strokeW * 1.35 : strokeW * 0.9,
-      }));
+      }, p.isFull ? { "stroke-dasharray": `${8 * inv} ${5 * inv}`, "data-full-crop": "1" } : {})));
 
       // 멀티타깃 focus_box 표시
       if (isPrimary && p.target && Array.isArray(p.target.focus_box) && p.target.focus_box.length === 4) {
@@ -630,7 +642,8 @@ window.DPV2Canvas = (() => {
       const themeMode = isLight ? "light" : "dark";
       const purpCol = Data.purposeColor(p.meta.purpose, themeMode);
       const numText = `${p.index}.`;
-      const bodyText = `[${purp.short}] ${p.name}${p.locked ? " (잠금)" : ""}`;
+      const fullTag = p.isFull ? "[전체] " : "";
+      const bodyText = `${fullTag}[${purp.short}] ${p.name}${p.locked ? " (잠금)" : ""}`;
       const padX = 7 * inv;
       const gap = 5 * inv;
       const labelH = 22 * inv;
@@ -639,27 +652,30 @@ window.DPV2Canvas = (() => {
       const numW = estimateSvgTextWidth(numText, fontSz);
       const bodyW = estimateSvgTextWidth(bodyText, fontSz);
       const labelW = Math.max(92 * inv, padX + numW + gap + icoBox + gap + bodyW + padX);
-      const ly = Math.max(0, y1 - labelH - 3 * inv);
+      const lx = p.isFull ? x1 + 6 * inv : x1;
+      const ly = p.isFull ? y1 + 6 * inv : Math.max(0, y1 - labelH - 3 * inv);
+      const labelFill = isSel ? (p.isFull ? "#38bdf8" : accent) : "rgba(14, 14, 18, 0.9)";
+      const labelTextFill = isSel ? (p.isFull ? "#09090b" : onAccent) : "#f4f4f5";
 
       svg.append(Data.svgEl("rect", {
-        x: x1, y: ly, width: labelW, height: labelH, rx: 4 * inv,
-        fill: isSel ? accent : "rgba(14, 14, 18, 0.9)",
-        stroke: isSel ? accent : col, "stroke-width": strokeW * 0.65,
+        x: lx, y: ly, width: labelW, height: labelH, rx: 4 * inv,
+        fill: labelFill,
+        stroke: isSel ? (p.isFull ? "#38bdf8" : accent) : col, "stroke-width": strokeW * 0.65,
       }));
 
       // 비선택 박스는 좌측 목적 컬러 악센트 바를 은은하게 표시
       if (!isSel) {
         svg.append(Data.svgEl("rect", {
-          x: x1 + 1 * inv, y: ly + 3 * inv, width: 2.5 * inv, height: labelH - 6 * inv, rx: 1.2 * inv,
-          fill: purpCol,
+          x: lx + 1 * inv, y: ly + 3 * inv, width: 2.5 * inv, height: labelH - 6 * inv, rx: 1.2 * inv,
+          fill: p.isFull ? "#38bdf8" : purpCol,
         }));
       }
 
       // 1) 번호 (1.)
-      const numX = x1 + padX + (isSel ? 0 : 2 * inv);
+      const numX = lx + padX + (isSel ? 0 : 2 * inv);
       const numEl = Data.svgEl("text", {
         x: numX, y: ly + labelH * 0.7,
-        fill: isSel ? onAccent : "#f4f4f5",
+        fill: labelTextFill,
         "font-size": fontSz, "font-weight": "700",
       });
       numEl.textContent = numText;
@@ -671,13 +687,13 @@ window.DPV2Canvas = (() => {
       svg.append(Data.svgEl("rect", {
         x: icoBoxX, y: icoBoxY, width: icoBox, height: icoBox, rx: 3.5 * inv,
         fill: isSel
-          ? (isLight ? "#ffffff" : "rgba(9, 9, 11, 0.88)")
+          ? (isLight && !p.isFull ? "#ffffff" : "rgba(9, 9, 11, 0.88)")
           : Data.hexToRgba(purpCol, 0.18),
         stroke: isSel ? "none" : Data.hexToRgba(purpCol, 0.55),
         "stroke-width": strokeW * 0.45,
       }));
       const iconStrokeCol = isSel
-        ? Data.purposeColor(p.meta.purpose, isLight ? "light" : "dark")
+        ? Data.purposeColor(p.meta.purpose, isLight && !p.isFull ? "light" : "dark")
         : Data.purposeColor(p.meta.purpose, "dark");
       Data.appendSvgIcon(
         svg,
@@ -689,22 +705,23 @@ window.DPV2Canvas = (() => {
         2.2,
       );
 
-      // 3) [목적] 영역 이름
+      // 3) [전체] [목적] 영역 이름
       const bodyEl = Data.svgEl("text", {
         x: icoBoxX + icoBox + gap, y: ly + labelH * 0.7,
-        fill: isSel ? onAccent : "#f4f4f5",
+        fill: labelTextFill,
         "font-size": fontSz, "font-weight": "600",
       });
       bodyEl.textContent = bodyText;
       svg.append(bodyEl);
 
-      // 주 선택 영역 8방향 리사이즈 핸들
-      if (isPrimary && !p.locked) {
+      // 주 선택 영역 8방향 리사이즈 핸들 (전체 화면 크롭 is_full 은 핸들 비활성 · D781)
+      if (isPrimary && !p.locked && !p.isFull) {
         for (const hp of getHandles(p.rect)) {
           svg.append(Data.svgEl("rect", {
             x: hp.x - handleSz / 2, y: hp.y - handleSz / 2,
             width: handleSz, height: handleSz,
             fill: accent, stroke: onAccent, "stroke-width": strokeW * 0.75,
+            "data-resize-handle": hp.id,
           }));
         }
       }
@@ -812,13 +829,17 @@ window.DPV2Canvas = (() => {
     if (purpHost) {
       purpHost.innerHTML = "";
       const commonPurp = Store.getCommonOrMixed(selList, (p) => p.meta.purpose);
-      for (const pr of Data.PURPOSES) {
+      const visiblePurps = typeof Data.visiblePurposes === "function"
+        ? Data.visiblePurposes(Api.can)
+        : Data.PURPOSES.filter((pr) => !pr.flag || Api.can(pr.flag));
+      for (const pr of visiblePurps) {
         const pc = Data.purposeColor(pr.id, themeMode);
         const pSoft = Data.hexToRgba(pc, themeMode === "light" ? 0.13 : 0.18);
         const pBorder = Data.hexToRgba(pc, themeMode === "light" ? 0.55 : 0.62);
         const b = Data.el("button", {
           type: "button",
           className: "fb-purpose-chip" + (!commonPurp.mixed && commonPurp.value === pr.id ? " on" : ""),
+          dataset: { purpose: pr.id },
           title: pr.hint,
           disabled: specLocked,
           style: `--p-col:${pc};--p-soft:${pSoft};--p-border:${pBorder};`,
@@ -838,6 +859,13 @@ window.DPV2Canvas = (() => {
           },
         }, Data.el("span", { className: "fb-purpose-ico" }, Data.icon(pr.icon, 12)), pr.short);
         purpHost.append(b);
+      }
+      if (!Api.can("v2_full_edit") && !isMulti && patch.meta.purpose === "extract_solo") {
+        purpHost.append(Data.el("span", {
+          className: "fb-purpose-readonly",
+          title: "단독 추출 (읽기 전용 · 기능이 꺼져 있어 목적을 바꾸지 않으면 그대로 유지됩니다)",
+          text: "단독(유지)",
+        }));
       }
     }
 
@@ -944,9 +972,9 @@ window.DPV2Canvas = (() => {
     if (ratioBtn) {
       const ratios = (patch.modelInfo && patch.modelInfo.ratios) || [];
       const ratioOff = !!(patch.cropGenRatio && patch.cropGenRatio.ok === false);
-      // #C43-2 보강: 패치별 모델 설정을 읽지 못한 상태에서는 기본 모델 기준 오작동을 막기 위해 비율 맞춤 버튼을 숨기고 잠근다
-      ratioBtn.classList.toggle("hidden", isMulti || !ratios.length || patch.locked || cropGenUnavail);
-      ratioBtn.disabled = !!(cropGenUnavail || settingsBusy || Store.state.cropGenBusy || Store.state.runFlowBusy || Store.state.assistBusy);
+      // #C43-2 · Wave 2-A (D781): 패치별 모델 설정을 읽지 못한 상태 또는 전체 화면 크롭(is_full)에서는 비율 맞춤 버튼을 숨기고 잠근다
+      ratioBtn.classList.toggle("hidden", isMulti || !ratios.length || patch.locked || patch.isFull || cropGenUnavail);
+      ratioBtn.disabled = !!(patch.isFull || cropGenUnavail || settingsBusy || Store.state.cropGenBusy || Store.state.runFlowBusy || Store.state.assistBusy);
       ratioBtn.classList.toggle("ratio-warn", ratioOff);
       ratioBtn.textContent = ratioOff ? "모델 비율로 넓히기" : "비율 맞춤";
       ratioBtn.title = ratioOff
@@ -980,7 +1008,9 @@ window.DPV2Canvas = (() => {
       }
       inp.placeholder = isMulti
         ? `${selList.length}개 영역 동시 선택 중 — 목적·모델 일괄 변경 또는 선택 생성`
-        : purp.placeholder;
+        : (patch.isFull && patch.meta.purpose !== "extract_solo"
+          ? "전체 화면에 적용할 광원·분위기·색감 통합 지시를 입력해 주세요"
+          : purp.placeholder);
       inp.disabled = specLocked;
     }
 
@@ -1835,7 +1865,8 @@ window.DPV2Canvas = (() => {
   function hitTest(pt) {
     const inv = 1 / Math.max(0.2, view.zoom);
     const sel = Store.primaryPatch();
-    if (sel && !sel.meta.hidden && !sel.locked) {
+    // Wave 2-A (D781): 전체 화면 크롭(is_full)은 리사이즈·회전 핸들을 비활성화한다
+    if (sel && !sel.meta.hidden && !sel.locked && !sel.isFull) {
       for (const hp of getHandles(sel.rect)) {
         if (Math.abs(pt.x - hp.x) <= 12 * inv && Math.abs(pt.y - hp.y) <= 12 * inv) {
           return { type: "handle", patch: sel, handle: hp.id };
@@ -1853,8 +1884,17 @@ window.DPV2Canvas = (() => {
         }
       }
     }
-    for (const p of Store.getPatches()) {
-      if (p.meta.hidden) continue;
+    const allPatches = Store.getPatches();
+    // 일반 로컬 영역을 전체 화면 크롭보다 먼저 판정해 전체 크롭이 상단 Z-Order 여도 로컬 영역 클릭 선택이 가려지지 않게 한다
+    for (const p of allPatches) {
+      if (p.meta.hidden || p.isFull) continue;
+      const [x1, y1, x2, y2] = p.rect;
+      if (pt.x >= x1 && pt.x <= x2 && pt.y >= y1 && pt.y <= y2) {
+        return { type: "body", patch: p };
+      }
+    }
+    for (const p of allPatches) {
+      if (p.meta.hidden || !p.isFull) continue;
       const [x1, y1, x2, y2] = p.rect;
       if (pt.x >= x1 && pt.x <= x2 && pt.y >= y1 && pt.y <= y2) {
         return { type: "body", patch: p };
@@ -1875,7 +1915,7 @@ window.DPV2Canvas = (() => {
     if (!hit) vp.style.cursor = "default";
     else if (hit.type === "handle") vp.style.cursor = HANDLE_CURSORS[hit.handle] || "pointer";
     else if (hit.type === "rotate") { vp.style.cursor = ""; vp.classList.add("cursor-rotate"); }
-    else if (hit.patch.locked) vp.style.cursor = "pointer";
+    else if (hit.patch.locked || hit.patch.isFull) vp.style.cursor = "pointer";
     else vp.style.cursor = "move";
   }
 
@@ -1893,7 +1933,9 @@ window.DPV2Canvas = (() => {
         const tfOffNote = (Api.can("v2_mask_stack") && cand && typeof Store.isCandidatePicked === "function" && Store.isCandidatePicked(sel, cand) && f && f.transformEnabled === false)
           ? " · 변형 눈 꺼짐"
           : "";
-        infoEl.textContent = `선택: ${sel.name} (${x2 - x1}×${y2 - y1}px${tfOffNote} · 빈 배경 클릭 또는 Esc로 해제)`;
+        infoEl.textContent = sel.isFull
+          ? `선택: ${sel.name} (전체 ${x2 - x1}×${y2 - y1}px · 위치 고정${tfOffNote} · Esc로 해제)`
+          : `선택: ${sel.name} (${x2 - x1}×${y2 - y1}px${tfOffNote} · 빈 배경 클릭 또는 Esc로 해제)`;
       } else {
         infoEl.textContent = "선택 해제됨 (원본 전체 밝게 보기) · 클릭해 선택하거나 M으로 추가";
       }
@@ -2058,7 +2100,7 @@ window.DPV2Canvas = (() => {
       if (!Store.state.selectedIds.has(hit.patch.id) || Store.state.selectedIds.size > 1) {
         Store.selectPatch(hit.patch.id);
       }
-      if (hit.patch.locked) return;
+      if (hit.patch.locked || hit.patch.isFull) return;
 
       if (hit.type === "rotate") {
         const [x1, y1, x2, y2] = hit.patch.rect;
@@ -2662,7 +2704,7 @@ window.DPV2Canvas = (() => {
     const selList = Store.selectedPatches();
     if (selList.length !== 1) return false;
     const p = selList[0];
-    if (!p || p.locked || !view.imgW || !view.imgH) return false;
+    if (!p || p.locked || p.isFull || !view.imgW || !view.imgH) return false;
     const step = typeof stepOrSnap === "number" ? stepOrSnap : (stepOrSnap ? getActiveSnapStep() : 1);
     const bounds = [view.imgW, view.imgH];
     const next = snapMoveRect(p.rect, dx, dy, bounds, step);

@@ -396,13 +396,15 @@
                 </div>
               </div>
 
-              <!-- 작업 목적 5종 -->
+              <!-- 작업 목적 5종(+ v2_full_edit ON 시 6번째 단독 추출) -->
               <div class="card-block" id="purpose-card">
                 <div class="block-head">
                   <span class="block-label">작업 목적</span>
-                  <span class="block-sub">선택 시 맞춤 프롬프트 구성</span>
+                  <span class="purpose-readonly-badge hidden" id="purpose-readonly-solo-badge" title="단독 인물 추출 기능이 꺼져 있어 읽기 전용으로 유지됩니다">단독 추출 (읽기 전용)</span>
+                  <span class="block-sub" id="purpose-card-sub">선택 시 맞춤 프롬프트 구성</span>
                 </div>
                 <div class="purpose-grid" id="purpose-grid"></div>
+                <div class="purpose-solo-tip hidden" id="purpose-solo-tip" role="note"></div>
                 <div class="rec-banner hidden" id="purpose-model-rec"></div>
               </div>
 
@@ -494,6 +496,7 @@
                   </div>
                 </div>
                 <div class="param-row hidden" id="model-extra-opts"></div>
+                <div class="full-size-box hidden" id="full-request-size-box" role="status"></div>
                 <div class="crop-gen-status-list hidden" id="crop-gen-status-list"></div>
                 <div class="model-scope-row" id="model-scope-row">
                   <div class="block-sub" id="model-scope-note">모델·장수·품질·복잡도는 프로젝트 전체에 적용되며, 변경 시 다음 생성에서 반영 확인이 표시됩니다.</div>
@@ -552,6 +555,9 @@
                 <button type="button" class="mini-btn accent-outline hidden" id="btn-tl-fix">경계 다듬기</button>
               </div>
 
+              <!-- Wave 2-C (#C103 · D780): solo:true ★ 후보 + v2_postprocess ON + 배경 제거 미적용 시 RMBG 2.0 1클릭 CTA -->
+              <div class="card-block solo-rmbg-cta hidden" id="compare-solo-rmbg-cta" role="region" aria-label="단독 추출 배경 제거"></div>
+
               <div class="cand-grid" id="cand-grid"></div>
 
               <div class="compare-actions-row">
@@ -577,6 +583,8 @@
             </div>
 
             <div id="retouch-content" class="tab-pane hidden">
+              <!-- Wave 2-C (#C103 · D780): solo:true ★ 후보 + v2_postprocess ON + 배경 제거 미적용 시 RMBG 2.0 1클릭 CTA -->
+              <div class="card-block solo-rmbg-cta hidden" id="retouch-solo-rmbg-cta" role="region" aria-label="단독 추출 배경 제거"></div>
               <div id="retouch-filters-wrap" class="retouch-filters-wrap">
               <div class="retouch-note" id="retouch-note">
                 포토샵 스마트 필터처럼 각 효과 눈(👁)을 끄고 켜며 비파괴로 비교할 수 있습니다.

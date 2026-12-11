@@ -334,6 +334,8 @@
       }
 
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "z" || e.key.toLowerCase() === "y")) {
+        // BL-67 ②: 시트 오리기 · 정밀 비교 오버레이 열림 중에는 뒤 화면의 마스크/작업 Undo·Redo 를 차단한다
+        if (Overlays.sheetState.open || Overlays.cmpState.open) return;
         if (Store.state.root && !isTyping(document.activeElement)) {
           const isRedo = e.key.toLowerCase() === "y" || e.shiftKey;
           const ms = Store.state.mask;

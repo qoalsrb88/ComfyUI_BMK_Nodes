@@ -489,6 +489,10 @@ window.DPV2Store = (() => {
         promptInputHash: "",
         specImages: [],
         specSendAll: false,
+        specIsFull: false, // Wave 2-A (#C103 · D756): GET /spec 최상위 is_full
+        specRequestSize: null, // Wave 2-A (#C103 · D758): 서버 계산 request_size [W, H]
+        specLowResWarn: false, // Wave 2-A (#C103 · D758): 서버 계산 low_res_warn
+        specRequestProblem: "", // Wave 2-A (#C103 · D758): 서버 계산 request_problem
         projectStyle: "", // Wave 1-B (#C99): GET /spec 최상위 project_style (적용 시에만 문자열)
         useProjectStyle: true, // Wave 1-B (#C99): GET /spec v2.use_project_style === false 일 때만 false
         dirtySpec: false,
@@ -684,6 +688,8 @@ window.DPV2Store = (() => {
     if (!draft || !draft.fadeRight) f.fadeRight = typeof fade.right === "number" ? Math.round(fade.right) : 0;
     if (!draft || !draft.opacity) f.opacity = typeof (stack && stack.opacity) === "number" ? Math.round(stack.opacity) : 100;
     if (!preserveDraft && f._stackDraft) delete f._stackDraft;
+    if (!preserveDraft && f._stackDraftSeen) delete f._stackDraftSeen;
+    if (!preserveDraft && f._stackDraftNoBase) delete f._stackDraftNoBase;
     return f;
   }
 
@@ -943,6 +949,16 @@ window.DPV2Store = (() => {
     if (Array.isArray(res.images)) m.specImages = res.images;
     // Wave 1-A (#C94 §12.2 5절): GET /spec 의 최상위 send_all: true 는 마지막 반영 매니페스트 기준
     m.specSendAll = res.send_all === true;
+    // Wave 2-A (#C103 §12.2 · D758): GET /spec 최상위 is_full · 서버 계산 request_size · low_res_warn · request_problem
+    m.specIsFull = res.is_full === true;
+    m.specRequestSize = (Array.isArray(res.request_size) && res.request_size.length === 2
+      && Number.isFinite(Number(res.request_size[0])) && Number.isFinite(Number(res.request_size[1])))
+      ? [Number(res.request_size[0]), Number(res.request_size[1])]
+      : null;
+    m.specLowResWarn = res.low_res_warn === true;
+    m.specRequestProblem = (typeof res.request_problem === "string" && res.request_problem.trim())
+      ? res.request_problem.trim()
+      : "";
     // Wave 1-B (#C99 §13.2 6절): GET /spec 최상위 project_style (이 영역에서 AI 작성 시 실릴 화풍 글)
     m.projectStyle = (typeof res.project_style === "string" && res.project_style) ? res.project_style : "";
     // BL-45 (#C76): 저장 직후이거나, 스펙 상태·모델·입력 해시·seen 이 실패 시점과 달라졌으면(스펙 해소 포함) 이전 AI 작성 실패 사유를 지운다
@@ -1049,11 +1065,11 @@ window.DPV2Store = (() => {
         m.rawNeedsConfirm = false;
       }
     }
-    // 레거시 dirtySpec 단독 플래그 호환 갱신
-    if (fromSave && !sentFields && purposeSameAsSent && instSameAsSent && aiAutoSameAsSent) {
+    // 레거시 dirtySpec 단독 플래그 호환 갱신 (D778: 목적 미변경 부분 저장 시 sentFields 에 purpose 가 없어도 정상 해제)
+    if (fromSave && (!sentFields || (sentPurpose && sentInst && sentAiAuto)) && purposeSameAsSent && instSameAsSent && aiAutoSameAsSent) {
       m.dirtySpec = false;
     } else {
-      m.dirtySpec = !!(df.purpose || df.instruction || df.aiAuto || (!hasFieldFlag && m.dirtySpec && (!fromSave || !!sentFields)));
+      m.dirtySpec = !!(df.purpose || df.instruction || df.aiAuto || (!hasFieldFlag && m.dirtySpec && (!fromSave || !sentInst)));
     }
     m.rawDirty = !!(df.raw || (!rawSameAsSent && m.rawDirty));
   }
@@ -1140,7 +1156,15 @@ window.DPV2Store = (() => {
     }
     const hasFieldsFilter = Array.isArray(opts.fields) && opts.fields.length > 0;
     const fieldsSet = hasFieldsFilter ? new Set(opts.fields) : null;
-    const wantPurpose = !fieldsSet || fieldsSet.has("purpose");
+    const dfBefore = m.dirtyFields || {};
+    const hasFieldFlagBefore = !!(dfBefore.purpose || dfBefore.instruction || dfBefore.aiAuto);
+    const fieldValues = (opts.fieldValues && typeof opts.fieldValues === "object") ? opts.fieldValues : null;
+    // Wave 2-C (D778 · #C103 §12.2 5번): 목적을 바꾸지 않은 부분 저장에서는 purpose 키를 생략해
+    // v2_full_edit OFF 환경에서도 이미 extract_solo 로 저장된 크롭의 지시문·원문을 안전하게 저장한다
+    const purposeDirtyBefore = !!(dfBefore.purpose || (m.dirtySpec && !hasFieldFlagBefore));
+    const wantPurpose = fieldsSet
+      ? fieldsSet.has("purpose")
+      : !!(purposeDirtyBefore || (fieldValues && "purpose" in fieldValues));
     const wantInst = !fieldsSet || fieldsSet.has("instruction");
     const wantAiAuto = !fieldsSet || fieldsSet.has("aiAuto");
     const wantUseStyle = !!(fieldsSet && fieldsSet.has("useProjectStyle")) || opts.includeUseProjectStyle === true;
@@ -1159,13 +1183,10 @@ window.DPV2Store = (() => {
       throw Object.assign(new Error(msg), { staleRaw: true, rawNeedsConfirm: true, userMessage: msg });
     }
 
-    const dfBefore = m.dirtyFields || {};
-    const hasFieldFlagBefore = !!(dfBefore.purpose || dfBefore.instruction || dfBefore.aiAuto);
     const instIsDirty = !!(dfBefore.instruction || (m.dirtySpec && !hasFieldFlagBefore));
     const savingChangedPurpose = wantPurpose && !!(dfBefore.purpose || (m.dirtySpec && !dfBefore.instruction && !dfBefore.aiAuto));
     const savingChangedAiAuto = wantAiAuto && !!(dfBefore.aiAuto || (m.dirtySpec && !dfBefore.purpose && !dfBefore.instruction));
 
-    const fieldValues = (opts.fieldValues && typeof opts.fieldValues === "object") ? opts.fieldValues : null;
     const useRawBase = !!(includeRaw && m.editBaseSeen);
     const useInstBase = !!(wantInst && !fieldValues && instIsDirty && m.instEditBaseSeen);
     let seenToSend = m.seen;
@@ -1187,6 +1208,7 @@ window.DPV2Store = (() => {
       m._dirtyVer || {}
     ) : null;
     const sent = {};
+    const actualSentFields = new Set();
     const payload = {
       crop_id: patch.id,
       seen: seenToSend,
@@ -1195,24 +1217,29 @@ window.DPV2Store = (() => {
     if (wantPurpose) {
       sent.purpose = (fieldValues && "purpose" in fieldValues) ? fieldValues.purpose : m.purpose;
       payload.purpose = sent.purpose;
+      actualSentFields.add("purpose");
     }
     if (wantInst) {
       sent.user_instruction_ko = (fieldValues && "instruction" in fieldValues) ? (fieldValues.instruction || "") : (m.user_instruction_ko || "");
       payload.user_instruction_ko = sent.user_instruction_ko;
+      actualSentFields.add("instruction");
     }
     if (wantAiAuto) {
       sent.aiAuto = (fieldValues && "aiAuto" in fieldValues) ? !!fieldValues.aiAuto : !!m.aiAuto;
       payload.ai_auto = sent.aiAuto;
+      actualSentFields.add("aiAuto");
     }
     if (wantUseStyle) {
       sent.useProjectStyle = (fieldValues && "useProjectStyle" in fieldValues)
         ? !!fieldValues.useProjectStyle
         : (m.useProjectStyle !== false);
       payload.use_project_style = sent.useProjectStyle;
+      actualSentFields.add("useProjectStyle");
     }
     if (includeRaw) {
       sent.body_en = (fieldValues && "raw" in fieldValues) ? (fieldValues.raw || "") : (m.body_en || "");
       payload.raw_prompt_override = sent.body_en;
+      actualSentFields.add("raw");
     }
     try {
       const res = await Api.saveSpec(state.root, payload);
@@ -1221,7 +1248,7 @@ window.DPV2Store = (() => {
           fromSave: true,
           includedRaw: includeRaw,
           sent,
-          sentFields: fieldsSet,
+          sentFields: actualSentFields,
           seenSent: seenToSend,
           confirmStaleRaw: !!opts.confirmStaleRaw,
           directFieldValues: !!fieldValues,
@@ -1572,11 +1599,35 @@ window.DPV2Store = (() => {
         ? (activeTarget.candidates || []).find((c) => c.key === pickedKeys[0]) || null : null;
       const anyPicked = cropTargets.some((t) => Array.isArray(t.pick_keys) && t.pick_keys.length > 0);
       const cropFailures = getCropFailures(raw.id);
+      // Wave 2-A (#C103 §12.2 · D756 · D758): 저장된 is_full 표시 및 서버 계산 요청 크기·저해상도 경고는 플래그와 무관하게 읽는다
+      const isFull = raw.is_full === true;
+      const cgHasFullSize = !!(canCropModel && cg && !cropGenBroken
+        && Array.isArray(cg.request_size) && cg.request_size.length === 2
+        && Number.isFinite(Number(cg.request_size[0])) && Number.isFinite(Number(cg.request_size[1])));
+      const specHasFullSize = !!(meta && !cropGenBroken
+        && Array.isArray(meta.specRequestSize) && meta.specRequestSize.length === 2);
+      const requestSize = isFull
+        ? (cgHasFullSize
+          ? [Number(cg.request_size[0]), Number(cg.request_size[1])]
+          : (specHasFullSize ? meta.specRequestSize.slice(0, 2) : null))
+        : null;
+      const lowResWarn = isFull && !cropGenBroken
+        ? (cgHasFullSize ? cg.low_res_warn === true : (specHasFullSize ? meta.specLowResWarn === true : false))
+        : false;
+      const requestProblem = isFull && !cropGenBroken
+        ? (cgHasFullSize
+          ? ((typeof cg.request_problem === "string" && cg.request_problem.trim()) ? cg.request_problem.trim() : "")
+          : (specHasFullSize ? (meta.specRequestProblem || "") : ""))
+        : "";
       return {
         index: idx + 1,
         id: raw.id,
         name: raw.name || sc.name || raw.id,
         rect,
+        isFull,
+        requestSize,
+        lowResWarn,
+        requestProblem,
         locked: !!(raw.locked ?? sc.locked),
         note: raw.note ?? sc.note ?? "",
         layoutTargets: Array.isArray(raw.targets) ? raw.targets : [],
@@ -2076,7 +2127,9 @@ window.DPV2Store = (() => {
   let refsLoadSeq = 0;
   let refsLoadedOnce = false;
   const activeRefWritePromises = new Set();
+  const activeRefWriteMeta = new Map();
   const pendingRefRefreshPromises = new Set();
+  const pendingRefRefreshMeta = new Map();
   let pendingSelfShiftExpectedRefsRev = null;
   let selfShiftVerified = false;
 
@@ -2423,13 +2476,14 @@ window.DPV2Store = (() => {
       }
     };
     const res = await trackRefWrite(doWrite(), {
+      kind: "group_create",
       isNoWrite: (v) => !!(v && (v.unsupported || (v.__err && !v.__err.isTimeout))),
       cropIds: null,
     });
     if (res && res.__err) {
       const info = classifyGroupError(res.__err);
       if (info.status === 409 && info.reason === "stale") {
-        await loadRefsDetailed(true);
+        await trackFailedRefRecovery(loadRefsDetailed(true), info, "group_create");
         emit("selection");
       }
       return info;
@@ -2461,13 +2515,14 @@ window.DPV2Store = (() => {
       }
     };
     const res = await trackRefWrite(doWrite(), {
+      kind: "group_update",
       isNoWrite: (v) => !!(v && (v.unsupported || (v.__err && !v.__err.isTimeout) || (prevRev !== null && v.rev === prevRev))),
       cropIds: null,
     });
     if (res && res.__err) {
       const info = classifyGroupError(res.__err);
       if (info.status === 409 && info.reason === "stale") {
-        await loadRefsDetailed(true);
+        await trackFailedRefRecovery(loadRefsDetailed(true), info, "group_update");
         emit("selection");
       }
       return info;
@@ -2486,26 +2541,31 @@ window.DPV2Store = (() => {
     return { ok: true, rev: res.rev, group: normalizeRefGroup(res.group), groups: getRefGroups() };
   }
 
-  async function deleteRefGroup(id) {
+  async function deleteRefGroup(id, opts = {}) {
     if (!state.root || !Api.can("v2_smart_refs")) {
       return { ok: false, unsupported: true, error: "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다." };
     }
+    const reqRoot = state.root;
+    // BL-69 ②: 삭제 확인 상자를 열기 전 스냅샷한 rev 를 우선 사용해 확인 대기 중 타 창 변경을 409 로 보호한다
+    const hasExpectedRev = !!(opts && Object.prototype.hasOwnProperty.call(opts, "expectedRev") && opts.expectedRev !== undefined);
+    const revToSend = hasExpectedRev ? opts.expectedRev : (state.R ? (state.R.rev ?? null) : null);
     const doWrite = async () => {
       try {
-        const rev = state.R ? (state.R.rev ?? null) : null;
-        return await Api.deleteRefGroup(state.root, rev, id);
+        return await Api.deleteRefGroup(reqRoot, revToSend, id);
       } catch (err) {
         return { __err: err };
       }
     };
     const res = await trackRefWrite(doWrite(), {
+      kind: "group_delete",
       isNoWrite: (v) => !!(v && (v.unsupported || (v.__err && !v.__err.isTimeout))),
       cropIds: null,
     });
+    if (state.root !== reqRoot) return { ok: false, reason: "root_changed" };
     if (res && res.__err) {
       const info = classifyGroupError(res.__err);
       if (info.status === 409 && info.reason === "stale") {
-        await loadRefsDetailed(true);
+        await trackFailedRefRecovery(loadRefsDetailed(true), info, "group_delete");
         emit("selection");
       }
       return info;
@@ -2530,29 +2590,41 @@ window.DPV2Store = (() => {
     if (!ids.length) {
       return { ok: false, reason: "no_selection", error: "그룹을 적용할 영역을 먼저 선택해 주세요." };
     }
+    const reqRoot = state.root;
     const mode = opts.mode === "replace" ? "replace" : "append";
     const groupObj = getRefGroups().find((g) => g.id === id) || null;
     const groupName = opts.groupName || (groupObj ? groupObj.name : id);
     const body = { id, crop_ids: ids, mode };
     if (typeof opts.sendAll === "boolean") body.send_all = opts.sendAll;
-    const prevRev = state.R ? (state.R.rev ?? null) : null;
+    // BL-69 ②: [기존 연결 교체] 확인 상자 열기 전 스냅샷한 expectedRev 가 있으면 그대로 전송해 409 로 보호한다
+    const hasExpectedRev = !!(opts && Object.prototype.hasOwnProperty.call(opts, "expectedRev") && opts.expectedRev !== undefined);
+    const prevRev = hasExpectedRev ? opts.expectedRev : (state.R ? (state.R.rev ?? null) : null);
 
     const doWrite = async () => {
       try {
-        const rev = state.R ? (state.R.rev ?? null) : null;
-        return await Api.applyRefGroup(state.root, rev, body);
+        return await Api.applyRefGroup(reqRoot, prevRev, body);
       } catch (err) {
         return { __err: err };
       }
     };
     const res = await trackRefWrite(doWrite(), {
-      isNoWrite: (v) => !!(v && (v.unsupported || (v.__err && !v.__err.isTimeout) || (Array.isArray(v.applied) && v.applied.length === 0))),
+      kind: "group_apply",
+      // BL-69 ④: 같은 그룹 재적용 등으로 서버 rev 가 변하지 않은 no-op 응답은 refsDirtyAfterWrite 를 세우지 않는다
+      isNoWrite: (v) => !!(
+        v && (
+          v.unsupported
+          || (v.__err && !v.__err.isTimeout)
+          || (Array.isArray(v.applied) && v.applied.length === 0)
+          || (prevRev !== null && Object.prototype.hasOwnProperty.call(v, "rev") && v.rev === prevRev)
+        )
+      ),
       cropIds: ids,
     });
+    if (state.root !== reqRoot) return { ok: false, reason: "root_changed" };
     if (res && res.__err) {
       const info = classifyGroupError(res.__err);
       if (info.status === 409 && info.reason === "stale") {
-        await loadRefsDetailed(true);
+        await trackFailedRefRecovery(loadRefsDetailed(true), info, "group_apply");
         emit("selection");
       }
       return info;
@@ -2560,9 +2632,11 @@ window.DPV2Store = (() => {
     if (res && res.unsupported) return res;
     const applied = Array.isArray(res.applied) ? res.applied : [];
     const skippedMissing = Array.isArray(res.skipped_missing) ? res.skipped_missing : [];
+    const revUnchanged = prevRev !== null && Object.prototype.hasOwnProperty.call(res, "rev") && res.rev === prevRev;
     if (applied.length > 0) {
       applyGroupCropsReply(res);
-      if (res.undo && typeof res.undo === "object" && Object.keys(res.undo).length > 0) {
+      // BL-69 ④: 서버가 rev 불변 + 현재 연결을 undo 로 돌려주는 같은 그룹 재적용에서는 기존 lastGroupApplyUndo 를 보존한다
+      if (!revUnchanged && res.undo && typeof res.undo === "object" && Object.keys(res.undo).length > 0) {
         groupApplyUndoSeq += 1;
         state.lastGroupApplyUndo = {
           token: groupApplyUndoSeq,
@@ -2579,20 +2653,24 @@ window.DPV2Store = (() => {
         syncStaleGroupUndoToasts();
       }
       emit("selection");
-      if (prevRev === null || res.rev !== prevRev) {
+      if (!revUnchanged) {
         await refreshAfterRefWrite({
           expectedRefsRev: typeof res.rev === "number" ? res.rev : null,
           cropIds: ids,
           allowSelfShift: true,
         });
+      } else if (refsDirtyAfterWrite || !refsLoadedOnce) {
+        // 기존에 남아 있던 dirty 상태가 있었다면 재조회로 정리해 @참조 칩 잠금 잔류를 차단한다
+        await refreshAfterRefWrite({ allowSelfShift: false });
       }
     }
     return {
       ok: true,
       rev: res.rev,
+      unchanged: revUnchanged,
       applied,
       skipped_missing: skippedMissing,
-      undo: res.undo || {},
+      undo: revUnchanged ? {} : (res.undo || {}),
       crops: Array.isArray(res.crops) ? res.crops : [],
       checks: (res.checks && typeof res.checks === "object") ? res.checks : {},
     };
@@ -2801,13 +2879,14 @@ window.DPV2Store = (() => {
       }
     };
     const res = await trackRefWrite(wrapped(), {
+      kind: "pool_hold",
       isNoWrite: (v) => !!(v && v.__err && !v.__err.isTimeout),
       cropIds: null,
     });
     if (res && res.__err) {
       const info = classifyGroupError(res.__err);
       if (info.status === 409) {
-        await loadRefsDetailed(true);
+        await trackFailedRefRecovery(loadRefsDetailed(true), info, "pool_hold");
         emit("selection");
       }
       return info;
@@ -2844,13 +2923,14 @@ window.DPV2Store = (() => {
       }
     };
     const res = await trackRefWrite(wrapped(), {
+      kind: "pool_delete",
       isNoWrite: (v) => !!(v && v.__err && !v.__err.isTimeout),
       cropIds: null,
     });
     if (res && res.__err) {
       const info = classifyGroupError(res.__err);
       if (info.status === 409) {
-        await loadRefsDetailed(true);
+        await trackFailedRefRecovery(loadRefsDetailed(true), info, "pool_delete");
         emit("selection");
       }
       return info;
@@ -3041,6 +3121,29 @@ window.DPV2Store = (() => {
     }
   }
 
+  function vErrOf(v) {
+    if (!v || typeof v !== "object") return null;
+    return v.err || v.roleErr || v.autoErr || null;
+  }
+
+  function trackFailedRefRecovery(promise, info = null, kind = "ref") {
+    const meta = {
+      failed: true,
+      reason: (info && info.reason) || "stale",
+      error: (info && info.error) || "요청 실패",
+      kind: kind || "ref",
+    };
+    const p = Promise.resolve(promise).finally(() => {
+      pendingRefRefreshPromises.delete(p);
+      pendingRefRefreshMeta.delete(p);
+      syncRefWriteBusy();
+    });
+    pendingRefRefreshPromises.add(p);
+    pendingRefRefreshMeta.set(p, meta);
+    syncRefWriteBusy();
+    return p;
+  }
+
   function trackRefWrite(promise, opts = {}) {
     const prevDirty = refsDirtyAfterWrite;
     const startEpoch = refsWriteEpoch + 1;
@@ -3050,12 +3153,44 @@ window.DPV2Store = (() => {
       beginSelfSpecShift(opts.cropIds);
     }
     const isNoWrite = typeof opts.isNoWrite === "function" ? opts.isNoWrite : null;
+    // Codex #A15-1: { __err } 뿐 아니라 link/unlink/main/role/send_all 의 { err } · { roleErr } · { autoErr } 도 실패로 통일 기록한다
+    const isFailedFn = typeof opts.isFailed === "function"
+      ? opts.isFailed
+      : ((v) => !!(v && (v.__err || v.err || v.roleErr || v.autoErr)));
+    const meta = {
+      failed: false,
+      reason: "",
+      error: "",
+      kind: (opts && opts.kind) || "ref",
+    };
     let wrote = true;
     const p = Promise.resolve(promise).then((val) => {
       if (isNoWrite && isNoWrite(val)) wrote = false;
+      if (isFailedFn(val) && !(val && val.cancelled)) {
+        meta.failed = true;
+        const e = val && (val.__err || vErrOf(val));
+        meta.reason = (e && e.data && e.data.reason)
+          || (e && e.isTimeout ? "timeout" : "")
+          || (val && val.reason)
+          || "write_failed";
+        meta.error = (e && e.data && e.data.error)
+          || (e && e.message)
+          || (val && val.error)
+          || "요청 실패";
+      }
       return val;
+    }, (err) => {
+      meta.failed = true;
+      meta.reason = (err && err.data && err.data.reason)
+        || (err && err.isTimeout ? "timeout" : "")
+        || "write_failed";
+      meta.error = (err && err.data && err.data.error)
+        || (err && err.message)
+        || "요청 실패";
+      throw err;
     }).finally(() => {
       activeRefWritePromises.delete(p);
+      activeRefWriteMeta.delete(p);
       if (wrote) {
         // 쓰기 도중 출발한 GET /refs 가 쓰기 종료(또는 응답 유실) 직후 도착해 옛 스냅샷으로 dirty 를 지우지 못하게 종료 시점에도 세대를 올린다
         refsWriteEpoch += 1;
@@ -3068,8 +3203,22 @@ window.DPV2Store = (() => {
       syncRefWriteBusy();
     });
     activeRefWritePromises.add(p);
+    activeRefWriteMeta.set(p, meta);
     syncRefWriteBusy();
     return p;
+  }
+
+  function captureActiveRefWrites() {
+    const out = [];
+    for (const p of activeRefWritePromises) {
+      const m = activeRefWriteMeta.get(p);
+      if (m) out.push(m);
+    }
+    for (const p of pendingRefRefreshPromises) {
+      const m = pendingRefRefreshMeta.get(p);
+      if (m) out.push(m);
+    }
+    return out;
   }
 
   async function loadRefsDetailed(force = false) {
@@ -3116,6 +3265,10 @@ window.DPV2Store = (() => {
     const hasExpected = !!(opts && typeof opts.expectedRefsRev === "number");
     const expectedRefsRev = hasExpected ? opts.expectedRefsRev : null;
     const cropIds = (opts && Array.isArray(opts.cropIds)) ? opts.cropIds : null;
+    // Codex #A15-1: 실패한 레퍼런스 쓰기 뒤 후속 재조회 완료까지 실패 메타를 보존해 그 틈새의 생성/AI 작성을 차단한다
+    const failedInfo = (opts && opts.failedWriteInfo && typeof opts.failedWriteInfo === "object")
+      ? opts.failedWriteInfo
+      : null;
     selfShiftVerified = false;
     if (hasExpected) {
       pendingSelfShiftExpectedRefsRev = expectedRefsRev;
@@ -3134,6 +3287,7 @@ window.DPV2Store = (() => {
       return ok;
     })().finally(() => {
       pendingRefRefreshPromises.delete(p);
+      pendingRefRefreshMeta.delete(p);
       if (activeRefWritePromises.size === 0 && pendingRefRefreshPromises.size === 0) {
         pendingSelfShiftExpectedRefsRev = null;
         clearSelfSpecShift();
@@ -3141,6 +3295,14 @@ window.DPV2Store = (() => {
       syncRefWriteBusy();
     });
     pendingRefRefreshPromises.add(p);
+    if (failedInfo) {
+      pendingRefRefreshMeta.set(p, {
+        failed: true,
+        reason: failedInfo.reason || "write_failed",
+        error: failedInfo.error || "요청 실패",
+        kind: failedInfo.kind || "ref",
+      });
+    }
     syncRefWriteBusy();
     return p;
   }
@@ -3154,23 +3316,62 @@ window.DPV2Store = (() => {
   }
 
   async function ensureFreshRefsAfterWrite(opts = {}) {
+    const returnDetail = !!(opts && opts.returnDetail);
+    const makeResult = (ok, extra = null) => (returnDetail
+      ? Object.assign({ ok: !!ok, writeFailed: false }, extra || {})
+      : !!ok);
+    const waitedMetas = [];
+    const seenMetas = new Set();
+    const collectMeta = (m) => {
+      if (m && !seenMetas.has(m)) {
+        seenMetas.add(m);
+        waitedMetas.push(m);
+      }
+    };
+    if (opts && Array.isArray(opts.preCapturedWrites)) {
+      for (const m of opts.preCapturedWrites) collectMeta(m);
+    }
     let needForce = !!(opts && opts.forceReload);
     for (let attempt = 0; attempt < 4; attempt += 1) {
       while (activeRefWritePromises.size > 0 || pendingRefRefreshPromises.size > 0) {
+        for (const p of activeRefWritePromises) collectMeta(activeRefWriteMeta.get(p));
+        for (const p of pendingRefRefreshPromises) collectMeta(pendingRefRefreshMeta.get(p));
         const batch = [...activeRefWritePromises, ...pendingRefRefreshPromises];
         await Promise.allSettled(batch);
       }
-      if (!needForce && !refsDirtyAfterWrite && refsLoadedOnce && state.R) return true;
+      // BL-69 ③: 대기하던 선행 그룹/레퍼런스 쓰기가 409 또는 실패로 끝났으면 옛 연결로 진행하지 않도록 차단한다
+      const failedMeta = waitedMetas.find((m) => m && m.failed);
+      if (failedMeta) {
+        if (refsDirtyAfterWrite || !refsLoadedOnce || !state.R) {
+          await loadRefsDetailed(true).catch(() => {});
+        }
+        return makeResult(false, {
+          writeFailed: true,
+          reason: failedMeta.reason || "write_failed",
+          error: failedMeta.error || "",
+          kind: failedMeta.kind || "ref",
+        });
+      }
+      if (!needForce && !refsDirtyAfterWrite && refsLoadedOnce && state.R) return makeResult(true);
       const res = await loadRefsDetailed(true);
       if (res.ok && !refsDirtyAfterWrite && refsLoadedOnce && state.R) {
         needForce = false;
-        return true;
+        return makeResult(true);
       }
       if (!res.superseded && activeRefWritePromises.size === 0 && pendingRefRefreshPromises.size === 0) {
-        return false;
+        return makeResult(false);
       }
     }
-    return !needForce && !refsDirtyAfterWrite && refsLoadedOnce && !!state.R;
+    const failedMetaEnd = waitedMetas.find((m) => m && m.failed);
+    if (failedMetaEnd) {
+      return makeResult(false, {
+        writeFailed: true,
+        reason: failedMetaEnd.reason || "write_failed",
+        error: failedMetaEnd.error || "",
+        kind: failedMetaEnd.kind || "ref",
+      });
+    }
+    return makeResult(!needForce && !refsDirtyAfterWrite && refsLoadedOnce && !!state.R);
   }
 
   // ── V2-B 패치별 생성 설정(crop_gen · STUDIO_UX_V2B_SPEC §10.3 · #C19) ──
@@ -3263,6 +3464,7 @@ window.DPV2Store = (() => {
       const nextVals = buildPreparePayload(patchObj);
       await Api.savePipelineSettings(state.root, Number.isInteger(expectedPipeRev) ? expectedPipeRev : curPipeRev, "prepare", nextVals);
       invalidateAllSpecs();
+      invalidateCropGen();
       if (successToast) toast(successToast, "ok");
       if (typeof onBeforeRefresh === "function") {
         try { onBeforeRefresh(); } catch (_) {}
@@ -4727,6 +4929,71 @@ window.DPV2Store = (() => {
     });
   }
 
+  // Wave 2-A (#C103 §12.2 1번 · D756 · D781): 전체 화면 편집 크롭 추가 (caps.v2_full_edit 게이트)
+  function addFullCrop(skipHistory = false) {
+    if (!Api.can("v2_full_edit")) {
+      return Promise.resolve({ ok: false, unsupported: true, error: "전체 화면 편집 기능이 아직 켜져 있지 않습니다." });
+    }
+    return enqueueLayout(async () => {
+      await ensureLayoutStarted();
+      let res;
+      try {
+        res = await Api.mutateCrop(state.root, state.L.rev, { op: "add", is_full: true });
+      } catch (err) {
+        const reason = err && err.data && err.data.reason;
+        if (err && err.status === 409 && reason === "full_exists") {
+          await loadLayout();
+          invalidateCropGen();
+          await refreshAll(true);
+          const msg = (err.data && err.data.error) || "전체 화면 크롭이 이미 있습니다(프로젝트에 하나만)";
+          toast(msg, "err");
+          return { ok: false, fullExists: true, status: 409, reason: "full_exists", error: msg };
+        }
+        // Codex #A15-6: 실제 백엔드 LayoutConflict 는 reason 없이 { error } 만 409 로 반환하므로
+        // reason === "full_exists" 외의 모든 레이아웃 409 에서 즉시 재조회해 전체 영역 존재 여부와 버튼 상태를 동기화한다
+        if (err && err.status === 409 && (!reason || reason === "stale")) {
+          await loadLayout();
+          invalidateCropGen();
+          await refreshAll(true);
+          const alreadyFull = !!(state.L && Array.isArray(state.L.crops) && state.L.crops.some((c) => c && c.is_full === true));
+          const msg = alreadyFull
+            ? "다른 창에서 이미 전체 화면 편집 영역을 추가했습니다 — 최신 상태로 갱신했습니다."
+            : "다른 창에서 영역이 변경되었습니다 — 최신 상태로 갱신했으니 다시 눌러 주세요.";
+          toast(msg, "err");
+          return {
+            ok: false,
+            fullExists: alreadyFull,
+            stale: !alreadyFull,
+            status: 409,
+            reason: alreadyFull ? "full_exists" : "stale",
+            error: msg,
+          };
+        }
+        throw err;
+      }
+      const writeRev = res && res.rev !== undefined ? res.rev : null;
+      if (writeRev !== null) lastOwnLayoutRev = writeRev;
+      invalidateCropGen();
+      await loadLayout();
+      const layoutChangedExternally = writeRev !== null && state.L && state.L.rev !== undefined && state.L.rev !== writeRev;
+      if (res && res.crop && res.crop.id) {
+        const ref = { id: res.crop.id };
+        const cropName = res.crop.name || "000_전체화면";
+        selectPatch(ref.id);
+        if (!skipHistory && !layoutChangedExternally) {
+          pushHistory(`전체 화면 영역 추가 (${cropName})`,
+            () => deleteCrop(ref.id, true),
+            async () => {
+              const r = await addFullCrop(true);
+              if (r && r.crop && r.crop.id) ref.id = r.crop.id;
+            });
+        }
+      }
+      await refreshAll(true);
+      return res;
+    });
+  }
+
   function updateCrop(id, changes, historyLabel = null, skipHistory = false, beforeOverride = null) {
     return enqueueLayout(async () => {
       await ensureLayoutStarted();
@@ -5162,6 +5429,8 @@ window.DPV2Store = (() => {
     const infoRev = extractMaskInfoRev(info);
     const fallbackRev = (state.S && typeof state.S.rev === "number") ? state.S.rev : null;
     const effectiveRev = infoRev !== null ? infoRev : fallbackRev;
+    const wasLoadedBefore = !!entry.loaded;
+    const hadErrorBefore = !!entry.error;
     if (applyStack) {
       entry.loaded = true;
       entry.error = null;
@@ -5186,7 +5455,17 @@ window.DPV2Store = (() => {
     syncMaskEntryCombinedRev(entry);
     if (resolvedCropId) {
       if (applyStack && Api.can("v2_mask_stack") && ("stack" in info)) {
-        syncCandidateFiltersFromStack(resolvedCropId, candKey, entry.stack, { preserveDraft: true });
+        const fSynced = syncCandidateFiltersFromStack(resolvedCropId, candKey, entry.stack, { preserveDraft: true });
+        // 초기 정상 조회가 드래그 도중 처음 완료된 경우(오류 복구 제외) 첫 로드 at 을 빈 _stackDraftSeen 에 기록해 후속 타 창 변경을 409 보호
+        if (!wasLoadedBefore && !hadErrorBefore && fSynced && fSynced._stackDraft) {
+          const loadedAt = (entry.stack && typeof entry.stack.at === "string") ? entry.stack.at : "";
+          if (!fSynced._stackDraftSeen) fSynced._stackDraftSeen = {};
+          for (const dk of Object.keys(fSynced._stackDraft)) {
+            if (fSynced._stackDraft[dk] && typeof fSynced._stackDraftSeen[dk] !== "string" && !(fSynced._stackDraftNoBase && fSynced._stackDraftNoBase[dk])) {
+              fSynced._stackDraftSeen[dk] = loadedAt;
+            }
+          }
+        }
       }
       if (applyAdjust && ("adjust" in info)) {
         // BL-27: 다른 창이 변형을 보정 없음(null)으로 지운 경우 미편집 축을 기본값으로 되돌린다
@@ -5723,6 +6002,7 @@ window.DPV2Store = (() => {
     const px = new Uint8Array(ms.w * ms.h);
     for (let i = 0; i < px.length; i++) px[i] = Math.floor(Math.min(1, Math.max(0, sentBuf[i])) * 255 + 0.5);
     ms.saving = true;
+    ms.lastSaveError = null;
     emit("mask");
     try {
       const opsText = (window.DPV2MaskPreview && typeof window.DPV2MaskPreview.formatMaskOpsText === "function"
@@ -5792,7 +6072,21 @@ window.DPV2Store = (() => {
       }
       return res;
     } catch (err) {
-      toast(`마스크 저장 실패: ${err.message}`, "err");
+      // Wave 2-A (#C103 §12.2 7번 · D785): 24MP 마스크 PNG > 8 MiB 로 413 too_large 수신 시
+      // 서버 에러 문구를 그대로 표시하고 미저장 브러시 획(ms.m · ms.dirty · undo/redo)을 절대 버리지 않는다
+      const errReason = (err && err.data && err.data.reason) || (err && err.reason) || "";
+      const isTooLarge = !!(err && (err.status === 413 || errReason === "too_large"));
+      if (isTooLarge) {
+        const serverMsg = (err.data && typeof err.data.error === "string" && err.data.error.trim())
+          ? err.data.error.trim()
+          : ((err && err.message) || "요청 본문이 너무 큽니다");
+        ms.lastSaveError = serverMsg;
+        toast(serverMsg, "err");
+        return { ok: false, tooLarge: true, status: 413, reason: errReason || "too_large", error: serverMsg };
+      }
+      const errMsg = (err && err.message) || "저장 실패";
+      ms.lastSaveError = errMsg;
+      toast(`마스크 저장 실패: ${errMsg}`, "err");
       return null;
     } finally {
       ms.saving = false;
@@ -6310,12 +6604,12 @@ window.DPV2Store = (() => {
     currentCandidate, selectCandidate, selectTargetForCrop, moveCropZ, isPickBusy, pickCandidateGuarded,
     selectPatch, selectAllPatches, getCommonOrMixed,
     pushHistory, undoHistory, redoHistory, jumpHistory,
-    loadLayout, loadRefs, setVaultRoleFilter, getPatchRefSummary, notifyRoleDropped, trackRefWrite, refreshAfterRefWrite, beginSelfSpecShift, setSelfShiftExpectedRefsRev, syncSelfShiftedSpecs, clearSelfSpecShift, getRefsWriteEpoch, hasActiveRefWrite, ensureFreshRefsAfterWrite, loadPlanOnly, loadPipelineAndPlan, loadSeams, refreshAll,
+    loadLayout, loadRefs, setVaultRoleFilter, getPatchRefSummary, notifyRoleDropped, trackRefWrite, captureActiveRefWrites, refreshAfterRefWrite, beginSelfSpecShift, setSelfShiftExpectedRefsRev, syncSelfShiftedSpecs, clearSelfSpecShift, getRefsWriteEpoch, hasActiveRefWrite, ensureFreshRefsAfterWrite, loadPlanOnly, loadPipelineAndPlan, loadSeams, refreshAll,
     getRefGroups, getAllRefFiles, findGroupsContainingFile, buildGroupsDropWarning, notifyGroupsDropped, findGroupsForPatch, clearLastGroupApplyUndo, createRefGroup, updateRefGroup, deleteRefGroup, applyRefGroup, undoLastGroupApply, holdPoolRefFile, deletePoolRefFile,
     loadStyle, applyStyleResponse, saveProjectStyle, describeProjectStyle, setPatchesUseProjectStyle, getStyleImpactSummary, isProjectStyleBusy,
     applyCropGenResponse, invalidateCropGen, isCropGenUnavailable, loadCropGen, saveProjectPrepare, getDerivedExportIncludeBase, getLastExportIncludeBase, setLastExportIncludeBase, saveExportSettings, buildCropGenModelPatch, genEntryToPatch, buildGroupedChanges, updateCropGen, countCropGenOverrides, countCustomModelOverrides,
     startPolling, stopPolling,
-    addCrop, updateCrop, updateCropFresh, deleteCrop,
+    addCrop, addFullCrop, updateCrop, updateCropFresh, deleteCrop,
     openMaskSession, closeMaskSession, saveMaskSession, reloadMaskFinal,
     reloadMaskLayersToSession, undoMaskStroke, redoMaskStroke,
     isMaskSwitchAsking: () => maskSwitchAsking,
