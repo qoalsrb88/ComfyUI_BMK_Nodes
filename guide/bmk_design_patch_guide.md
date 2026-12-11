@@ -3100,6 +3100,81 @@ AI 프롬프트 작성(`[AI로 작성]`)에서 패치 이름이 한글이면(영
 
 `wave2a_core_unit`(판정·이름·한도·스택의 단축·32비트 경로·전용 틀·요청 크기와 경고·게이트) · `wave2a_layout_unit`(레이아웃 쓰기·반영의 소스·분석·합성 계획·마스크 저장 한도·실제 PSD) · `wave2a_flow_unit`(플래그·스펙 응답·반영·AI 작성·패치별 모델 조회·단독 인물 후보·가짜 Forge 화풍 응답) · `wave2a_big_unit`(4000×6000 실제 크기 — 분석·마스크 읽기/저장·합성·Export PSD, `--quick` 생략) · `wave2_invariant_unit`(이 둘을 쓰지 않는 프로젝트의 바이트 불변 — 구현 전 판에서 뽑은 고정값 41개).
 
+## 웹 PSD 재반입과 다음 라운드 (2026-12-11, 서버 모드 · 플래그 `v2_psd_reimport` — 기본 꺼짐)
+
+서버 모드에서 두 가지를 더합니다. ① **웹 PSD 재반입** — Export 한 PSD 를 Photoshop 에서 열어 그룹 마스크를 고친 뒤, 그 PSD 를 브라우저로 올려 마스크만 프로젝트에 되가져옵니다(로컬판의 「PS 마스크 가져오기」와 같은 판정 — 서버에는 Photoshop 이 저장한 파일이 없으므로 올려서 읽습니다). ② **다음 라운드** — 한 프로젝트의 ★ 합성본(또는 올린 그림)을 베이스 한 장으로 삼아 새 프로젝트를 엽니다. 플래그가 꺼진 서버에는 아래 라우트가 없습니다(404). 이 둘을 쓰지 않는 프로젝트의 파일·응답은 플래그를 켜도 그대로입니다.
+
+### 요청 (플래그가 켜졌을 때만)
+
+| 요청 | 본문 | 하는 일 |
+|---|---|---|
+| `GET psd/reimport/exports?root=` | — | 사이드카(`<PSD 이름>.json`)가 남아 있는 이 프로젝트의 Export 목록(최근순 20개까지). 줄 = `{hash, rev, time, filename, include_base, layers, mask_groups, has_mask_fx}` — 서버 경로는 싣지 않습니다 |
+| `POST psd/reimport/preview?root=&filename=[&export_hash=]` | PSD 파일(`application/octet-stream`) | 가져올 그룹 마스크를 미리 봅니다(쓰지 않음). → `{token, expires_in, export, changed, skipped, warnings, seen}` |
+| `POST psd/reimport/apply` | `{root, token, seen}` | 미리 본 마스크를 저장합니다. → `{imported, failed, rev, composite_sig}` |
+| `POST psd/reimport/cancel` | `{root, token}` | 미리 보기 자료를 바로 지웁니다(이미 없어도 `{ok: true}`) |
+| `POST projects/round` | JSON 또는 그림 파일 | 다음 라운드 프로젝트를 만듭니다. → `{key, name, round, round_info, inherited, notes}` |
+
+로컬 전용 `mask/ps_list` · `mask/ps_import` 는 서버 모드에서 지금처럼 막혀 있습니다.
+
+### 재반입 — 미리 보기
+
+- **받는 파일**: 8비트 RGB `.psd` 하나, 기본 1 GiB 까지(서버 설정 `psd_reimport_max_bytes`). 넘으면 413, 서버 디스크 여유가 `max(2 GiB, 파일 크기 × 2)` 보다 적으면 507(`reason: "disk_low"`). 본문은 디스크로 흘려 받습니다(메모리에 다 올리지 않음).
+- **한 번에 한 건**: PSD 를 읽는 동안에는 파일 전체가 메모리에 올라가므로, 미리 보기는 서버 전체에서 한 번에 한 건만 돕니다. 다른 미리 보기가 도는 중이면 409(`reason: "busy"`) — 잠시 뒤 다시 올립니다.
+- **어느 Export 의 PSD 인가**: `export_hash` 를 주면 그 Export 로 읽습니다. 안 주면 PSD 안 스마트 오브젝트의 원본 이름(후보 key)을 최근 20개 Export 의 사이드카와 대조해, 맞는 Export 가 정확히 하나일 때만 그것으로 정합니다. 둘 이상이면 409(`reason: "ambiguous_export"`, `exports` = 후보 줄 — 올린 파일 이름과 가까운 것부터)이고 화면은 Export 를 고르게 한 뒤 `export_hash` 와 함께 다시 올립니다. 하나도 안 맞으면(다른 프로젝트의 PSD · 사이드카가 지워짐) 422(`reason: "no_matching_export"`) — Export 를 골랐어도 스마트 오브젝트가 그 Export 의 후보와 하나도 안 맞으면 같습니다.
+- **줄마다의 대조**: 사이드카의 줄(레이어 이름 → 후보 key)과 그 레이어의 스마트 오브젝트 원본 이름이 가리키는 후보가 다르면 그 줄은 `skipped` 로 빠집니다(레이어 이름만 같은 다른 Export 의 PSD).
+- **패치만 Export 한 PSD**(`<접두사>_r<rev>_patch.psd` — `00.Base` 없음)도 그대로 읽습니다. 그룹 마스크만 보기 때문입니다.
+- **가져오지 않는 줄**(`skipped` — 로컬 가져오기와 같은 규칙): Export 뒤 화면에서 그 마스크를 고쳤거나 마스크 필터(스택)를 걸었음 · 마스크 필터가 구워진 Export(`has_mask_fx`) · 레이어 이름·배치를 PS 에서 바꿈 · 지금 ★ 가 아님 · 편집 창이 저장 한도를 넘음.
+- **서버에 남는 것**: 올린 PSD 는 읽은 직후(응답 전)에 지웁니다. 바뀐 마스크의 8비트 PNG 와 대조용 `seen` 만 그 계정의 임시 자리에 15분 동안 둡니다(`token`). 프로젝트 하나에 미적용 미리 보기는 하나(새로 올리면 이전 것이 지워짐), 계정 하나에 둘까지입니다. 가져올 차이가 없으면 `token` 은 `null`(`expires_in` 0)이고 아무것도 남기지 않습니다.
+- 손상되었거나 저장 중인 PSD 는 422(`reason: "bad_psd"`), 8비트 RGB 가 아니면 400(`bad_psd`)입니다.
+
+### 재반입 — 적용
+
+`seen` 에는 미리 보기 때의 상태가 들어 있습니다: Export 해시·사이드카 지문(`source`) · 후보별 마스크 편집 파일(`edits`) · 후보별 편집 창·기준 마스크 지문·배치(quad)·부모 그룹 이름·마스크 스택(`targets`) · 합성 설정(`compose`). 적용은 프로젝트 잠금 안에서 이 전체를 지금 상태로 다시 만들어 대조하고, **하나라도 다르면 아무것도 쓰지 않고** 409(`reason: "changed"`)를 냅니다 — PSD 를 다시 올려 미리 보기부터 합니다. 맞으면 후보마다 마스크 모드의 저장과 같은 길로 씁니다(이전 판은 그 후보의 되돌리기 기록에 남고, 조작 기록은 「PS 웹 재반입 <파일 이름>」). 토큰은 한 번만 쓰입니다 — 적용이 끝나면(성공·`changed`) 바로 지워지고, 같은 토큰·만료된 토큰·다른 계정이나 다른 프로젝트의 토큰은 404(`reason: "token_expired"`), 적용 중인 토큰은 409(`busy`)입니다.
+
+### 다음 라운드 — `POST projects/round`
+
+| 방식 | 요청 | 새 베이스 |
+|---|---|---|
+| 합성본에서(`source_type: "composite"`) | JSON `{root, name, source_type, ack_pending?, inherit_refs?, inherit_sheets?, inherit_style?, inherit_settings?, auto_full?}` | 부모의 지금 ★ 합성본(풀해상도) 한 장 → `<name>.psd` |
+| 그림을 올려서(`source_type: "upload"`) | 파일 본문(`application/octet-stream`) + 쿼리 `root, name, filename, source_type=upload` 와 같은 옵션(`1`·`0`·`true`·`false`) | 올린 그림. PSD·PSB 는 **늘 보이는 레이어를 평탄화한 한 장**(`<파일 이름>_base.psd`)으로 만들고 원본은 `_source/` 에 둡니다 — 부모의 크롭 영역·크롭 이미지 그룹이 새 라운드에 되살아나지 않습니다 |
+
+- `root` = 부모 프로젝트, `name` = 새 프로젝트 이름(새 프로젝트 만들기와 같은 규칙). 승계 옵션 넷은 기본 `true`, `auto_full` 은 기본 `false`.
+- **거절**: 부모에 진행 중인 작업(생성·실행·초안) 409 `busy` · 합성본 방식인데 ★ 가 하나도 없음 409 `no_picks` · 합성본 방식인데 아직 합성본에 닿지 않은 것이 있음(레이아웃 미반영 · 분석하지 않은 ★) 409 `pending_confirm`(`pending: {layout, unanalyzed}`) — 확인을 받은 뒤 `ack_pending: true` 로 다시 보냅니다 · 같은 이름의 프로젝트 409 `name_exists`(다른 프로젝트의 표시 이름과 겹쳐도) · 보관함에 같은 이름 409 `archived_name` · 이름 규칙 400 `bad_name` · 파일 상한 413 · 디스크 여유 507 `disk_low` · 승계할 레퍼런스가 500개(시트 100개)를 넘음 400 `too_many_files`.
+- **승계하는 것**(끄면 그 항목은 비어서 시작):
+  - `inherit_refs` — `refs/` 바로 아래의 레퍼런스 그림(보류·삭제 폴더 제외)과 `refs.json` 의 파일별 역할(`ref_role`)·레퍼런스 그룹. 크롭별 연결(`links`)·보류·삭제 기록은 비우고, 크롭에 묶여 있던 기록은 보관함 것으로 옮깁니다(새 라운드에는 그 크롭이 없습니다).
+  - `inherit_sheets` — `sheets/` 의 시트 파일과 최근 시트 목록 중 그 파일을 가리키는 줄.
+  - `inherit_style` — 프로젝트 화풍(`specs/_project.json` 의 `_v2_style`)과 용어집. 원화에서 뽑은 화풍(`ref_file: "__base__"`)은 새 베이스가 다르므로 `GET style` 의 `stale_ref` 가 `true` 로 나옵니다(다시 뽑기 안내). AI 작성 초안(`_draft`)과 로컬판의 화풍 글은 가져오지 않습니다.
+  - `inherit_settings` — 실행 설정의 준비·내보내기 절(파일 이름 접두사는 새 이름, 하위 폴더는 비움).
+- **파일은 하드링크로 잇습니다**(추가 디스크 0 — 다른 볼륨이면 복사하고 `notes` 에 알림). 이 저장소가 `refs/`·`sheets/` 에 쓰는 길은 「임시 파일 → 새 이름으로 이동」뿐이라, 한쪽 라운드에서 파일을 지우거나 보류하거나 이름을 바꾸거나 같은 이름으로 새로 저장해도 다른 라운드의 파일 바이트는 바뀌지 않습니다(시험이 이 구조를 고정합니다). 부모 프로젝트 폴더에는 아무것도 쓰지 않습니다.
+- `auto_full: true` — 전체 편집(`v2_full_edit`)이 켜진 서버에서만 받습니다(꺼져 있으면 400 `full_edit_off`). 새 프로젝트의 레이아웃에 전체 화면 크롭(`000_전체화면`) 하나를 미리 넣어, 첫 반영 뒤 바로 전체 화면 편집을 시작할 수 있습니다.
+- 만드는 도중 실패하면 새 폴더·임시 폴더를 모두 되돌립니다.
+
+### 라운드 계보 — `round_meta.json` 과 `round_info`
+
+새 라운드 프로젝트 폴더에 `round_meta.json`(읽기 전용 — 만든 뒤 고치지 않음)을 둡니다: `{schema, round, source_type, parent_key, parent_name, parent_rev, parent_composite_sig, parent_export_hash, base_sha, created_at, inherited}`. 표시 이름·보관 파일(`project_meta.json`)은 건드리지 않습니다.
+
+이 파일이 있는 프로젝트에만 `GET state`(전체 응답과 `unchanged: true` 축약 응답 모두)와 `GET projects` 의 그 줄에 `round_info` 가 실립니다:
+
+| 키 | 뜻 |
+|---|---|
+| `round` | 몇 번째 라운드인가(부모가 라운드 프로젝트면 +1, 아니면 2) |
+| `source_type` | `composite` · `upload` |
+| `parent_key` · `parent_name` | 부모 프로젝트(이전 라운드 열기 용). 부모가 없으면 분기 때의 값 |
+| `parent_rev` | 분기 때 부모의 판 |
+| `parent_changed` | 분기 뒤 부모의 ★ 합성본이 바뀌었는가. 부모의 판만 오르고 합성본이 같으면 `false`. 올린 그림으로 만든 라운드와 `GET projects` 는 판 비교만 합니다(`GET state` 가 이미 답을 냈으면 목록도 그 답) |
+| `parent_missing` | 부모 폴더를 찾을 수 없음(지워짐·이름 바뀜) |
+| `created_at` | 분기 시각 |
+
+부모는 폴링마다 다시 읽지 않습니다 — 부모의 매니페스트·보드 설정 파일이 그대로인 동안은 기억한 답을 씁니다.
+
+### 켜는 법
+
+서버 설정 `psd_reimport`(실행 인자 `--psd-reimport`) — 기본 꺼짐. 켜면 `GET env` 의 `caps.v2_psd_reimport` 가 `true` 가 됩니다. 로컬판은 늘 `false` 입니다. 받는 파일 하나의 상한은 설정 `psd_reimport_max_bytes`(기본 1 GiB · 2 GiB 까지)입니다. 플래그를 다시 꺼도 이미 만든 라운드 프로젝트의 `round_info` 는 계속 나옵니다.
+
+### 시험
+
+`wave2b_sync_unit`(플래그 · Export 목록 · 스트리밍 수신과 413·507 · 서버 전역 잠금 · PSD 0-잔류 · 확장 `seen` 재대조 · 적용과 토큰 한 번 쓰기 · 다른 프로젝트 PSD · 모호한 Export · `_patch.psd` · 만료·취소 · 손상·비-8비트 · 정션) · `wave2b_round_unit`(합성본·올린 그림 분기 · 거절 · 하드링크 승계와 부모 바이트 불변 + 구조 단정 · `refs.json`·화풍·설정 승계 · `round_meta.json` · `round_info` 의 stat 캐시·`parent_changed`·`parent_missing` · `auto_full` 과 첫 Import · 실패 롤백).
+
 ## 유료 스모크 테스트 (사용자가 직접, 1회 ≈ $0.03–0.05)
 
 처음 실제 호출은 **크롭 1개 · quality low · n 1 · 호출 1건**으로 확인합니다(예상: sunburst/flare low 2048² 입력 1장 $0.029–0.035,
