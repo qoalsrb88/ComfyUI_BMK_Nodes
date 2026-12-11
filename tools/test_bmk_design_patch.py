@@ -76674,6 +76674,689 @@ def dprompt_key(dp):
 # ── Wave 2 묶음 2-B 끝 ──────────────────────────────────────────────────
 
 
+# ── 3D 번들 임포트 브리지(D807–D822) ────────────────────────────────────
+def _b3d_bundle(*, version="1.1", edit=None, extra=None, drop=(), psd_bytes=0, raw=()):
+    """시험용 3D 번들 ZIP 바이트 — 렌더 160×240 · 4K 320×480 · 인물 둘(hero 가 카메라에 더 가깝고 Side Kick! 을 조금 가린다).
+    edit(manifest) 로 manifest 를 고치고(값을 돌려주면 그것으로 바꾼다), extra{이름: 바이트} 를 더하고(같은 이름은 바꾼다), drop 의 멤버를
+    빼고, psd_bytes > 0 이면 그 크기의 scene.psd 를 넣는다. raw[(이름, 바이트, external_attr, 압축)] 는 이름을 고치지 않고 그대로 넣는 항목."""
+    import zipfile
+    W, H = 160, 240
+    clay = np.dstack([texture(H, W, 31), np.full((H, W), 255, np.uint8)])
+    clay[:10, :10] = (255, 0, 0, 0)  # 투명한 모서리(가려진 빨강 — 흰색이 되어야 한다)
+
+    def solo(x0, y0, x1, y1):
+        a = np.zeros((H, W, 4), np.uint8)
+        a[y0:y1, x0:x1] = (200, 180, 160, 255)
+        return png_bytes(a)
+
+    files = {
+        "passes/clay_strobe.png": png_bytes(clay),
+        "passes/id_mask.png": png_bytes(texture(H, W, 32)),
+        "passes/depth_mist.png": png_bytes(np.ascontiguousarray(texture(H, W, 33)[..., 0])),
+        "passes/normal_map.png": png_bytes(np.full((H, W, 3), (10, 200, 30), np.uint8)),
+        "passes/lineart.png": png_bytes(np.zeros((H, W, 3), np.uint8)),
+        "passes/openpose_2d.png": png_bytes(texture(H, W, 34)),
+        "passes/openpose_2d.json": b'{"people": []}',
+        "passes/solo/hero.png": solo(30, 50, 95, 190),
+        "passes/solo/sidekick.png": solo(70, 70, 140, 210),
+        "solo_crops/hero.png": png_bytes(np.ascontiguousarray(clay[30:200, 20:90])),
+        "solo_crops/sidekick.png": png_bytes(np.ascontiguousarray(clay[60:220, 80:150])),
+        "solo_crops/hero.json": b"{}",
+    }
+    man = {"bundle_version": version, "project": "Demo Scene", "variant_id": "v01", "canvas": [W, H], "target_4k_size": [2 * W, 2 * H],
+           "passes": {"clay_strobe": "passes/clay_strobe.png", "id_mask": "passes/id_mask.png", "depth_mist": "passes/depth_mist.png",
+                      "normal_map": "passes/normal_map.png", "lineart": "passes/lineart.png", "openpose_2d": "passes/openpose_2d.png",
+                      "openpose_2d_json": "passes/openpose_2d.json",
+                      "solo": {"hero": "passes/solo/hero.png", "Side Kick!": "passes/solo/sidekick.png"}},
+           "characters": [
+               {"id": "hero", "name": "Hero", "crop_aspect": "2:3", "camera_depth_m": 3.0, "perspective": "normal",
+                "solo_pass": "passes/solo/hero.png", "solo_crop_png": "solo_crops/hero.png", "solo_crop_json": "solo_crops/hero.json",
+                "crop_box": [20, 30, 90, 200]},
+               {"id": "Side Kick!", "name": "Side", "crop_aspect": "auto", "camera_depth_m": 5.0, "perspective": "normal",
+                "solo_pass": "passes/solo/sidekick.png", "solo_crop_png": "solo_crops/sidekick.png", "crop_box": [80, 60, 150, 220]}],
+           "camera": {"projection": "PERSP", "lens_mm": 50, "loc": [0, -5, 1.5], "target": [0, 0, 1], "junk": {"deep": [1, 2, 3]}},
+           "lighting": {"preset": "studio_soft", "forbid_rim_light": True, "junk": "x"}, "psd": "scene.psd"}
+    if version == "1.1":
+        man.update(bundle_sha256="ab" * 32, scene_revision=7, id_color_space={"id_rgba": "linear_rec709", "id_rgb_u8": "srgb_u8"},
+                   stage_props=[{"id": "box1", "label": "상자", "kind": "box", "id_rgba": [0.0, 0.0, 1.0, 1.0], "id_rgb_u8": [0, 0, 255]}])
+        man["characters"][0].update(id_rgba=[1.0, 0.0, 0.0, 1.0], id_rgb_u8=[255, 0, 0], target_4k_box=[40, 60, 180, 400])
+        man["characters"][1].update(id_rgba=[0.0, 1.0, 0.0, 1.0], id_rgb_u8=[0, 255, 0], target_4k_box=[160, 120, 300, 440])
+    else:
+        files["scene_spec_v2.json"] = json.dumps({
+            "characters": [{"id": "hero", "id_rgba": [0.5, 0.0, 0.0, 1.0]}, {"id": "Side Kick!", "id_rgba": [0, 1, 0]}],
+            "stage_props": [{"id": "floor", "kind": "plane", "id_rgba": [0, 0, 1, 1]}]}).encode("utf-8")
+    if edit is not None:
+        changed = edit(man)
+        man = man if changed is None else changed
+    files["manifest.json"] = json.dumps(man, ensure_ascii=False).encode("utf-8")
+    if psd_bytes:
+        files["scene.psd"] = np.random.default_rng(5).integers(0, 256, psd_bytes, dtype=np.uint8).tobytes()
+    files.update(extra or {})
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in files.items():
+            if name not in drop:
+                zf.writestr(name, data)
+        for name, data, attr, comp in raw:
+            info = zipfile.ZipInfo("x")
+            info.filename, info.compress_type, info.external_attr = name, comp, attr  # 만든 뒤에 넣는다 — zipfile 이 이름을 고치지 않게
+            zf.writestr(info, data)
+    return buf.getvalue()
+
+
+def bridge3d_unit():
+    """3D 번들 임포트 브리지(D807–D822): 플래그(기본 꺼짐 · 꺼진 서버 404) · 번들 → 새 프로젝트(원화 PSD · 크롭 · 3D 가이드 · 연결 ·
+    bridge_meta.json) · 캔버스 모드 · v1.0 번들 · 사각형 보정 · 다중 레퍼런스 계약(역할·다중 전송·그룹) · 전체 화면 크롭 · 거절(요청·ZIP 경로·
+    링크·암호·압축·크기·manifest·그림)마다 프로젝트·임시 파일 0 · 실패 롤백 · 기존 프로젝트 바이트 불변 · 첫 Import. --quick 포함."""
+    section("3D 번들 임포트 브리지 (bridge3d_unit)")
+    import errno
+    import stat
+    import zipfile
+    from tempfile import mkdtemp
+    from unittest.mock import Mock, patch
+    from PIL import ImageFilter
+
+    dp = _dp_package()
+    bd, st = dp.board, dp.store
+    bridge = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_bridge3d")
+    rounds = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_round")
+    drefs = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_refs")
+    pl = importlib.import_module("_bmk_dp_pkg.bmk_design_patch_pipeline")
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out = Path(mkdtemp(prefix="bridge3d_", dir=OUT_ROOT.resolve()))
+    runner = Mock()
+    runner.queue.return_value = {"queue_running": [], "queue_pending": []}
+    http = _W2BHttp(dp, out, runner)
+    srv = http.srv
+    W, H = 160, 240
+    MIB = 1024 ** 2
+    ROUTE = "/projects/import_3d_bundle"
+
+    # ── 플래그(D807): 설정 기본값·검사 · 로컬판 · 화면 쪽 기본 표
+    cfg = srv.ServerConfig(str(out))
+    check("v2_3d_bridge" in bd.V2_CAPS and bd.LOCAL_CAPS["v2_3d_bridge"] is False and cfg.bridge_3d is False
+          and cfg.bridge_3d_max_bytes == 512 * MIB == bridge.MAX_BUNDLE_UPLOAD == bridge.MAX_EXTRACT_TOTAL
+          and bridge.MAX_MEMBER == 128 * MIB and bridge.MAX_MEMBERS == 128 and bridge.BUNDLE_VERSIONS == ("1.0", "1.1"),
+          "B3D0 플래그 v2_3d_bridge: V2_CAPS 에 있고 로컬판 false · 설정 기본값 꺼짐 · 상한(받기 512 MiB · 파일 128 MiB · 128개)")
+    for invalid in (1, 0, None, "true"):
+        expect_raises(lambda: srv.make_app(srv.ServerConfig(str(out / "bad"), dev_handoff=True, bridge_3d=invalid)),
+                      f"B3D0 bridge_3d 설정 거절 {invalid!r}", contains="bridge_3d 는 true 또는 false 여야 합니다")
+    for invalid in (0, -1, 512 * MIB + 1, 1.5, True, "1"):
+        expect_raises(lambda: srv.make_app(srv.ServerConfig(str(out / "bad"), dev_handoff=True, bridge_3d_max_bytes=invalid)),
+                      f"B3D0 bridge_3d_max_bytes 설정 거절 {invalid!r}", contains="bridge_3d_max_bytes")
+    with patch.dict(os.environ, {bd.SERVER_ENV: ""}):
+        check(bd._bridge_3d_enabled(types.SimpleNamespace(app={bd.BRIDGE_3D_ENABLED: True})) is False, "B3D0 로컬판은 앱 설정이 있어도 꺼짐")
+    env_js = (Path(bd.__file__).parent / "web_design_patch" / "env.js").read_text(encoding="utf-8")
+    check(re.search(r"LOCAL_CAPS\s*=\s*\{[^}]*\bv2_3d_bridge:\s*false\b", env_js) is not None, "B3D0 화면의 LOCAL_CAPS 에 v2_3d_bridge: false")
+
+    # ── 구조(D808 · D821): ZIP 을 디스크에 풀지 않는다 · 모듈에 호스트 주소·IP·로컬 경로가 없다
+    src = Path(bridge.__file__).read_text(encoding="utf-8")
+    check("extractall" not in src and ".extract(" not in src and "unpack_archive" not in src, "B3D0 구조: ZIP 을 디스크에 풀지 않는다(extract 없음)")
+    check(not re.search(r"https?://|\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|[A-Za-z]:[\\/]{1,2}[A-Za-z]", src), "B3D0 구조: 모듈에 주소·IP·로컬 경로 없음")
+
+    # ── 도우미: 한도 장부 · 16비트 회색 · 해상도가 다른 패스의 사각형 · 띠 단위 합성 · 소품 자르기
+    with patch.object(bridge, "MAX_EXTRACT_TOTAL", 10), patch.object(bridge, "MAX_DECODE_BYTES", 40):
+        book = bridge._Budget()
+        book.took(10), book.wrote(10), book.take(5, 2)
+        for label, spend in (("읽기", lambda: book.took(1)), ("쓰기", lambda: book.wrote(1)), ("래스터", lambda: book.take(1, 1))):
+            try:
+                spend()
+                check(False, f"B3D0 한도 장부 {label}: 넘었는데 거절하지 않음")
+            except bd._Reject as e:
+                check(e.status == 413 and e.extra.get("reason") == "too_large", f"B3D0 한도 장부 {label}: 한도까지는 받고 넘으면 413 too_large")
+    gray16 = Image.fromarray(np.array([[0, 30000, 65535]], np.uint16))
+    rgb8 = Image.new("RGB", (2, 2), (1, 2, 3))
+    check(gray16.mode.startswith("I;16") and bridge._to8(gray16).mode == "L" and list(bridge._to8(gray16).getdata()) == [0, 117, 255]
+          and bridge._to8(rgb8) is rgb8 and list(bridge._to8(Image.fromarray(np.array([[-5, 30000, 70000]], np.int32))).getdata()) == [0, 117, 255],
+          "B3D0 16비트 회색은 8비트로 줄인다(255 위를 자르지 않음) · 그 밖의 모드는 그대로")
+    keyed = Image.fromarray(np.array([[0, 30000, 0, 65535]], np.uint16))
+    keyed.info["transparency"] = 0
+    keyed8 = bridge._to8(keyed)
+    plain16 = Image.fromarray(np.array([[0, 30000]], np.uint16))
+    plain16.info["transparency"] = 77
+    check(keyed8.mode == "LA" and list(keyed8.getdata()) == [(0, 0), (117, 255), (0, 0), (255, 255)]
+          and list(keyed8.convert("RGBA").getchannel("A").getdata()) == [0, 255, 0, 255] and bridge._to8(plain16).mode == "L",
+          "B3D0 16비트 회색의 투명색(tRNS)은 투명으로 남는다(그 값의 픽셀이 없으면 L 그대로)")
+    check(bridge._pixel_box([20, 30, 90, 200], (160, 240), (160, 240)) == (20, 30, 90, 200)
+          and bridge._pixel_box([20, 30, 90, 200], (160, 240), (80, 120)) == (10, 15, 45, 100)
+          and bridge._pixel_box([-5, -5, 0, 0], (160, 240), (160, 240)) == (0, 0, 1, 1)
+          and bridge._pixel_box([150.4, 10, 1e12, 1e12], (160, 240), (320, 480)) == (301, 20, 320, 480),
+          "B3D0 사각형: 렌더 좌표 → 그 그림의 픽셀(해상도가 달라도 같은 자리 · 그림 안 · 1픽셀 이상)")
+    rng = np.random.default_rng(9)
+    pass_img = Image.fromarray(rng.integers(0, 256, (40, 30, 3), dtype=np.uint8))
+    mask_a = rng.integers(0, 256, (40, 30), dtype=np.uint8)
+    alphas = {"a": (5.0, rng.integers(0, 256, (40, 30), dtype=np.uint8)), "b": (3.0, rng.integers(0, 256, (40, 30), dtype=np.uint8)),
+              "c": (4.0, rng.integers(0, 256, (20, 15), dtype=np.uint8))}
+    whole = [0, 0, 30, 40]
+    with patch.object(bridge, "_BAND_ROWS", 7):
+        banded = np.asarray(bridge._crop_guide(pass_img, "lineart", whole, (30, 40), mask_a, bridge._Budget()))
+        vis_banded = bridge._visible_mask("a", whole, (30, 40), alphas)
+    plain = np.asarray(bridge._crop_guide(pass_img, "lineart", whole, (30, 40), mask_a, bridge._Budget()))
+    m = mask_a.astype(np.float64)[..., None] / 255.0
+    exact = np.rint(np.asarray(pass_img, dtype=np.float64) * m + 255.0 * (1.0 - m)).astype(np.uint8)
+    mine = np.asarray(Image.fromarray(alphas["a"][1]).filter(ImageFilter.MaxFilter(5)), dtype=np.float64)
+    front = np.asarray(Image.fromarray(alphas["b"][1]).filter(ImageFilter.MaxFilter(9)), dtype=np.float64)
+    front_c = np.asarray(Image.fromarray(alphas["c"][1]).resize((30, 40), Image.Resampling.BILINEAR).filter(ImageFilter.MaxFilter(9)), dtype=np.float64)
+    only_b = {k: v for k, v in alphas.items() if k != "c"}
+    check(np.array_equal(bridge._visible_mask("a", whole, (30, 40), only_b), np.rint(mine * (255.0 - front) / 255.0).astype(np.uint8))
+          and not np.array_equal(bridge._visible_mask("a", whole, (30, 40), alphas), bridge._visible_mask("a", whole, (30, 40), only_b)),
+          "B3D0 가림: 앞 인물의 솔로 패스만 해상도가 달라도 건너뛰지 않는다(결과가 달라짐)")
+    front = np.maximum(front, front_c)
+    check(np.array_equal(banded, plain) and np.array_equal(plain, exact) and bridge._BAND_ROWS >= 64
+          and np.array_equal(vis_banded, bridge._visible_mask("a", whole, (30, 40), alphas))
+          and np.array_equal(vis_banded, np.rint(mine * (255.0 - front) / 255.0).astype(np.uint8))
+          and np.array_equal(bridge._visible_mask("b", whole, (30, 40), alphas), np.asarray(Image.fromarray(alphas["b"][1]).filter(ImageFilter.MaxFilter(5))))
+          and bridge._visible_mask("zz", whole, (30, 40), alphas) is None
+          and np.array_equal(np.asarray(bridge._crop_guide(pass_img, "openpose_2d", whole, (30, 40), mask_a, bridge._Budget())), np.asarray(pass_img)),
+          "B3D0 마스크 합성: 띠로 나눠도 같은 값(정확한 반올림) · 앞 인물만 뺀다(해상도가 다른 알파는 같은 자리로 맞춰) · 포즈 패스는 가리지 않음")
+    with patch.object(bridge, "_id_colors", wraps=bridge._id_colors) as colors:
+        props, cut = bridge._stage_props([{"id": f"p{i}"} for i in range(5000)] + ["junk"], None)
+    check(colors.call_count == 128, f"B3D0 스테이지 소품: 129번째부터는 변환하지 않는다(호출 {colors.call_count})")
+    few, cut_few = bridge._stage_props(["junk", {"id": "a"}, 3, {"label": "이름"}], {"stage_props": [{"id": "spec"}]})
+    from_spec, _ = bridge._stage_props([], {"stage_props": [{"id": "spec", "kind": "plane"}]})
+    check(len(props) == 128 and cut is True and props[-1]["id"] == "p127" and cut_few is False and [x["id"] for x in few] == ["a", "prop_04"]
+          and few[1]["label"] == "이름" and [(x["id"], x["kind"]) for x in from_spec] == [("spec", "plane")],
+          "B3D0 스테이지 소품: 128개에서 멈춤(잘랐다고 알림) · 객체가 아닌 항목은 건너뜀 · 비었으면 장면 명세의 것")
+
+    spec_json = json.dumps({"characters": [{"id": "hero", "id_rgba": [0.5, 0.0, 0.0, 1.0]}], "stage_props": [{"id": "from_spec"}]}).encode("utf-8")
+    good = _b3d_bundle(psd_bytes=300_000, extra={"scene_spec_v2.json": spec_json})
+    check(bridge._needs_spec({"stage_props": [{"id": "a"}], "characters": [{"id": "h", "id_rgba": [1, 0, 0, 1]}]}) is False
+          and bridge._needs_spec({"stage_props": [], "characters": [{"id": "h", "id_rgba": [1, 0, 0, 1]}]}) is True
+          and bridge._needs_spec({"stage_props": [{"id": "a"}], "characters": [{"id": "h"}]}) is True and bridge._needs_spec([]) is False,
+          "B3D0 장면 명세는 manifest 에 소품이나 ID 색이 빠졌을 때만 필요하다")
+    old = _b3d_bundle(version="1.0", raw=[("passes/", b"", 0, zipfile.ZIP_STORED), ("solo_crops/", b"", (0o40755 << 16) | 0x10, zipfile.ZIP_STORED)])
+
+    def member(name, data=good):
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            return zf.read(name)
+
+    clay_rgb = np.asarray(Image.alpha_composite(Image.new("RGBA", (W, H), (255, 255, 255, 255)),
+                                                Image.open(io.BytesIO(member("passes/clay_strobe.png"))).convert("RGBA")).convert("RGB"))
+    FULL = ["3d_full_depth_mist.png", "3d_full_lineart.png", "3d_full_normal_map.png", "3d_full_openpose_2d.png"]
+    PER = sorted(f"3d_{t}_{k}.png" for t in ("hero", "Side_Kick") for k in ("clay", "lineart", "normal_map", "openpose_2d"))
+
+    async def run():
+        # ── 꺼진 서버(기본): 라우트가 없다(404) · env false
+        async with http.server() as app:
+            alice, scope = await http.login(app, "alice", "one")
+            call = http.caller(app, alice, "B3D1 꺼진 서버")
+            env = await call("GET", "/env")
+            response = await http.request(app, "POST", bd.API + ROUTE + "?name=Off&filename=a.zip", good, alice, mime="application/octet-stream")
+            check(env["caps"]["v2_3d_bridge"] is False and app[bd.BRIDGE_3D_ENABLED] is False and response.status == 404
+                  and not Path(st.project_root(scope["input"], "Off")).exists(), f"B3D1 꺼진 서버: env false · 라우트 없음({response.status})")
+
+        async with http.server(bridge_3d=True) as app:
+            alice, scope = await http.login(app, "alice", "one")
+            bob, _bob_scope = await http.login(app, "bob", "one")
+            call = http.caller(app, alice, "B3D")
+            home = Path(scope["input"])
+            tmp_dir = home / bd._NEW_TMP_DIRNAME
+
+            def leftovers():
+                found = sorted(p.name for p in tmp_dir.iterdir()) if tmp_dir.exists() else []
+                return found + sorted(p.name for p in home.rglob("*") if p.is_file() and p.suffix.lower() in (".part", ".zip"))
+
+            def root_of(name):
+                return Path(st.project_root(str(home), name))
+
+            def scoped(fn, *args, **kwargs):
+                token = bd.set_scope(scope)
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    bd.reset_scope(token)
+
+            def post(name, data, status=200, *, filename="Main_Cam_bundle.zip", mime="application/octet-stream", headers=None, chunk=65536,
+                     account=None, **flags):
+                query = {k: v for k, v in {"name": name, "filename": filename, **flags}.items() if v is not None}
+                return call("POST", ROUTE + "?" + urllib.parse.urlencode(query), data, status, account=account, mime=mime, headers=headers, chunk=chunk)
+
+            def read_json(path):
+                return json.loads(Path(path).read_text(encoding="utf-8"))
+
+            def first_import(name):
+                root = root_of(name)
+                imp = pl.load(str(root))["import"]
+                handle = dp.BMKDesignPatchProject().open(name, str(home))[0]
+                dp.BMKDesignPatchImportPSD().run(handle, psd_path=imp["psd_path"], crop_group=imp.get("crop_group", "auto"),
+                                                clean_plate_layer=imp.get("clean_plate_layer", "auto"), base_layer=imp.get("base_layer", "auto"),
+                                                crop_pixels_group=imp.get("crop_pixels_group", "auto"), refs_dir=imp["refs_dir"], glossary_path="")
+                return st.load_manifest(str(root))
+
+            env = await call("GET", "/env")
+            check(env["caps"]["v2_3d_bridge"] is True and app[bd.BRIDGE_3D_ENABLED] is True, "B3D1 켠 서버: env 의 v2_3d_bridge = true")
+            keep = scoped(_w2b_project, dp, scope, "Keep", 21, export=False)
+            keep_tree = _w2b_tree(keep["root"])
+            base_left = leftovers()
+
+            # ── 정상 변환(기본 = 4K 캔버스 · 패스 크롭 켬): 응답 · 폴더 · 원화 · 레이아웃 · 레퍼런스 · 출처 기록
+            with patch.object(bridge, "_read", wraps=bridge._read) as reader:
+                made = await post("Stage1", good)
+            read_names = [c.args[1].filename for c in reader.call_args_list]
+            r = root_of("Stage1")
+            check(set(made) == {"ok", "key", "name", "crop_count", "ref_count", "canvas", "bundle_version", "warnings", "notes"} and made["ok"] is True
+                  and made["name"] == "Stage1" and made["key"] == st.root_key(str(r)) and made["crop_count"] == 2 and made["ref_count"] == 12
+                  and made["canvas"] == [2 * W, 2 * H] and made["bundle_version"] == "1.1" and made["warnings"] == []
+                  and "투명한 곳은 흰색으로 채웠습니다" in made["notes"], f"B3D2 응답: 크롭 2 · 레퍼런스 12 · 4K 캔버스 {made}")
+            top = sorted(p.name for p in r.iterdir())
+            psd = r / "Stage1_base.psd"
+            check({psd.name, "refs", st.MANIFEST_NAME, st.LAYOUT_NAME, drefs.REFS_NAME, bridge.BRIDGE_META_NAME, pl.PIPELINE_NAME} <= set(top)
+                  and st.PROJECT_META_NAME not in top and "_source" not in top and [p.name for p in r.rglob("*.psd")] == [psd.name]
+                  and not list(r.rglob("*.zip")) and not list(r.rglob("*.part")) and leftovers() == base_left == [],
+                  f"B3D2 폴더: 원화 PSD 하나 · 번들의 PSD·ZIP 없음 · project_meta.json 을 만들지 않음 · 임시 파일 0 {top} {leftovers()}")
+            check("scene.psd" not in read_names and "manifest.json" in read_names and "passes/id_mask.png" not in read_names
+                  and "passes/openpose_2d.json" not in read_names and "scene_spec_v2.json" not in read_names, f"B3D2 번들의 PSD 는 읽지 않는다(쓰는 멤버만) {sorted(set(read_names))}")
+            flat = np.asarray(Image.open(psd).convert("RGB"))
+            layers = [x.name for x in PSDImage.open(psd).descendants()]
+            check(flat.shape == (2 * H, 2 * W, 3) and tuple(flat[2, 2]) == (255, 255, 255) and tuple(flat[300, 200]) != (255, 255, 255) and len(layers) == 1,
+                  f"B3D2 원화: clay_strobe 를 4K 크기로 · 투명한 곳은 흰색 · 레이어 하나 {flat.shape} {layers}")
+            lay = st.load_layout(str(r))
+            crops = lay["crops"]
+            hid, sid = crops[0]["id"], crops[1]["id"]
+            check(lay["canvas"] == [2 * W, 2 * H] and [c["name"] for c in crops] == ["001_hero", "002_Side_Kick"]
+                  and [c["rect"] for c in crops] == [[40, 60, 180, 400], [160, 120, 300, 440]] and crops[0]["note"] == "3D: hero (2:3)"
+                  and all(c["targets"] == [{"tid": "A", "text": bridge.CROP_TARGET, "box": None}] and c.get("is_full") is not True for c in crops)
+                  and all(re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", c["id"]) for c in crops) and st.validate_layout(lay) == [],
+                  f"B3D2 레이아웃: 인물마다 크롭(target_4k_box) · 이름 규칙 · 경고 0 {[(c['name'], c['rect']) for c in crops]}")
+            rdoc = read_json(r / drefs.REFS_NAME)
+            names = sorted(p.name for p in (r / "refs").iterdir())
+            auto = {"why": "edit", "auto": True}
+            drefs.validate_refs(copy.deepcopy(rdoc))
+            check(names == sorted(FULL + PER) == sorted(rdoc["files"]) and os.path.normcase(rdoc["refs_dir"]) == os.path.normcase(str(r / "refs"))
+                  and rdoc["links"] == {hid: {"files": ["3d_hero_clay.png", "3d_hero_lineart.png"], "main": "3d_hero_clay.png", "fixed": auto},
+                                        sid: {"files": ["3d_Side_Kick_clay.png", "3d_Side_Kick_lineart.png"], "main": "3d_Side_Kick_clay.png", "fixed": auto}}
+                  and "groups" not in rdoc and all("ref_role" not in v for v in rdoc["files"].values())
+                  and rdoc["files"]["3d_hero_clay.png"] == {"for": hid, "size": [70, 170]} and rdoc["files"]["3d_full_lineart.png"] == {"size": [W, H]}
+                  and rdoc["files"]["3d_Side_Kick_normal_map.png"] == {"for": sid, "size": [70, 160]},
+                  f"B3D2 레퍼런스: 전체 패스 4 + 인물마다 4 · 연결 = 클레이 + 선화(자동) · 꺼진 서버에서는 역할·그룹 없음 {names}")
+            check((r / "refs" / "3d_full_lineart.png").read_bytes() == member("passes/lineart.png")
+                  and (r / "refs" / "3d_full_depth_mist.png").read_bytes() == member("passes/depth_mist.png")
+                  and (r / "refs" / "3d_hero_clay.png").read_bytes() == member("solo_crops/hero.png"), "B3D2 전체 패스·클레이 크롭은 받은 바이트 그대로")
+            side_line = np.asarray(Image.open(r / "refs" / "3d_Side_Kick_lineart.png").convert("RGB"))
+            hero_line = np.asarray(Image.open(r / "refs" / "3d_hero_lineart.png").convert("RGB"))
+            side_norm = np.asarray(Image.open(r / "refs" / "3d_Side_Kick_normal_map.png").convert("RGB"))
+            pose = np.asarray(Image.open(r / "refs" / "3d_hero_openpose_2d.png").convert("RGB"))
+            pose_src = np.asarray(Image.open(io.BytesIO(member("passes/openpose_2d.png"))).convert("RGB"))[30:200, 20:90]
+            check(side_line.shape == (160, 70, 3) and tuple(side_line[80, 30]) == (0, 0, 0) and tuple(side_line[145, 5]) == (0, 0, 0)
+                  and tuple(side_line[80, 5]) == (255, 255, 255) and tuple(side_line[3, 66]) == (255, 255, 255),
+                  f"B3D2 선화 크롭: 그 인물의 솔로 알파 안만 · 앞 인물이 가린 곳은 흰색 {side_line[80, 30]} {side_line[80, 5]} {side_line[3, 66]}")
+            check(hero_line.shape == (170, 70, 3) and tuple(hero_line[90, 35]) == (0, 0, 0) and tuple(hero_line[90, 55]) == (0, 0, 0)
+                  and tuple(hero_line[2, 2]) == (255, 255, 255) and tuple(side_norm[80, 30]) == (10, 200, 30) and tuple(side_norm[80, 5]) == (128, 128, 255)
+                  and np.array_equal(pose, pose_src), "B3D2 앞 인물은 뒤 인물에 가려지지 않는다 · 노멀 바탕색 · 포즈 패스는 가리지 않고 자르기만")
+            meta = read_json(r / bridge.BRIDGE_META_NAME)
+            meta_text = (r / bridge.BRIDGE_META_NAME).read_text(encoding="utf-8")
+            check(meta["schema"] == bridge.BRIDGE_SCHEMA and meta["bundle_version"] == "1.1" and meta["bundle_sha256"] == "ab" * 32
+                  and meta["scene_revision"] == 7 and meta["source_zip"] == "Main_Cam_bundle.zip"
+                  and meta["source_zip_sha256"] == hashlib.sha256(good).hexdigest() and meta["source_project"] == "Demo Scene"
+                  and meta["variant_id"] == "v01" and meta["base_origin"] == "bundle:clay_strobe" and meta["canvas_mode"] == "4k"
+                  and meta["canvas"] == [2 * W, 2 * H] == meta["target_4k_size"] and meta["render_canvas"] == [W, H]
+                  and meta["camera"] == {"projection": "PERSP", "lens_mm": 50.0, "loc": [0.0, -5.0, 1.5], "target": [0.0, 0.0, 1.0]}
+                  and meta["lighting"] == {"preset": "studio_soft", "forbid_rim_light": True} and meta["wave1_meta"] is False
+                  and meta["id_color_space"] == {"id_rgba": "linear_rec709", "id_rgb_u8": "srgb_u8"} and meta["warnings"] == []
+                  and re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", meta["created_at"]),
+                  f"B3D2 bridge_meta.json: 판·해시·출처·캔버스·카메라(아는 칸만) { {k: meta.get(k) for k in ('bundle_version', 'canvas', 'camera')} }")
+            check([(c["source_id"], c["dps_crop_id"], c["dps_crop_name"], c["rect"], c["camera_depth_m"], c["id_rgba"], c["id_rgb_u8"], c["linked_refs"])
+                   for c in meta["characters"]]
+                  == [("hero", hid, "001_hero", [40, 60, 180, 400], 3.0, [1.0, 0.0, 0.0, 1.0], [255, 0, 0], ["3d_hero_clay.png", "3d_hero_lineart.png"]),
+                      ("Side Kick!", sid, "002_Side_Kick", [160, 120, 300, 440], 5.0, [0.0, 1.0, 0.0, 1.0], [0, 255, 0],
+                       ["3d_Side_Kick_clay.png", "3d_Side_Kick_lineart.png"])]
+                  and [(p["id"], p["label"], p["kind"], p["id_rgb_u8"]) for p in meta["stage_props"]] == [("box1", "상자", "box", [0, 0, 255])]
+                  and out.name not in meta_text and json.dumps(str(home))[1:-1] not in meta_text,
+                  "B3D2 bridge_meta.json: 인물 ↔ 크롭 대응 · ID 색 · 스테이지 소품 · 서버 경로 없음")
+            settings = pl.load(str(r))
+            check(Path(settings["import"]["psd_path"]) == psd and Path(settings["import"]["refs_dir"]) == r / "refs"
+                  and settings["export"]["filename_prefix"] == "Stage1", "B3D2 실행 설정: 원화 PSD · 레퍼런스 폴더 · 내보내기 접두사")
+            state = await call("GET", "/state?root=" + made["key"])
+            lay_api = await call("GET", "/layout?root=" + made["key"])
+            await call("GET", "/refs?root=" + made["key"])
+            rows = {row["id"]: row for row in (await call("GET", "/projects"))["projects"]}
+            await call("GET", "/state?root=" + made["key"], None, 404, account=bob)
+            check(isinstance(state.get("rev"), int) and made["key"] in rows and lay_api.get("error") is None and lay_api["exists"] is True
+                  and lay_api["canvas"] == [2 * W, 2 * H] and [c["name"] for c in lay_api["crops"]] == ["001_hero", "002_Side_Kick"],
+                  f"B3D2 만든 프로젝트는 보통 프로젝트처럼 열린다(state·layout·refs·목록) · 다른 계정에는 404 {sorted(rows)}")
+            meta_bytes = (r / bridge.BRIDGE_META_NAME).read_bytes()
+            await call("POST", "/projects/meta", {"key": made["key"], "op": "rename", "seen": 0, "title": "3D 무대"})
+            pmeta = read_json(r / st.PROJECT_META_NAME)
+            check(sorted(pmeta) == ["archived", "rev", "schema", "title"] and pmeta["title"] == "3D 무대"
+                  and (r / bridge.BRIDGE_META_NAME).read_bytes() == meta_bytes,
+                  f"B3D2 표시 이름을 바꿔도 project_meta.json 은 4키 그대로 · bridge_meta.json 은 바뀌지 않는다 {sorted(pmeta)}")
+            try:
+                m1 = scoped(first_import, "Stage1")
+                check(m1["canvas"] == [2 * W, 2 * H] and [c["name"] for c in m1["crops"]] == ["001_hero", "002_Side_Kick"]
+                      and [c["id"] for c in m1["crops"]] == [hid, sid] and [c["rect"] for c in m1["crops"]] == [[40, 60, 180, 400], [160, 120, 300, 440]]
+                      and np.array_equal(dp._load_rgb(str(r), m1["base"]), flat),
+                      f"B3D2 첫 Import: 원화 + 크롭 둘(id 유지) {[c['name'] for c in m1['crops']]}")
+            except Exception as e:  # noqa: BLE001 — Import 가 거절하면 까닭을 그대로 알린다
+                check(False, f"B3D2 3D 번들로 만든 프로젝트의 첫 Import 실패: {type(e).__name__} {e}")
+
+            # ── 캔버스 모드 render · 패스 크롭 끔
+            with patch.object(bridge, "_read", wraps=bridge._read) as reader:
+                rend = await post("Stage2", good, canvas_mode="render", crop_pass_guides="0")
+            read2 = [c.args[1].filename for c in reader.call_args_list]
+            r2 = root_of("Stage2")
+            lay2, rdoc2 = st.load_layout(str(r2)), read_json(r2 / drefs.REFS_NAME)
+            flat2 = np.asarray(Image.open(r2 / "Stage2_base.psd").convert("RGB"))
+            check(rend["canvas"] == [W, H] == lay2["canvas"] and rend["crop_count"] == 2 and rend["ref_count"] == 6 and rend["warnings"] == []
+                  and [c["rect"] for c in lay2["crops"]] == [[20, 30, 90, 200], [80, 60, 150, 220]] and np.array_equal(flat2, clay_rgb)
+                  and np.all(flat2[:10, :10] == 255) and sorted(rdoc2["files"]) == sorted(FULL + ["3d_hero_clay.png", "3d_Side_Kick_clay.png"])
+                  and [v["files"] for v in rdoc2["links"].values()] == [["3d_hero_clay.png"], ["3d_Side_Kick_clay.png"]]
+                  and not any(n.startswith("passes/solo/") for n in read2) and read_json(r2 / bridge.BRIDGE_META_NAME)["canvas_mode"] == "render",
+                  f"B3D3 canvas_mode=render: 렌더 크기 그대로(픽셀 일치) · 좌표 축소 · crop_pass_guides=0 이면 클레이만(솔로 패스를 읽지 않음) {rend}")
+
+            # ── v1.0 번들: scene_spec_v2.json 의 ID 색·소품 · 해시 = ZIP 의 sha256 · target_4k_box 가 없으면 crop_box 를 비례 확대
+            v10 = await post("Stage3", old, filename="old bundle.zip")
+            r3 = root_of("Stage3")
+            meta3 = read_json(r3 / bridge.BRIDGE_META_NAME)
+            check(v10["bundle_version"] == "1.0" == meta3["bundle_version"] and meta3["bundle_sha256"] == hashlib.sha256(old).hexdigest() == meta3["source_zip_sha256"]
+                  and meta3["scene_revision"] == 0 and meta3["source_zip"] == "old bundle.zip"
+                  and [(c["id_rgba"], c["id_rgb_u8"]) for c in meta3["characters"]] == [([0.5, 0.0, 0.0, 1.0], [188, 0, 0]), ([0.0, 1.0, 0.0, 1.0], [0, 255, 0])]
+                  and [(p["id"], p["kind"]) for p in meta3["stage_props"]] == [("floor", "plane")]
+                  and [c["rect"] for c in st.load_layout(str(r3))["crops"]] == [[40, 60, 180, 400], [160, 120, 300, 440]] and v10["ref_count"] == 12,
+                  f"B3D4 v1.0 번들: 장면 명세로 ID 색(선형 → sRGB)·소품을 채움 · crop_box × 2 {[c['rect'] for c in st.load_layout(str(r3))['crops']]}")
+
+            # ── 사각형·이름 보정(D810): 3:1 · 캔버스 밖 · 좌표 없음 · 겹치는 토큰 · 예약 토큰 full · 한글 · 없는 그림
+            def messy(man):
+                side = man["characters"][1]
+                side.pop("target_4k_box")
+                side["crop_box"] = [10, 10, 150, 30]
+                man["characters"] += [
+                    {"id": "hero!", "crop_box": [-50, 100, 400, 300], "solo_crop_png": "solo_crops/missing.png"},
+                    {"id": "full", "solo_crop_png": "solo_crops/hero.png"},
+                    {"id": "한글 캐릭", "crop_box": [100, 100, 150, 200], "camera_depth_m": "far", "id_rgba": ["x"]}]
+
+            mess = await post("Stage4", _b3d_bundle(edit=messy), canvas_mode="render")
+            r4 = root_of("Stage4")
+            lay4, rdoc4 = st.load_layout(str(r4)), read_json(r4 / drefs.REFS_NAME)
+            rects4 = [c["rect"] for c in lay4["crops"]]
+            warn4 = " | ".join(mess["warnings"])
+            check([c["name"] for c in lay4["crops"]] == ["001_hero", "002_Side_Kick", "003_hero", "004_full", "005_한글_캐릭"]
+                  and rects4[1][0] == 10 and rects4[1][2] == 150 and (rects4[1][2] - rects4[1][0]) <= 3 * (rects4[1][3] - rects4[1][1])
+                  and rects4[2] == [0, 100, 160, 240] and rects4[3] == [0, 0, W, H] and rects4[4] == [100, 100, 150, 200]
+                  and "3:1" in warn4 and "캔버스 안으로" in warn4 and "좌표가 없어" in warn4 and "그림이 없어" in warn4
+                  and read_json(r4 / bridge.BRIDGE_META_NAME)["warnings"] == mess["warnings"],
+                  f"B3D5 보정: 3:1 넓힘 · 캔버스 안으로 · 좌표 없으면 전체 · 경고에 기록 {rects4} {warn4}")
+            check({"3d_hero_2_lineart.png", "3d_full_2_clay.png", "3d_한글_캐릭_lineart.png", "3d_full_lineart.png"} <= set(rdoc4["files"])
+                  and "3d_hero_2_clay.png" not in rdoc4["files"] and "3d_full_2_lineart.png" not in rdoc4["files"]
+                  and (r4 / "refs" / "3d_full_lineart.png").read_bytes() == member("passes/lineart.png")
+                  and lay4["crops"][2]["id"] in rdoc4["links"] and rdoc4["links"][lay4["crops"][2]["id"]]["files"] == ["3d_hero_2_lineart.png"]
+                  and read_json(r4 / bridge.BRIDGE_META_NAME)["characters"][4]["camera_depth_m"] is None
+                  and read_json(r4 / bridge.BRIDGE_META_NAME)["characters"][4]["id_rgba"] is None,
+                  f"B3D5 파일 이름: 겹치는 토큰은 _2 · 'full' 은 전체 패스 이름과 안 겹치게 · 없는 그림은 건너뜀 {sorted(rdoc4['files'])}")
+
+            # ── 거절: 요청·ZIP·manifest·그림 — 어느 것도 프로젝트·임시 파일을 남기지 않는다
+            png = member("passes/lineart.png")
+            DEF = zipfile.ZIP_DEFLATED
+            link = (stat.S_IFLNK | 0o777) << 16
+            jpeg = io.BytesIO()
+            Image.fromarray(texture(H, W, 35)).save(jpeg, "JPEG")
+            cd = good.rindex(b"PK\x01\x02")
+            encrypted = good[:cd + 8] + bytes([good[cd + 8] | 1]) + good[cd + 9:]
+
+            def man_edit(**values):
+                def edit(man):
+                    for key, value in values.items():
+                        if value is ...:
+                            man.pop(key, None)
+                        else:
+                            man[key] = value
+                return edit
+
+            def same_ids(man):
+                man["characters"][1]["id"] = " hero "
+
+            cases = [
+                ("JSON 본문", {"data": good, "mime": "application/json"}, 415, "bad_request"),
+                ("이름 없음", {"name": None}, 400, "bad_name"),
+                ("이름 규칙", {"name": "a/b"}, 400, "bad_name"),
+                ("파일 이름 없음", {"filename": None}, 400, "bad_request"),
+                ("확장자", {"filename": "bundle.rar"}, 400, "bad_request"),
+                ("파일 이름의 경로", {"filename": "../b.zip"}, 400, "bad_request"),
+                ("예약 파일 이름", {"filename": "CON.zip"}, 400, "bad_request"),
+                ("canvas_mode", {"canvas_mode": "8k"}, 400, "bad_request"),
+                ("crop_pass_guides 값", {"crop_pass_guides": "maybe"}, 400, "bad_request"),
+                ("include_full 값", {"include_full": "yes"}, 400, "bad_request"),
+                ("전체 편집이 꺼진 서버의 include_full", {"include_full": "1"}, 400, "full_edit_off"),
+                ("ZIP 아님", {"data": b"not a zip " * 64}, 400, "bad_bundle"),
+                ("빈 본문", {"data": b""}, 400, "bad_request"),
+                ("잘린 ZIP", {"data": good[:len(good) // 2]}, 400, "bad_bundle"),
+                ("Zip Slip ../", {"data": _b3d_bundle(raw=[("../evil.png", png, 0, DEF)])}, 400, "bad_bundle"),
+                ("Zip Slip 깊은 ..", {"data": _b3d_bundle(raw=[("passes/../../evil.png", png, 0, DEF)])}, 400, "bad_bundle"),
+                ("역슬래시 이름", {"data": _b3d_bundle(raw=[("passes\\evil.png", png, 0, DEF)])}, 400, "bad_bundle"),
+                ("절대 경로", {"data": _b3d_bundle(raw=[("/abs.png", png, 0, DEF)])}, 400, "bad_bundle"),
+                ("드라이브 이름", {"data": _b3d_bundle(raw=[("C:evil.png", png, 0, DEF)])}, 400, "bad_bundle"),
+                ("제어 문자 이름", {"data": _b3d_bundle(raw=[("a\x01.png", png, 0, DEF)])}, 400, "bad_bundle"),
+                ("빈 경로 조각", {"data": _b3d_bundle(raw=[("passes//x.png", png, 0, DEF)])}, 400, "bad_bundle"),
+                ("폴더 항목의 ..", {"data": _b3d_bundle(raw=[("../up/", b"", 0, zipfile.ZIP_STORED)])}, 400, "bad_bundle"),
+                ("심볼릭 링크", {"data": _b3d_bundle(raw=[("link.png", b"passes/lineart.png", link, DEF)])}, 400, "bad_bundle"),
+                ("링크 표시가 붙은 폴더 항목", {"data": _b3d_bundle(raw=[("linkdir/", b"", link, zipfile.ZIP_STORED)])}, 400, "bad_bundle"),
+                ("폴더 항목 중복", {"data": _b3d_bundle(raw=[("dup/", b"", 0, zipfile.ZIP_STORED)] * 2)}, 400, "bad_bundle"),
+                ("파일과 같은 이름의 폴더 항목", {"data": _b3d_bundle(raw=[("manifest.json/", b"", 0, zipfile.ZIP_STORED)])}, 400, "bad_bundle"),
+                ("암호 표시", {"data": encrypted}, 400, "bad_bundle"),
+                ("중복 이름", {"data": _b3d_bundle(raw=[("passes/lineart.png", png, 0, DEF)])}, 400, "bad_bundle"),
+                ("BZIP2 압축", {"data": _b3d_bundle(raw=[("x.png", png, 0, zipfile.ZIP_BZIP2)])}, 400, "bad_bundle"),
+                ("항목 129개", {"data": _b3d_bundle(extra={f"n/{i}.txt": b"x" for i in range(129)})}, 400, "bad_bundle"),
+                ("manifest 없음", {"data": _b3d_bundle(drop=("manifest.json",))}, 400, "bad_bundle"),
+                ("manifest 깨짐", {"data": _b3d_bundle(extra={"manifest.json": b"{broken"})}, 400, "bad_manifest"),
+                ("manifest 가 UTF-8 아님", {"data": _b3d_bundle(extra={"manifest.json": b"\xff\xfe{"})}, 400, "bad_manifest"),
+                ("manifest 가 배열", {"data": _b3d_bundle(edit=lambda man: [man])}, 400, "bad_manifest"),
+                ("지원하지 않는 판", {"data": _b3d_bundle(edit=man_edit(bundle_version="9.9"))}, 400, "bad_manifest"),
+                ("판이 숫자", {"data": _b3d_bundle(edit=man_edit(bundle_version=1.1))}, 400, "bad_manifest"),
+                ("canvas 0", {"data": _b3d_bundle(edit=man_edit(canvas=[0, H]))}, 400, "bad_manifest"),
+                ("canvas bool", {"data": _b3d_bundle(edit=man_edit(canvas=[True, H]))}, 400, "bad_manifest"),
+                ("canvas 없음", {"data": _b3d_bundle(edit=man_edit(canvas=...))}, 400, "bad_manifest"),
+                ("4K 크기 과대", {"data": _b3d_bundle(edit=man_edit(target_4k_size=[40000, 60000]))}, 400, "bad_manifest"),
+                ("4K 크기 형식", {"data": _b3d_bundle(edit=man_edit(target_4k_size="4k"))}, 400, "bad_manifest"),
+                ("passes 없음", {"data": _b3d_bundle(edit=man_edit(passes=...))}, 400, "bad_manifest"),
+                ("characters 빔", {"data": _b3d_bundle(edit=man_edit(characters=[]))}, 400, "bad_manifest"),
+                ("characters 항목이 객체 아님", {"data": _b3d_bundle(edit=man_edit(characters=["hero"]))}, 400, "bad_manifest"),
+                ("characters 과다", {"data": _b3d_bundle(edit=man_edit(characters=[{"id": f"c{i}"} for i in range(129)]))}, 400, "bad_manifest"),
+                ("id 겹침", {"data": _b3d_bundle(edit=same_ids)}, 400, "bad_manifest"),
+                ("clay 그림 없음", {"data": _b3d_bundle(drop=("passes/clay_strobe.png",))}, 400, "bad_manifest"),
+                ("clay 가 PNG 이름 아님", {"data": _b3d_bundle(edit=lambda man: man["passes"].update(clay_strobe="manifest.json"))}, 400, "bad_manifest"),
+                ("clay 가 JPEG", {"data": _b3d_bundle(extra={"passes/clay_strobe.png": jpeg.getvalue()})}, 400, "bad_bundle"),
+                ("잘린 PNG", {"data": _b3d_bundle(extra={"passes/lineart.png": png[:len(png) // 2]})}, 400, "bad_bundle"),
+                ("PNG 머리의 거대 크기", {"data": _b3d_bundle(extra={"passes/lineart.png": png[:16] + (40000).to_bytes(4, "big") * 2 + png[24:]})}, 413, "too_large"),
+                ("솔로 크롭이 깨짐", {"data": _b3d_bundle(extra={"solo_crops/sidekick.png": b"\x89PNG\r\n\x1a\n" + b"\0" * 40})}, 400, "bad_bundle"),
+            ]
+            for i, (label, kwargs, status, reason) in enumerate(cases):
+                name = kwargs.pop("name", f"Bad{i:02d}")
+                body = await post(name, kwargs.pop("data", good), status, **kwargs)
+                clean = leftovers() == [] and (name is None or "/" in name or not root_of(name).exists())
+                check(body.get("reason") == reason and clean,
+                      f"B3D6 거절 {label}: {status} {reason} · 프로젝트·임시 파일 0 (실제 {body.get('reason')} · {body.get('error')!r} · {leftovers()})")
+
+            # ── 같은 이름 · 보관함의 이름 · 표시 이름 · 만드는 중 · 디스크
+            exists = await post("Stage1", good, 409)
+            exists2 = await post("Keep", good, 409)
+            titled = await post("3D 무대".replace(" ", "_"), good)  # 표시 이름과 폴더 이름은 다른 글자면 겹치지 않는다
+            arch_root = root_of("OldStage")
+            st.save_manifest(str(arch_root), st.new_manifest("OldStage"))
+            await call("POST", "/projects/meta", {"key": st.root_key(str(arch_root)), "op": "archive", "seen": 0})
+            await call("POST", "/projects/meta", {"key": keep["key"], "op": "rename", "seen": 0, "title": "TitleTaken"})
+            keep_tree = _w2b_tree(keep["root"])
+            archived = await post("OldStage", good, 409)
+            taken = await post("TitleTaken", good, 409)
+            lock = scoped(bd._project_new_lock)
+            lock.acquire()
+            try:
+                busy = await post("Busy", good, 409)
+            finally:
+                lock.release()
+            with patch.object(rounds, "_disk_free", return_value=1024):
+                low = await post("Low", good, 507)
+            check(exists.get("reason") == "name_exists" == exists2.get("reason") == taken.get("reason") and titled.get("ok") is True
+                  and archived.get("reason") == "archived_name" and busy.get("reason") == "busy" and low.get("reason") == "disk_low"
+                  and not root_of("Busy").exists() and not root_of("Low").exists() and not root_of("TitleTaken").exists() and leftovers() == [],
+                  f"B3D7 같은 이름 409 name_exists · 보관함 409 archived_name · 만드는 중 409 busy · 디스크 507 disk_low "
+                  f"{[x.get('reason') for x in (exists, exists2, taken, archived, busy, low)]}")
+
+            # ── 크기 한도(D808): .psd 는 세지 않는다 · 파일 하나 · 합 · 디코드 예산 · 중앙 디렉터리 · JSON
+            with zipfile.ZipFile(io.BytesIO(good)) as zf:
+                sizes = {i.filename: i.file_size for i in zf.infolist()}
+            others = [n for n in sizes if not n.endswith(".psd")]
+            biggest, total = max(sizes[n] for n in others), sum(sizes[n] for n in others)
+            with patch.object(bridge, "MAX_MEMBER", biggest), patch.object(bridge, "MAX_EXTRACT_TOTAL", total):
+                fit = await post("Fit", good)
+            with patch.object(bridge, "MAX_MEMBER", biggest - 1):
+                big_one = await post("Big1", good, 413)
+            with patch.object(bridge, "MAX_EXTRACT_TOTAL", total - 1):
+                big_sum = await post("Big2", good, 413)
+            with patch.object(bridge, "MAX_DECODE_BYTES", W * H * 4 * 3):
+                big_px = await post("Big3", good, 413)
+            with patch.object(bridge, "MAX_CD_BYTES", 64):
+                big_cd = await post("Big4", good, 400)
+            with patch.object(bridge, "MAX_JSON_MEMBER", 16):
+                big_json = await post("Big5", good, 413)
+            check(sizes["scene.psd"] == 300_000 > biggest and fit.get("ok") is True and not list(root_of("Fit").rglob("scene.psd"))
+                  and big_one.get("reason") == "too_large" == big_sum.get("reason") == big_px.get("reason") == big_json.get("reason")
+                  and big_cd.get("reason") == "bad_bundle" and not any(root_of(f"Big{i}").exists() for i in range(1, 6)) and leftovers() == [],
+                  f"B3D8 한도: 번들의 PSD({sizes['scene.psd']})는 파일·합 한도에 세지 않는다(가장 큰 다른 파일 {biggest}) · 하나·합·디코드·JSON 초과 413 "
+                  f"{[x.get('reason') for x in (big_one, big_sum, big_px, big_cd, big_json)]}")
+
+            # ── 실패 롤백: 만드는 도중 · 옮긴 뒤(실행 설정 쓰기) · 메모리
+            with patch.object(drefs, "validate_refs", side_effect=RuntimeError("boom")):
+                mid = await post("Roll1", good, 400)
+            with patch.object(st, "write_json_atomic", side_effect=OSError("disk")):
+                disk = await post("Roll2", good, 500)
+            seen_moved = []
+
+            def fail_update(root, *args, **kwargs):
+                seen_moved.append(Path(root, "Roll3_base.psd").is_file() and Path(root) == root_of("Roll3"))
+                raise OSError("disk")
+
+            with patch.object(pl, "update", side_effect=fail_update):
+                moved = await post("Roll3", good, 500)
+            with patch.object(bridge.dpsd, "wrap_base_image", side_effect=MemoryError()):
+                memory = await post("Roll4", good, 503)
+            listed = {row["id"] for row in (await call("GET", "/projects"))["projects"]}
+            check(mid.get("reason") == "bad_bundle" and "boom" not in json.dumps(mid) and "disk" not in json.dumps(disk) and seen_moved == [True]
+                  and memory.get("reason") == "memory" and not any(root_of(f"Roll{i}").exists() for i in range(1, 5)) and leftovers() == []
+                  and not any(st.root_key(str(root_of(f"Roll{i}"))) in listed for i in range(1, 5)) and "error" in moved,
+                  f"B3D9 실패 롤백: 도중 실패·옮긴 뒤 실패({seen_moved})·메모리 부족 모두 프로젝트·임시 파일 0 · 목록에 없음 {leftovers()}")
+
+            # ── 16비트 회색 원화 · 렌더와 해상도가 다른 패스(같은 자리를 자른다)
+            half_pose = texture(120, 80, 36)
+            half_line = np.full((120, 80, 3), 255, np.uint8)
+            half_line[15:100, 10:45] = 0
+            odd = _b3d_bundle(extra={"passes/clay_strobe.png": png_bytes(np.full((H, W), 30000, np.uint16)),
+                                     "passes/openpose_2d.png": png_bytes(half_pose), "passes/lineart.png": png_bytes(half_line)})
+            odd_made = await post("Odd", odd, canvas_mode="render")
+            ro = root_of("Odd")
+            odd_flat = np.asarray(Image.open(ro / "Odd_base.psd").convert("RGB"))
+            odd_pose = np.asarray(Image.open(ro / "refs" / "3d_hero_openpose_2d.png").convert("RGB"))
+            odd_line = np.asarray(Image.open(ro / "refs" / "3d_hero_lineart.png").convert("RGB"))
+            check(odd_made.get("ok") is True and odd_flat.shape == (H, W, 3) and np.all(odd_flat == 117) and "투명한 곳은 흰색으로 채웠습니다" not in odd_made["notes"],
+                  f"B3D9a 16비트 회색 원화: 중간 밝기가 남는다(흰색으로 잘리지 않음) {np.unique(odd_flat)[:4]}")
+            check(np.array_equal(odd_pose, half_pose[15:100, 10:45]) and odd_line.shape == (85, 35, 3) and tuple(odd_line[42, 20]) == (0, 0, 0)
+                  and tuple(odd_line[0, 0]) == (255, 255, 255) and read_json(ro / drefs.REFS_NAME)["files"]["3d_hero_openpose_2d.png"]["size"] == [35, 85],
+                  f"B3D9a 절반 해상도 패스: crop_box 를 그 그림의 픽셀로 환산해 같은 자리를 자른다 {odd_pose.shape} {odd_line[42, 20]}")
+
+            # ── 증폭 막기: 같은 그림을 인물마다 되풀이 · 가이드 래스터도 예산에 · 쓰는 도중 디스크가 참
+            def crowd(man):
+                man["characters"] += [{"id": f"x{i}", "solo_crop_png": "solo_crops/hero.png"} for i in range(40)]  # 같은 멤버를 40번 읽게
+
+            def sprawl(man):  # 솔로 크롭 없이 넓은 사각형만 — 읽기는 한 번씩이고, 잘라 만든 가이드가 쓰기를 불린다
+                man["characters"] += [{"id": f"y{i}", "crop_box": [0, 0, W, H]} for i in range(40)]
+
+            def declared(data):
+                with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                    return sum(i.file_size for i in zf.infolist() if not i.filename.endswith(".psd"))
+
+            tripped = []
+
+            def spy(name):
+                real = getattr(bridge._Budget, name)
+
+                def inner(self, size):
+                    try:
+                        return real(self, size)
+                    except bd._Reject:
+                        tripped.append(name)
+                        raise
+                return inner
+
+            crowded, sprawled = _b3d_bundle(edit=crowd), _b3d_bundle(edit=sprawl)
+            with patch.object(bridge._Budget, "took", spy("took")), patch.object(bridge._Budget, "wrote", spy("wrote")):
+                with patch.object(bridge, "MAX_EXTRACT_TOTAL", declared(crowded)):
+                    repeat = await post("Amp1", crowded, 413)
+                with patch.object(bridge, "MAX_EXTRACT_TOTAL", declared(sprawled)):
+                    spread = await post("Amp0", sprawled, 413)
+            check(tripped == ["took", "wrote"] and spread.get("reason") == "too_large" and not root_of("Amp0").exists(),
+                  f"B3D9b 선언 크기 합은 한도 안인데 — 같은 멤버 되풀이는 읽기 장부에서, 넓은 가이드 되풀이는 쓰기 장부에서 막힌다 {tripped}")
+            unit = W * H * 4
+            small = (70 * 170 + 70 * 160) * 4
+            with patch.object(bridge, "MAX_DECODE_BYTES", 11 * unit + small + 1000):
+                lean = await post("Lean", good, crop_pass_guides="0")
+                heavy = await post("Amp2", good, 413)
+            with patch.object(bridge, "_save_new", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                full_disk = await post("Amp3", good, 507)
+            check(repeat.get("reason") == "too_large" == heavy.get("reason") and lean.get("ok") is True and full_disk.get("reason") == "disk_low"
+                  and not any(root_of(f"Amp{i}").exists() for i in range(1, 4)) and leftovers() == [],
+                  f"B3D9b 같은 멤버를 되풀이해 읽기·쓰기를 불리면 413 · 잘라 만든 가이드도 래스터 예산에 든다 · 쓰는 도중 디스크가 차면 507 disk_low "
+                  f"{[x.get('reason') for x in (repeat, heavy, full_disk)]}")
+            listed = {row["id"] for row in (await call("GET", "/projects"))["projects"]}
+
+            # ── 다른 프로젝트는 바이트 그대로(D818) · 성공한 것만 목록에
+            check(_w2b_tree(keep["root"]) == keep_tree and (r / bridge.BRIDGE_META_NAME).read_bytes() == meta_bytes
+                  and {made["key"], rend["key"], v10["key"], mess["key"], fit["key"], titled["key"], odd_made["key"], lean["key"]} <= listed and leftovers() == [],
+                  "B3D10 가져오기는 기존 프로젝트를 건드리지 않는다(파일 해시 동일) · 임시 폴더 비어 있음")
+
+        # ── 다중 레퍼런스 계약 + 전체 편집이 켜진 서버(D812 · D813)
+        async with http.server(bridge_3d=True, smart_refs=True, full_edit=True) as app:
+            alice, scope = await http.login(app, "alice", "one")
+            call = http.caller(app, alice, "B3D11")
+            home = Path(scope["input"])
+            query = urllib.parse.urlencode({"name": "Wave1", "filename": "w.zip", "include_full": "1"})
+            w1 = await call("POST", ROUTE + "?" + query, good, mime="application/octet-stream")
+            rw = Path(st.project_root(str(home), "Wave1"))
+            layw, rdocw = st.load_layout(str(rw)), json.loads((rw / drefs.REFS_NAME).read_text(encoding="utf-8"))
+            drefs.validate_refs(copy.deepcopy(rdocw))
+            full, hero, side = layw["crops"]
+            groups = rdocw.get("groups") or []
+            check(w1["crop_count"] == 3 and full["is_full"] is True and full["name"] == st.FULL_NAME and full["rect"] == [0, 0, 2 * W, 2 * H]
+                  and full["targets"] == [{"tid": "A", "text": st.FULL_TARGET, "box": None}] and [c["name"] for c in (hero, side)] == ["001_hero", "002_Side_Kick"]
+                  and full["id"] not in rdocw["links"] and isinstance(st.validate_layout(layw), list),
+                  f"B3D11 include_full=1: 전체 화면 크롭이 맨 앞(레퍼런스 연결 없음) {[c['name'] for c in layw['crops']]}")
+            check(all(v.get("ref_role") == "pose_guide" for v in rdocw["files"].values()) and len(rdocw["files"]) == 12
+                  and all(rdocw["links"][c["id"]].get("send_all") is True and rdocw["links"][c["id"]]["fixed"] == {"why": "edit", "auto": True} for c in (hero, side))
+                  and [g["name"] for g in groups] == ["hero", "Side_Kick"] and all(re.fullmatch(r"grp_[0-9a-f]{8}", g["id"]) for g in groups)
+                  and len({g["id"] for g in groups}) == 2 and groups[0]["files"] == ["3d_hero_clay.png", "3d_hero_lineart.png"] == rdocw["links"][hero["id"]]["files"]
+                  and groups[0]["main"] == "3d_hero_clay.png" and groups[1]["subject_en"] == bridge.CROP_TARGET
+                  and json.loads((rw / bridge.BRIDGE_META_NAME).read_text(encoding="utf-8"))["wave1_meta"] is True,
+                  f"B3D11 다중 레퍼런스가 켜진 서버: 3D 가이드 역할 pose_guide · 모두 보내기 · 인물마다 그룹 {[(g['id'], g['name']) for g in groups]}")
+            await call("GET", "/refs?root=" + w1["key"])
+            token = bd.set_scope(scope)
+            try:
+                imp = pl.load(str(rw))["import"]
+                handle = dp.BMKDesignPatchProject().open("Wave1", str(home))[0]
+                dp.BMKDesignPatchImportPSD().run(handle, psd_path=imp["psd_path"], crop_group=imp.get("crop_group", "auto"),
+                                                clean_plate_layer=imp.get("clean_plate_layer", "auto"), base_layer=imp.get("base_layer", "auto"),
+                                                crop_pixels_group=imp.get("crop_pixels_group", "auto"), refs_dir=imp["refs_dir"], glossary_path="")
+                mw = st.load_manifest(str(rw))
+                check([c["name"] for c in mw["crops"]] == [st.FULL_NAME, "001_hero", "002_Side_Kick"] and mw["crops"][0].get("is_full") is True,
+                      f"B3D11 첫 Import: 전체 화면 크롭 + 인물 크롭 {[c['name'] for c in mw['crops']]}")
+            except Exception as e:  # noqa: BLE001
+                check(False, f"B3D11 전체 화면 크롭이 있는 3D 프로젝트의 첫 Import 실패: {type(e).__name__} {e}")
+            finally:
+                bd.reset_scope(token)
+
+        # ── 받는 번들의 상한(설정): 머리말·받는 도중 모두 413 · 임시 파일 0
+        async with http.server(bridge_3d=True, bridge_3d_max_bytes=2048) as app:
+            alice, scope = await http.login(app, "alice", "one")
+            call = http.caller(app, alice, "B3D12")
+            home = Path(scope["input"])
+            query = urllib.parse.urlencode({"name": "TooBig", "filename": "a.zip"})
+            head = await call("POST", ROUTE + "?" + query, b"x" * 64, 413, mime="application/octet-stream", headers={"Content-Length": "4096"})
+            stream = await call("POST", ROUTE + "?" + query, b"x" * 4096, 413, mime="application/octet-stream", chunk=512)
+            tmp_dir = home / bd._NEW_TMP_DIRNAME
+            check(head.get("reason") == "too_large" == stream.get("reason") and not Path(st.project_root(str(home), "TooBig")).exists()
+                  and not list(home.rglob("*.part")) and (not tmp_dir.exists() or list(tmp_dir.iterdir()) == []),
+                  f"B3D12 상한을 넘는 번들 413(머리말·받는 도중 모두) · 임시 파일 0 {head.get('error')!r}")
+
+    with patch.dict(os.environ, {bd.SERVER_ENV: "1"}):
+        asyncio.run(run())
+
+
 def forge_models_unit():
     """Forge 2단계 공용 — 모델 표(bmk_design_patch_models)·생성 조건 키의 선택 재료 opts·응답 정본의 모델 절. 명세
     _proto/STUDIO_FORGE_MODELS_SPEC.md §3.1–§3.3. --quick 포함."""
@@ -88124,6 +88807,8 @@ if __name__ == "__main__":
         wave2b_sync_unit()
     if want("wave2b_round_unit"):
         wave2b_round_unit()
+    if want("bridge3d_unit"):
+        bridge3d_unit()
     if want("ux_v2c_post_pixels_unit"):
         ux_v2c_post_pixels_unit()
     if want("ux_v2c_post_unit"):

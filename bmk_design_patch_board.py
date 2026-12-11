@@ -401,7 +401,7 @@ LOCAL_CAPS = {"jobs": False, "export_download": False, "sam3": True, "local_qwen
               "path_input": True, "ps_mask": True, "agent_approve": True, "ui_default": "v1"}
 # UX v2 기능 플래그(V2-A D490). 로컬판은 모두 false — 서버 모드의 GET /env 가 열린 것만 true 로 바꾼다.
 V2_CAPS = ("ui_v2", "v2_spec_edit", "v2_forge_prompt", "v2_auto_prepare", "v2_crop_model", "v2_postprocess", "v2_psd_reimport",
-           "v2_mask_stack", "v2_project_home", "v2_smart_refs", "v2_full_edit")
+           "v2_mask_stack", "v2_project_home", "v2_smart_refs", "v2_full_edit", "v2_3d_bridge")
 LOCAL_CAPS.update({name: False for name in V2_CAPS})
 MASK_STACK_ENABLED = web.AppKey("bmk_dp_mask_stack", bool)
 DEFAULT_UI = web.AppKey("bmk_dp_default_ui", str)
@@ -412,6 +412,9 @@ FULL_EDIT_ENABLED = web.AppKey("bmk_dp_full_edit", bool)
 # Wave 2 묶음 2-B(D753) — 웹 PSD 재반입(/psd/reimport/*)과 다음 라운드 분기(/projects/round) 라우트를 등록한다. 꺼진 서버에는
 # 라우트가 없다(404). 이미 만든 라운드 프로젝트의 계보(round_meta.json → round_info)는 이 값과 무관하게 읽는다
 PSD_REIMPORT_ENABLED = web.AppKey("bmk_dp_psd_reimport", bool)
+# 3D 번들 임포트 브리지(D807) — 켜진 서버에만 번들 ZIP 으로 새 프로젝트를 여는 라우트가 있다(server 가 등록 — 꺼지면 404).
+# 만든 프로젝트는 보통 프로젝트라 이 값과 무관하게 열리고 쓰인다
+BRIDGE_3D_ENABLED = web.AppKey("bmk_dp_bridge_3d", bool)
 _SCOPE:contextvars.ContextVar = contextvars.ContextVar("bmk_dp_scope", default=None)
 _ENV_PROVIDER: list = []           # set_env_provider — 서버 모드의 GET /env 본문을 만드는 함수(request → dict)
 _SCOPE_ROOTS: dict = {}            # 정규화한 계정 프로젝트 폴더 → (mtime_ns, {key: root}), 최근 256개
@@ -8721,6 +8724,12 @@ def _psd_reimport_enabled(request) -> bool:
     """Wave 2 묶음 2-B(D753): 켜진 서버에만 웹 PSD 재반입·다음 라운드 분기 라우트가 있다(server 가 등록 — 꺼지면 404).
     round_meta.json 을 읽어 state·목록에 싣는 round_info 는 이 값을 보지 않는다. 로컬판은 늘 꺼짐."""
     return server_mode() and app_setting(request, PSD_REIMPORT_ENABLED, False) is True
+
+
+def _bridge_3d_enabled(request) -> bool:
+    """3D 번들 임포트 브리지(D807): 켜진 서버에만 POST /projects/import_3d_bundle 이 있다(server 가 등록 — 꺼지면 404).
+    그렇게 만든 프로젝트를 읽고 쓰는 길은 이 값을 보지 않는다. 로컬판은 늘 꺼짐."""
+    return server_mode() and app_setting(request, BRIDGE_3D_ENABLED, False) is True
 
 
 # ── 라운드 계보(D775): round_meta.json 이 있는 프로젝트의 round_info ─────────────────────────────
