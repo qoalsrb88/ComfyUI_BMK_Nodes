@@ -301,6 +301,8 @@
         if (pop && !pop.classList.contains("hidden")) { pop.classList.add("hidden"); return; }
         const rpop = $("ref-role-popover");
         if (rpop && !rpop.classList.contains("hidden")) { Inspector.closeRefRolePopover(); return; }
+        const gpop = $("ref-group-apply-popover");
+        if (gpop && !gpop.classList.contains("hidden") && typeof Inspector.closeGroupApplyPopover === "function") { Inspector.closeGroupApplyPopover(); return; }
         const spop = $("snap-popover");
         if (spop && !spop.classList.contains("hidden")) { spop.classList.add("hidden"); return; }
         // 버그 2 영구 해결: Esc 로 선택 완전 해제 → 밝은 원본 화면 즉시 확인!

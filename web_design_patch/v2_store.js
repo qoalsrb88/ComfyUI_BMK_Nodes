@@ -130,7 +130,9 @@ window.DPV2Store = (() => {
     runFlowBusy: false,
     freeApplyBusy: false,
     refWriteBusy: false,
-    vaultRoleFilter: "all", // all | design | style | pose_guide (Wave 1-A)
+    vaultRoleFilter: "all", // all | design | style | pose_guide | groups (Wave 1-A · 1-C)
+    refGroups: [],          // Wave 1-C (#C100): GET /refs groups[] 정규화 보관
+    lastGroupApplyUndo: null, // Wave 1-C (D740 ③ · §14.2 5절): 최근 그룹 적용 1건 되돌리기 스냅샷
     projectStyle: defaultProjectStyle(), // Wave 1-B (#C99 · D728-D735 · D745)
     pickBusyKeys: new Set(),
     syncState: "idle", // idle | syncing | err
@@ -159,13 +161,15 @@ window.DPV2Store = (() => {
       Data.el("span", { text: message }),
     );
     if (action && action.label && typeof action.onClick === "function") {
-      item.append(Data.el("button", {
+      const btnAttrs = {
         type: "button",
         text: action.label,
         onClick: () => {
           if (action.onClick() !== false) item.remove();
         },
-      }));
+      };
+      if (action.dataset && typeof action.dataset === "object") btnAttrs.dataset = action.dataset;
+      item.append(Data.el("button", btnAttrs));
     }
     host.append(item);
     const ttl = action ? 7500 : (kind === "err" ? 5400 : 3400);
@@ -876,8 +880,15 @@ window.DPV2Store = (() => {
         if (!includedRaw && m.editBaseSeen && seenSent && seenSent === m.editBaseSeen) {
           m.editBaseSeen = incomingSeen;
         }
+        // BL-62: 자기 즉시 저장(목적 변경 등) 응답 전 포커스로 고정된 기준 seen 도 함께 전진해 거짓 409 를 막는다
+        if (!includedRaw && m.rawFocusBaseSeen && seenSent && seenSent === m.rawFocusBaseSeen) {
+          m.rawFocusBaseSeen = incomingSeen;
+        }
         if (m.instEditBaseSeen && seenSent && seenSent === m.instEditBaseSeen) {
           m.instEditBaseSeen = incomingSeen;
+        }
+        if (m.instFocusBaseSeen && seenSent && seenSent === m.instFocusBaseSeen) {
+          m.instFocusBaseSeen = incomingSeen;
         }
         m._selfShiftPreSeen = null;
         m.seen = incomingSeen;
@@ -2146,10 +2157,713 @@ window.DPV2Store = (() => {
   }
 
   function setVaultRoleFilter(role) {
-    const valid = role === "design" || role === "style" || role === "pose_guide" ? role : "all";
+    const smart = Api.can("v2_smart_refs");
+    const valid = (role === "design" || role === "style" || role === "pose_guide" || (smart && role === "groups"))
+      ? role
+      : "all";
     if (state.vaultRoleFilter === valid) return;
     state.vaultRoleFilter = valid;
     emit("selection");
+  }
+
+  // ── Wave 1-C 캐릭터 프리셋 그룹 상태 · 헬퍼 · CRUD · 적용 · 되돌리기 (STUDIO_UX_V2_SMART_REFS_SPEC §14.2 · #C100) ──
+  function refNameKey(name) {
+    const s = String(name || "");
+    return (typeof s.normalize === "function" ? s.normalize("NFC") : s).toLowerCase();
+  }
+
+  function normalizeRefGroup(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = typeof raw.id === "string" ? raw.id.trim() : "";
+    if (!id) return null;
+    const out = {
+      id,
+      name: typeof raw.name === "string" ? raw.name : "",
+      subject_ko: typeof raw.subject_ko === "string" ? raw.subject_ko : "",
+      subject_en: typeof raw.subject_en === "string" ? raw.subject_en : "",
+      files: Array.isArray(raw.files) ? raw.files.filter((x) => typeof x === "string") : [],
+      main: typeof raw.main === "string" ? raw.main : null,
+      missing: Array.isArray(raw.missing) ? raw.missing.filter((x) => typeof x === "string") : [],
+    };
+    if (typeof raw.color === "string" && raw.color.trim()) out.color = raw.color.trim();
+    return out;
+  }
+
+  function setRefGroupsList(rawList) {
+    if (!Api.can("v2_smart_refs")) {
+      state.refGroups = [];
+      return state.refGroups;
+    }
+    const list = Array.isArray(rawList) ? rawList.map(normalizeRefGroup).filter(Boolean) : [];
+    state.refGroups = list;
+    if (state.R && typeof state.R === "object") {
+      state.R.groups = list;
+    }
+    return list;
+  }
+
+  function syncRefGroupsFromR() {
+    if (!Api.can("v2_smart_refs")) {
+      state.refGroups = [];
+      return state.refGroups;
+    }
+    const raw = (state.R && Array.isArray(state.R.groups)) ? state.R.groups : [];
+    state.refGroups = raw.map(normalizeRefGroup).filter(Boolean);
+    return state.refGroups;
+  }
+
+  function getRefGroups() {
+    if (!Api.can("v2_smart_refs")) return [];
+    if (state.R && Array.isArray(state.R.groups) && state.R.groups !== state.refGroups) {
+      return syncRefGroupsFromR();
+    }
+    return Array.isArray(state.refGroups) ? state.refGroups : [];
+  }
+
+  // 레퍼런스 폴더 바로 아래 실존 이미지 전체(보관함 미연결 + 크롭 연결 파일 합집합 — 그룹 피커·썸네일 단일 출처)
+  function getAllRefFiles() {
+    const out = [];
+    const seen = new Set();
+    const pushRow = (item) => {
+      if (!item || typeof item !== "object" || !item.name || item.missing) return;
+      const k = refNameKey(item.name);
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(item);
+    };
+    if (state.R && Array.isArray(state.R.all_files) && state.R.all_files.length) {
+      for (const f of state.R.all_files) pushRow(f);
+    }
+    if (state.R && Array.isArray(state.R.pool)) {
+      for (const f of state.R.pool) pushRow(f);
+    }
+    if (state.R && Array.isArray(state.R.crops)) {
+      for (const c of state.R.crops) {
+        if (!c || !Array.isArray(c.files)) continue;
+        for (const f of c.files) pushRow(f);
+      }
+    }
+    return out;
+  }
+
+  function findGroupsContainingFile(fileName) {
+    const key = refNameKey(fileName);
+    if (!key) return [];
+    const groups = getRefGroups();
+    return groups.filter((g) => Array.isArray(g.files) && g.files.some((f) => refNameKey(f) === key));
+  }
+
+  function buildGroupsDropWarning(fileNames) {
+    const list = Array.isArray(fileNames) ? fileNames : [fileNames];
+    const hitById = new Map();
+    for (const fname of list) {
+      for (const g of findGroupsContainingFile(fname)) {
+        if (!hitById.has(g.id)) hitById.set(g.id, g.name || g.id);
+      }
+    }
+    const names = [...hitById.values()];
+    if (!names.length) return "";
+    const quoted = names.map((n) => `'${n}'`).join(", ");
+    return list.length > 1
+      ? `이 파일들은 그룹 ${quoted}에서도 빠집니다.`
+      : `이 파일은 그룹 ${quoted}에서도 빠집니다.`;
+  }
+
+  // D738: 파일 보류·삭제 응답의 groups_dropped: [{id, name, file}] 사후 안내 토스트
+  function notifyGroupsDropped(res) {
+    const dropped = res && Array.isArray(res.groups_dropped) ? res.groups_dropped : [];
+    if (!dropped.length) return false;
+    const byGroup = new Map();
+    for (const row of dropped) {
+      if (!row || typeof row !== "object") continue;
+      const gname = String(row.name || row.id || "").trim();
+      const fname = String(row.file || "").trim();
+      if (!gname) continue;
+      if (!byGroup.has(gname)) byGroup.set(gname, []);
+      if (fname && !byGroup.get(gname).includes(fname)) byGroup.get(gname).push(fname);
+    }
+    if (!byGroup.size) return false;
+    const parts = [];
+    for (const [gname, files] of byGroup.entries()) {
+      parts.push(files.length ? `'${gname}'(${files.join(", ")})` : `'${gname}'`);
+    }
+    toast(`그룹에서도 빠졌습니다: ${parts.join(" · ")}`);
+    return true;
+  }
+
+  // apply · undo 응답의 rev · crops · checks 를 즉시 state.R 에 반영
+  function applyGroupCropsReply(res) {
+    if (!res || typeof res !== "object") return;
+    if (!state.R || typeof state.R !== "object") state.R = { rev: null, crops: [], pool: [], groups: [] };
+    if (Object.prototype.hasOwnProperty.call(res, "rev")) {
+      state.R.rev = res.rev;
+    }
+    if (Array.isArray(res.crops)) {
+      if (!Array.isArray(state.R.crops)) state.R.crops = [];
+      const idxById = new Map();
+      state.R.crops.forEach((c, idx) => { if (c && c.id) idxById.set(c.id, idx); });
+      for (const nextCrop of res.crops) {
+        if (!nextCrop || !nextCrop.id) continue;
+        if (idxById.has(nextCrop.id)) {
+          state.R.crops[idxById.get(nextCrop.id)] = nextCrop;
+        } else {
+          idxById.set(nextCrop.id, state.R.crops.length);
+          state.R.crops.push(nextCrop);
+        }
+      }
+    }
+    if (res.checks && typeof res.checks === "object" && Array.isArray(state.R.crops)) {
+      for (const c of state.R.crops) {
+        if (c && c.id && Object.prototype.hasOwnProperty.call(res.checks, c.id)) {
+          c.checks = res.checks[c.id];
+        }
+      }
+    }
+    invalidateAllSpecs();
+  }
+
+  // D740 ②: 현재 영역에 연결된 실존 파일이 속한 그룹 중 subject_ko 가 있는 그룹 목록(매칭 수 우선)
+  function findGroupsForPatch(patch) {
+    if (!Api.can("v2_smart_refs") || !patch || !patch.refCrop) return [];
+    const files = Array.isArray(patch.refCrop.files) ? patch.refCrop.files : [];
+    const linkedKeys = new Set();
+    for (const f of files) {
+      if (f && f.name && !f.missing) linkedKeys.add(refNameKey(f.name));
+    }
+    if (!linkedKeys.size) return [];
+    const groups = getRefGroups();
+    const hits = [];
+    groups.forEach((g, orderIdx) => {
+      const subjectKo = typeof g.subject_ko === "string" ? g.subject_ko.trim() : "";
+      if (!subjectKo) return;
+      const gFiles = Array.isArray(g.files) ? g.files : [];
+      let hitCount = 0;
+      for (const gf of gFiles) {
+        if (linkedKeys.has(refNameKey(gf))) hitCount += 1;
+      }
+      if (hitCount > 0) {
+        hits.push({
+          groupId: g.id,
+          groupName: g.name || g.id,
+          subject_ko: subjectKo,
+          color: g.color || "",
+          hitCount,
+          orderIdx,
+        });
+      }
+    });
+    hits.sort((a, b) => (b.hitCount - a.hitCount) || (a.orderIdx - b.orderIdx));
+    const dedup = [];
+    const seenSubj = new Set();
+    for (const item of hits) {
+      if (seenSubj.has(item.subject_ko)) continue;
+      seenSubj.add(item.subject_ko);
+      dedup.push(item);
+    }
+    return dedup;
+  }
+
+  function classifyGroupError(err) {
+    const status = err && typeof err.status === "number" ? err.status : 0;
+    const reason = (err && err.data && typeof err.data.reason === "string") ? err.data.reason : "";
+    const isTimeout = !!(err && err.isTimeout);
+    let kind = reason || "";
+    if (!kind) {
+      if (isTimeout) kind = "timeout";
+      else if (status === 409) kind = "stale";
+      else if (status === 413) kind = "too_large";
+      else if (status === 404) kind = "not_found";
+      else if (status === 400) kind = "bad_request";
+      else kind = "error";
+    }
+    return {
+      ok: false,
+      status,
+      reason: kind,
+      isTimeout,
+      error: (err && err.message) || "레퍼런스 그룹 요청에 실패했습니다.",
+      data: err && err.data,
+    };
+  }
+
+  let groupApplyUndoSeq = 0;
+
+  function syncStaleGroupUndoToasts() {
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+    const activeToken = state.lastGroupApplyUndo && state.lastGroupApplyUndo.token != null
+      ? String(state.lastGroupApplyUndo.token)
+      : "";
+    try {
+      document.querySelectorAll("#toast-host button[data-group-undo-token]").forEach((btn) => {
+        const tok = btn && btn.dataset ? String(btn.dataset.groupUndoToken || "") : "";
+        if (!activeToken || tok !== activeToken) {
+          btn.disabled = true;
+        }
+      });
+    } catch (_) { /* 가상 DOM 무시 */ }
+  }
+
+  function clearLastGroupApplyUndo() {
+    if (!state.lastGroupApplyUndo) return;
+    state.lastGroupApplyUndo = null;
+    syncStaleGroupUndoToasts();
+    emit("selection");
+  }
+
+  async function createRefGroup(fields = {}) {
+    if (!state.root || !Api.can("v2_smart_refs")) {
+      return { ok: false, unsupported: true, error: "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다." };
+    }
+    const doWrite = async () => {
+      try {
+        const rev = state.R ? (state.R.rev ?? null) : null;
+        return await Api.createRefGroup(state.root, rev, fields);
+      } catch (err) {
+        return { __err: err };
+      }
+    };
+    const res = await trackRefWrite(doWrite(), {
+      isNoWrite: (v) => !!(v && (v.unsupported || (v.__err && !v.__err.isTimeout))),
+      cropIds: null,
+    });
+    if (res && res.__err) {
+      const info = classifyGroupError(res.__err);
+      if (info.status === 409 && info.reason === "stale") {
+        await loadRefsDetailed(true);
+        emit("selection");
+      }
+      return info;
+    }
+    if (res && res.unsupported) return res;
+    if (state.R && Object.prototype.hasOwnProperty.call(res, "rev")) state.R.rev = res.rev;
+    if (res && Array.isArray(res.groups)) setRefGroupsList(res.groups);
+    emit("selection");
+    await refreshAfterRefWrite({
+      expectedRefsRev: typeof res.rev === "number" ? res.rev : null,
+      cropIds: null,
+      allowSelfShift: true,
+    });
+    return { ok: true, rev: res.rev, group: normalizeRefGroup(res.group), groups: getRefGroups() };
+  }
+
+  async function updateRefGroup(id, patchFields = {}, opts = {}) {
+    if (!state.root || !Api.can("v2_smart_refs")) {
+      return { ok: false, unsupported: true, error: "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다." };
+    }
+    const hasExpectedRev = !!(opts && Object.prototype.hasOwnProperty.call(opts, "expectedRev") && opts.expectedRev !== undefined);
+    const prevRev = hasExpectedRev ? opts.expectedRev : (state.R ? (state.R.rev ?? null) : null);
+    const doWrite = async () => {
+      try {
+        const rev = hasExpectedRev ? opts.expectedRev : (state.R ? (state.R.rev ?? null) : null);
+        return await Api.updateRefGroup(state.root, rev, Object.assign({ id }, patchFields));
+      } catch (err) {
+        return { __err: err };
+      }
+    };
+    const res = await trackRefWrite(doWrite(), {
+      isNoWrite: (v) => !!(v && (v.unsupported || (v.__err && !v.__err.isTimeout) || (prevRev !== null && v.rev === prevRev))),
+      cropIds: null,
+    });
+    if (res && res.__err) {
+      const info = classifyGroupError(res.__err);
+      if (info.status === 409 && info.reason === "stale") {
+        await loadRefsDetailed(true);
+        emit("selection");
+      }
+      return info;
+    }
+    if (res && res.unsupported) return res;
+    if (state.R && Object.prototype.hasOwnProperty.call(res, "rev")) state.R.rev = res.rev;
+    if (res && Array.isArray(res.groups)) setRefGroupsList(res.groups);
+    emit("selection");
+    if (prevRev === null || res.rev !== prevRev) {
+      await refreshAfterRefWrite({
+        expectedRefsRev: typeof res.rev === "number" ? res.rev : null,
+        cropIds: null,
+        allowSelfShift: true,
+      });
+    }
+    return { ok: true, rev: res.rev, group: normalizeRefGroup(res.group), groups: getRefGroups() };
+  }
+
+  async function deleteRefGroup(id) {
+    if (!state.root || !Api.can("v2_smart_refs")) {
+      return { ok: false, unsupported: true, error: "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다." };
+    }
+    const doWrite = async () => {
+      try {
+        const rev = state.R ? (state.R.rev ?? null) : null;
+        return await Api.deleteRefGroup(state.root, rev, id);
+      } catch (err) {
+        return { __err: err };
+      }
+    };
+    const res = await trackRefWrite(doWrite(), {
+      isNoWrite: (v) => !!(v && (v.unsupported || (v.__err && !v.__err.isTimeout))),
+      cropIds: null,
+    });
+    if (res && res.__err) {
+      const info = classifyGroupError(res.__err);
+      if (info.status === 409 && info.reason === "stale") {
+        await loadRefsDetailed(true);
+        emit("selection");
+      }
+      return info;
+    }
+    if (res && res.unsupported) return res;
+    if (state.R && Object.prototype.hasOwnProperty.call(res, "rev")) state.R.rev = res.rev;
+    if (res && Array.isArray(res.groups)) setRefGroupsList(res.groups);
+    emit("selection");
+    await refreshAfterRefWrite({
+      expectedRefsRev: typeof res.rev === "number" ? res.rev : null,
+      cropIds: null,
+      allowSelfShift: true,
+    });
+    return { ok: true, rev: res.rev, groups: getRefGroups() };
+  }
+
+  async function applyRefGroup(id, cropIds, opts = {}) {
+    if (!state.root || !Api.can("v2_smart_refs")) {
+      return { ok: false, unsupported: true, error: "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다." };
+    }
+    const ids = [...new Set((cropIds || []).filter((c) => typeof c === "string" && c.trim()))];
+    if (!ids.length) {
+      return { ok: false, reason: "no_selection", error: "그룹을 적용할 영역을 먼저 선택해 주세요." };
+    }
+    const mode = opts.mode === "replace" ? "replace" : "append";
+    const groupObj = getRefGroups().find((g) => g.id === id) || null;
+    const groupName = opts.groupName || (groupObj ? groupObj.name : id);
+    const body = { id, crop_ids: ids, mode };
+    if (typeof opts.sendAll === "boolean") body.send_all = opts.sendAll;
+    const prevRev = state.R ? (state.R.rev ?? null) : null;
+
+    const doWrite = async () => {
+      try {
+        const rev = state.R ? (state.R.rev ?? null) : null;
+        return await Api.applyRefGroup(state.root, rev, body);
+      } catch (err) {
+        return { __err: err };
+      }
+    };
+    const res = await trackRefWrite(doWrite(), {
+      isNoWrite: (v) => !!(v && (v.unsupported || (v.__err && !v.__err.isTimeout) || (Array.isArray(v.applied) && v.applied.length === 0))),
+      cropIds: ids,
+    });
+    if (res && res.__err) {
+      const info = classifyGroupError(res.__err);
+      if (info.status === 409 && info.reason === "stale") {
+        await loadRefsDetailed(true);
+        emit("selection");
+      }
+      return info;
+    }
+    if (res && res.unsupported) return res;
+    const applied = Array.isArray(res.applied) ? res.applied : [];
+    const skippedMissing = Array.isArray(res.skipped_missing) ? res.skipped_missing : [];
+    if (applied.length > 0) {
+      applyGroupCropsReply(res);
+      if (res.undo && typeof res.undo === "object" && Object.keys(res.undo).length > 0) {
+        groupApplyUndoSeq += 1;
+        state.lastGroupApplyUndo = {
+          token: groupApplyUndoSeq,
+          root: state.root,
+          groupId: id,
+          groupName,
+          mode,
+          rev: res.rev,
+          links: res.undo,
+          appliedIds: applied.slice(),
+          cropCount: applied.length,
+          at: Date.now(),
+        };
+        syncStaleGroupUndoToasts();
+      }
+      emit("selection");
+      if (prevRev === null || res.rev !== prevRev) {
+        await refreshAfterRefWrite({
+          expectedRefsRev: typeof res.rev === "number" ? res.rev : null,
+          cropIds: ids,
+          allowSelfShift: true,
+        });
+      }
+    }
+    return {
+      ok: true,
+      rev: res.rev,
+      applied,
+      skipped_missing: skippedMissing,
+      undo: res.undo || {},
+      crops: Array.isArray(res.crops) ? res.crops : [],
+      checks: (res.checks && typeof res.checks === "object") ? res.checks : {},
+    };
+  }
+
+  // 계약 §14.2 5절: undo 1회 전송 → 413(1MiB 초과) 시 영역별 1개씩 순차 분할 폴백
+  async function sendGroupUndoWithChunkFallback(startRev, linksObj) {
+    try {
+      const res = await Api.undoRefGroup(state.root, startRev, linksObj);
+      if (res && res.unsupported) return res;
+      return Object.assign({ chunked: false }, res);
+    } catch (err) {
+      if (!err || err.status !== 413) throw err;
+      const entries = Object.entries(linksObj || {});
+      if (entries.length <= 1) throw err;
+      let curRev = startRev;
+      const restored = [];
+      const skipped = [];
+      const doneIds = new Set();
+      const cropsById = new Map();
+      let checks = {};
+      let wroteAny = false;
+      for (const [cid, snap] of entries) {
+        try {
+          const sub = await Api.undoRefGroup(state.root, curRev, { [cid]: snap });
+          if (sub && sub.unsupported) return sub;
+          wroteAny = true;
+          doneIds.add(cid);
+          if (sub && Object.prototype.hasOwnProperty.call(sub, "rev")) curRev = sub.rev;
+          if (Array.isArray(sub && sub.restored)) restored.push(...sub.restored);
+          if (Array.isArray(sub && sub.skipped)) skipped.push(...sub.skipped);
+          if (Array.isArray(sub && sub.crops)) {
+            for (const c of sub.crops) if (c && c.id) cropsById.set(c.id, c);
+          }
+          if (sub && sub.checks && typeof sub.checks === "object") checks = sub.checks;
+        } catch (subErr) {
+          if (wroteAny && subErr && typeof subErr === "object") {
+            const remainingLinks = {};
+            for (const [rcid, rsnap] of entries) {
+              if (!doneIds.has(rcid)) remainingLinks[rcid] = rsnap;
+            }
+            subErr.partialWrite = true;
+            subErr.partialRestored = restored.slice();
+            subErr.partialSkipped = skipped.slice();
+            subErr.partialRev = curRev;
+            subErr.remainingLinks = remainingLinks;
+          }
+          throw subErr;
+        }
+      }
+      return {
+        ok: true,
+        rev: curRev,
+        restored,
+        skipped,
+        crops: [...cropsById.values()],
+        checks,
+        chunked: true,
+      };
+    }
+  }
+
+  async function undoLastGroupApply(opts = {}) {
+    if (!state.root || !Api.can("v2_smart_refs")) {
+      return { ok: false, unsupported: true, error: "스마트 레퍼런스 기능이 아직 켜져 있지 않습니다." };
+    }
+    const rec = state.lastGroupApplyUndo;
+    const expectedToken = (opts && opts.expectedToken !== undefined && opts.expectedToken !== null) ? opts.expectedToken : null;
+    if (!rec || rec.root !== state.root || !rec.links || !Object.keys(rec.links).length) {
+      return { ok: false, reason: expectedToken !== null ? "superseded" : "no_undo", error: "되돌릴 최근 그룹 적용 기록이 없습니다." };
+    }
+    // Codex #A14-3: 이전 토스트의 [되돌리기] 버튼이 이후 다른 그룹 적용을 잘못 취소하지 않도록 토큰 일치 검증
+    if (expectedToken !== null && rec.token !== expectedToken) {
+      syncStaleGroupUndoToasts();
+      return {
+        ok: false,
+        staleToken: true,
+        reason: "superseded",
+        error: "이후 다른 그룹 적용이 있어 이전 알림의 되돌리기가 만료되었습니다.",
+      };
+    }
+    const askOverwrite = typeof opts.askOverwrite === "function"
+      ? opts.askOverwrite
+      : ((msg, dlgOpts) => Data.askDialogConfirm(msg, dlgOpts));
+
+    const applyPartialUndoProgress = (err) => {
+      if (!err || !err.partialWrite) return;
+      const rem = (err.remainingLinks && typeof err.remainingLinks === "object") ? err.remainingLinks : {};
+      const remIds = Object.keys(rem);
+      if (remIds.length > 0 && state.lastGroupApplyUndo === rec) {
+        state.lastGroupApplyUndo = Object.assign({}, rec, {
+          rev: err.partialRev !== undefined ? err.partialRev : rec.rev,
+          links: rem,
+          appliedIds: remIds,
+          cropCount: remIds.length,
+        });
+      } else if (state.lastGroupApplyUndo === rec) {
+        state.lastGroupApplyUndo = null;
+      }
+      syncStaleGroupUndoToasts();
+      emit("selection");
+    };
+
+    const undoCropIds = Object.keys(rec.links);
+    const finishUndoSuccess = async (res, allowSelfShift = false) => {
+      applyGroupCropsReply(res);
+      if (state.lastGroupApplyUndo === rec) state.lastGroupApplyUndo = null;
+      syncStaleGroupUndoToasts();
+      emit("selection");
+      await refreshAfterRefWrite(allowSelfShift
+        ? { expectedRefsRev: typeof res.rev === "number" ? res.rev : null, cropIds: undoCropIds, allowSelfShift: true }
+        : {});
+      return {
+        ok: true,
+        rev: res.rev,
+        restored: Array.isArray(res.restored) ? res.restored : [],
+        skipped: Array.isArray(res.skipped) ? res.skipped : [],
+        chunked: !!res.chunked,
+      };
+    };
+
+    const runAttempt = async (revToUse, trackOpts = {}) => {
+      const wrapped = async () => {
+        try {
+          return await sendGroupUndoWithChunkFallback(revToUse, rec.links);
+        } catch (err) {
+          return { __err: err };
+        }
+      };
+      return trackRefWrite(wrapped(), Object.assign({
+        isNoWrite: (v) => !!(v && (v.unsupported || (v.__err && !v.__err.isTimeout && !v.__err.partialWrite))),
+      }, trackOpts));
+    };
+
+    // 1차 시도: apply 직후 rev(rec.rev) 그대로 전송해 그 사이 다른 편집이 있었으면 서버 409 로 확실히 감지한다
+    const r1 = await runAttempt(rec.rev, { cropIds: undoCropIds });
+    if (!r1 || !r1.__err) {
+      if (r1 && r1.unsupported) return r1;
+      return finishUndoSuccess(r1, true);
+    }
+
+    const info = classifyGroupError(r1.__err);
+    if (r1.__err && r1.__err.partialWrite) {
+      applyPartialUndoProgress(r1.__err);
+      await refreshAfterRefWrite();
+      return Object.assign(info, {
+        partialWrite: true,
+        partialRestored: r1.__err.partialRestored || [],
+        remainingCount: Object.keys(r1.__err.remainingLinks || {}).length,
+      });
+    }
+    if (info.status !== 409) {
+      return info;
+    }
+
+    // 409 stale: 최신 rev 를 다시 읽고 덮어쓰기 확인 전의 rev 스냅샷을 고정한다 (§14.2 5절 · Codex #A14-4)
+    await loadRefsDetailed(true);
+    emit("selection");
+    const revBeforeOverwrite = state.R ? (state.R.rev ?? null) : null;
+    const proceed = await askOverwrite(
+      `그룹 '${rec.groupName}' 적용 이후 레퍼런스 구성이 변경되었습니다.\n지금 되돌리면 해당 ${rec.cropCount}개 영역의 최근 레퍼런스 편집이 직전 상태로 덮어써집니다.\n그래도 되돌릴까요?`,
+      { title: "그룹 적용 되돌리기 (덮어쓰기 확인)", ok: "덮어쓰고 되돌리기", cancel: "취소" }
+    );
+    if (!proceed) {
+      return { ok: false, cancelled: true, stale: true, reason: "cancelled" };
+    }
+    const r2 = await runAttempt(revBeforeOverwrite);
+    if (!r2 || !r2.__err) {
+      if (r2 && r2.unsupported) return r2;
+      return finishUndoSuccess(r2);
+    }
+    const info2 = classifyGroupError(r2.__err);
+    if (r2.__err && r2.__err.partialWrite) {
+      applyPartialUndoProgress(r2.__err);
+      await refreshAfterRefWrite();
+      return Object.assign(info2, {
+        partialWrite: true,
+        partialRestored: r2.__err.partialRestored || [],
+        remainingCount: Object.keys(r2.__err.remainingLinks || {}).length,
+      });
+    } else if (info2.status === 409) {
+      await loadRefsDetailed(true);
+      emit("selection");
+    }
+    return info2;
+  }
+
+  async function holdPoolRefFile(fileName, opts = {}) {
+    if (!state.root || !fileName) return { ok: false, reason: "invalid" };
+    const skipConfirm = !!opts.skipConfirm;
+    // Codex #A14-4: 확인 문구를 만든 시점의 rev 를 고정해 확인창 대기 중 타 창이 그룹에 추가한 파일을 안내 없이 빼지 않도록 409 보호
+    const revBeforeConfirm = state.R ? (state.R.rev ?? null) : null;
+    if (!skipConfirm) {
+      const warn = buildGroupsDropWarning(fileName);
+      const msg = warn
+        ? `레퍼런스 '${fileName}'을(를) 보류 폴더로 옮길까요?\n${warn}`
+        : `레퍼런스 '${fileName}'을(를) 보류 폴더로 옮길까요?`;
+      const ok = await Data.askDialogConfirm(msg, { title: "레퍼런스 보류", ok: "보류로 이동", cancel: "취소" });
+      if (!ok) return { ok: false, cancelled: true, reason: "cancelled" };
+    }
+    const wrapped = async () => {
+      try {
+        return await Api.holdPoolRef(state.root, revBeforeConfirm, fileName);
+      } catch (err) {
+        return { __err: err };
+      }
+    };
+    const res = await trackRefWrite(wrapped(), {
+      isNoWrite: (v) => !!(v && v.__err && !v.__err.isTimeout),
+      cropIds: null,
+    });
+    if (res && res.__err) {
+      const info = classifyGroupError(res.__err);
+      if (info.status === 409) {
+        await loadRefsDetailed(true);
+        emit("selection");
+      }
+      return info;
+    }
+    if (state.R && Object.prototype.hasOwnProperty.call(res, "rev")) state.R.rev = res.rev;
+    notifyGroupsDropped(res);
+    invalidateAllSpecs();
+    await refreshAfterRefWrite({
+      expectedRefsRev: typeof res.rev === "number" ? res.rev : null,
+      cropIds: null,
+      allowSelfShift: true,
+    });
+    return { ok: true, res };
+  }
+
+  async function deletePoolRefFile(fileName, opts = {}) {
+    if (!state.root || !fileName) return { ok: false, reason: "invalid" };
+    const skipConfirm = !!opts.skipConfirm;
+    // Codex #A14-4: 확인 문구를 만든 시점의 rev 를 고정해 확인창 대기 중 타 창이 그룹에 추가한 파일을 안내 없이 삭제하지 않도록 409 보호
+    const revBeforeConfirm = state.R ? (state.R.rev ?? null) : null;
+    if (!skipConfirm) {
+      const warn = buildGroupsDropWarning(fileName);
+      const msg = warn
+        ? `레퍼런스 '${fileName}'을(를) 보관함에서 삭제(휴지통 이동)할까요?\n${warn}`
+        : `레퍼런스 '${fileName}'을(를) 보관함에서 삭제(휴지통 이동)할까요?`;
+      const ok = await Data.askDialogConfirm(msg, { title: "레퍼런스 삭제", ok: "삭제", cancel: "취소" });
+      if (!ok) return { ok: false, cancelled: true, reason: "cancelled" };
+    }
+    const wrapped = async () => {
+      try {
+        return await Api.deletePoolRefs(state.root, revBeforeConfirm, [{ name: fileName }]);
+      } catch (err) {
+        return { __err: err };
+      }
+    };
+    const res = await trackRefWrite(wrapped(), {
+      isNoWrite: (v) => !!(v && v.__err && !v.__err.isTimeout),
+      cropIds: null,
+    });
+    if (res && res.__err) {
+      const info = classifyGroupError(res.__err);
+      if (info.status === 409) {
+        await loadRefsDetailed(true);
+        emit("selection");
+      }
+      return info;
+    }
+    if (state.R && Object.prototype.hasOwnProperty.call(res, "rev")) state.R.rev = res.rev;
+    notifyGroupsDropped(res);
+    invalidateAllSpecs();
+    await refreshAfterRefWrite({
+      expectedRefsRev: typeof res.rev === "number" ? res.rev : null,
+      cropIds: null,
+      allowSelfShift: true,
+    });
+    return { ok: true, res };
   }
 
   // Wave 1-A (D725 · D726 · #C94 §12.5 ② · Codex #3/#4):
@@ -2368,7 +3082,10 @@ window.DPV2Store = (() => {
       if (startEpoch !== refsWriteEpoch || mySeq !== refsLoadSeq) {
         return { ok: false, superseded: true };
       }
-      if (d && !d.unchanged) state.R = d;
+      if (d && !d.unchanged) {
+        state.R = d;
+        syncRefGroupsFromR();
+      }
       if (d) {
         ok = true;
         if (state.R) refsLoadedOnce = true;
@@ -3109,6 +3826,9 @@ window.DPV2Store = (() => {
         state.S = null;
         state.L = null;
         state.R = null;
+        state.refGroups = [];
+        state.lastGroupApplyUndo = null;
+        state.vaultRoleFilter = "all";
         state.plan = null;
         state.P = null;
         state.progress = null;
@@ -5591,6 +6311,7 @@ window.DPV2Store = (() => {
     selectPatch, selectAllPatches, getCommonOrMixed,
     pushHistory, undoHistory, redoHistory, jumpHistory,
     loadLayout, loadRefs, setVaultRoleFilter, getPatchRefSummary, notifyRoleDropped, trackRefWrite, refreshAfterRefWrite, beginSelfSpecShift, setSelfShiftExpectedRefsRev, syncSelfShiftedSpecs, clearSelfSpecShift, getRefsWriteEpoch, hasActiveRefWrite, ensureFreshRefsAfterWrite, loadPlanOnly, loadPipelineAndPlan, loadSeams, refreshAll,
+    getRefGroups, getAllRefFiles, findGroupsContainingFile, buildGroupsDropWarning, notifyGroupsDropped, findGroupsForPatch, clearLastGroupApplyUndo, createRefGroup, updateRefGroup, deleteRefGroup, applyRefGroup, undoLastGroupApply, holdPoolRefFile, deletePoolRefFile,
     loadStyle, applyStyleResponse, saveProjectStyle, describeProjectStyle, setPatchesUseProjectStyle, getStyleImpactSummary, isProjectStyleBusy,
     applyCropGenResponse, invalidateCropGen, isCropGenUnavailable, loadCropGen, saveProjectPrepare, getDerivedExportIncludeBase, getLastExportIncludeBase, setLastExportIncludeBase, saveExportSettings, buildCropGenModelPatch, genEntryToPatch, buildGroupedChanges, updateCropGen, countCropGenOverrides, countCustomModelOverrides,
     startPolling, stopPolling,
