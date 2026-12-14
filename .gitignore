@@ -26,3 +26,8 @@ sync.ffs_db
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# ai-hub 3-Tier / 오케스트레이션 / 우편함 로컬 임시 폴더
+/.local/
+/.orchestra/
+/.sync/

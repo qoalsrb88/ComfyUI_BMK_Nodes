@@ -1,0 +1,24 @@
+# 현재 작업 상태 (Working Memory — 덮어쓰기 전용, ≤ 100줄)
+
+- **갱신:** 2026-12-14 · **브랜치/커밋:** `main` (`6ceb31a`)
+- **현재 단계:** 운영·유지보수 중인 ComfyUI 커스텀 노드 팩 (3-Tier 컨텍스트 도입 완료)
+
+## 방금 끝난 일
+- `ai-hub scaffold`로 3-Tier 컨텍스트 구조(`GEMINI.md`, `STATE.md`, `docs/decisions.md`, `docs/archive/`, `.gitignore` 보강) 도입 및 `AGENTS.md`에 저장소 지도·검증 명령·3-Tier 규칙 통합.
+- 직전 마일스톤(`6ceb31a`): Design Patch UX v2 Wave 2-B 화면 + Track S 3D 번들 홈 화면 통합(`#A16`·`#A17`) 및 BL-70~73 반영을 `main`에 병합 완료.
+
+## 바로 할 다음 작업 (우선순위 순)
+1. 다음 기능 개발/유지보수 작업 착수 시 이 파일(`STATE.md`)의 현재 단계와 다음 작업을 갱신.
+2. (필요 시) `main`에 병합이 끝난 과거 오케스트레이션 worktree(`../../../ComfyUI_BMK_Nodes-worktrees`) 및 로컬 브랜치 정리 검토.
+
+## 열린 결정 / 주의사항
+- `bmk_tag_organizer_core.py`, `tag_organizer_data/`, `js/tag_organizer/`는 별도 `TagOrganizer` 저장소 정본(`python tagorg.py sync`) — 이 저장소에서 직접 수정 금지.
+- 프롬프트·태그 처리 및 Design Patch 서버·Forge·VLM 경로 변경 시 타 계열 교차 리뷰(필요 시 `/audit fidelity`) 필수.
+- 커밋 전 `git config user.email`이 개인 GitHub noreply(`44153849+qoalsrb88@users.noreply.github.com`)인지 유지 확인.
+
+## 이번 작업에서 읽을 파일 (Progressive Disclosure)
+- `AGENTS.md` — 프로젝트 불변 규칙, 모델 분업, 검증 명령
+- `__init__.py` — 패키지 규약 v2 정본 및 등록 노드 목록(`_NODE_MODULES`)
+- `README.md` — 전체 노드 목록, Tag Organizer·Tabbed Notes 운영 개요
+- `guide/bmk_design_patch_guide.md` — Design Patch 노드 체인·서버 모드 가이드
+- `docs/decisions.md` — 주요 아키텍처·운영 결정 기록
