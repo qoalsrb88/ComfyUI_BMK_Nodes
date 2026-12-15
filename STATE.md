@@ -1,15 +1,17 @@
 # 현재 작업 상태 (Working Memory — 덮어쓰기 전용, ≤ 100줄)
 
-- **갱신:** 2026-12-14 · **브랜치/커밋:** `main` (`6ceb31a`)
-- **현재 단계:** 운영·유지보수 중인 ComfyUI 커스텀 노드 팩 (3-Tier 컨텍스트 도입 완료)
+- **갱신:** 2026-12-14 · **브랜치/커밋:** `main` (`25e94ec`)
+- **현재 단계:** 운영·유지보수 중인 ComfyUI 커스텀 노드 팩 (과거 worktree·브랜치 정리 완료)
 
 ## 방금 끝난 일
-- `ai-hub scaffold`로 3-Tier 컨텍스트 구조(`GEMINI.md`, `STATE.md`, `docs/decisions.md`, `docs/archive/`, `.gitignore` 보강) 도입 및 `AGENTS.md`에 저장소 지도·검증 명령·3-Tier 규칙 통합.
+- 과거 오케스트레이션 worktree 34개 + 미등록 잔존 폴더 8개를 로컬 `_삭제대기`(`2026-12-14_183417`·`2026-12-14_184342`)로 안전 이동 및 `git worktree prune` 완료, 병합·통합 완료 로컬 브랜치 44개 정리(유지: `feat/ui-v2-shell`, `gemini/v2-c46`).
+- `ai-hub scaffold`로 3-Tier 컨텍스트 구조(`GEMINI.md`, `STATE.md`, `docs/decisions.md`, `docs/archive/`, `.gitignore` 보강) 도입 및 `AGENTS.md`에 저장소 지도·검증 명령·3-Tier 규칙 통합(`25e94ec`).
 - 직전 마일스톤(`6ceb31a`): Design Patch UX v2 Wave 2-B 화면 + Track S 3D 번들 홈 화면 통합(`#A16`·`#A17`) 및 BL-70~73 반영을 `main`에 병합 완료.
 
 ## 바로 할 다음 작업 (우선순위 순)
-1. 다음 기능 개발/유지보수 작업 착수 시 이 파일(`STATE.md`)의 현재 단계와 다음 작업을 갱신.
-2. (필요 시) `main`에 병합이 끝난 과거 오케스트레이션 worktree(`../../../ComfyUI_BMK_Nodes-worktrees`) 및 로컬 브랜치 정리 검토.
+1. `feat/ui-v2-shell` (`87dd496`, `#A18` 실사용 피드백 4건 + BL-74·BL-75 통합) 마무리 및 `main` 병합 검토.
+2. `gemini/v2-c46` (`27c2d1f`, `#C46 2~7번` 플래그 무관 후속 보강)의 `main` 미반영분 선별 이식 또는 폐기 결정.
+3. (선택) 로컬 `_삭제대기`(`2026-12-14_183417`·`2026-12-14_184342`) 확인 후 직접 비워 디스크 용량 회수.
 
 ## 열린 결정 / 주의사항
 - `bmk_tag_organizer_core.py`, `tag_organizer_data/`, `js/tag_organizer/`는 별도 `TagOrganizer` 저장소 정본(`python tagorg.py sync`) — 이 저장소에서 직접 수정 금지.
