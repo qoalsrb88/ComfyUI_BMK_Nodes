@@ -90,6 +90,7 @@ SYSTEM_CATEGORIES = ("etc", "unknown", "special", "natural")
 
 TYPE_CUSTOM = -1  # 팩의 확장 DB 태그(danbooru.csv에 없는 모델 전용·폐기·내 태그 — 어느 DB인지는 TagInfo.db)
 TYPE_GUESS = -2   # 추정한 토큰에 붙이는 임시 정보(팩에는 없음)
+GUESS_BLOCK = "!" # 추정 규칙의 primary 가 이 값이면 매칭 토큰의 자동 추정을 차단한다
 
 ARRANGEMENT_FORMAT = "tagorg-arrangement"
 ARRANGEMENT_VERSION = 1
@@ -167,6 +168,10 @@ class TagPack:
         self._guess_rules: Optional[List["GuessRule"]] = None
         self._rows: Dict[str, Sequence[Any]] = {row[0]: row for row in data["tags"]}
         self._aliases: Dict[str, str] = dict(data.get("aliases", {}))
+        self._overlay_infos: Dict[str, TagInfo] = {}
+        self._overlay_aliases: Dict[str, str] = {}
+        self._suggest_index: Optional[Tuple[Dict[str, List[str]], Dict[str, List[str]]]] = None
+        self._suggest_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
         # 확장 DB {DB ID: [키]} — 옛 팩에는 없다(전부 원본 태그로 본다)
         self.extra_dbs: Tuple[str, ...] = tuple(data.get("extra") or {})
         self._db: Dict[str, str] = {key: db for db, keys in (data.get("extra") or {}).items() for key in keys}
@@ -181,9 +186,14 @@ class TagPack:
             self.categories.setdefault(sys_cat, set())
 
     def __len__(self) -> int:
-        return len(self._rows)
+        if not self._overlay_infos:
+            return len(self._rows)
+        return len(self._rows) + sum(1 for k in self._overlay_infos if k not in self._rows)
 
     def get(self, key: str) -> Optional[TagInfo]:
+        ov = self._overlay_infos.get(key)
+        if ov is not None:
+            return ov
         info = self._infos.get(key)
         if info is not None:
             return info
@@ -213,13 +223,80 @@ class TagPack:
         info = self.get(key)
         if info is not None:
             return info, False
-        target = self._aliases.get(key)
+        target = self._overlay_aliases.get(key) or self._aliases.get(key)
         if target is not None:
             return self.get(target), True
         return None, False
 
     def is_known(self, key: str) -> bool:
-        return key in self._rows or key in self._aliases
+        return key in self._overlay_infos or key in self._rows or key in self._overlay_aliases or key in self._aliases
+
+    def with_overlay(self, custom_tags: Iterable[Mapping[str, Any]] = (),
+                     extra_guess: Iterable[Mapping[str, Any]] = (),
+                     extra_no_head: Iterable[str] = ()) -> "TagPack":
+        """원본 팩을 바꾸지 않고 런타임 커스텀 태그·추가 추정 규칙을 앞쪽 우선순위로 얹은 얇은 복제본을 돌려준다."""
+        clone = object.__new__(TagPack)
+        clone.path = self.path
+        clone.version = self.version
+        clone.source = self.source
+        clone.taxonomy = self.taxonomy
+        clone.rules = self.rules
+        clone.layouts = self.layouts
+        clone.presets = self.presets
+        clone.kaomoji = self.kaomoji
+        clone._rows = self._rows
+        clone._aliases = self._aliases
+        clone.extra_dbs = self.extra_dbs
+        clone._db = self._db
+        clone.sites = self.sites
+        clone._site = self._site
+        clone._infos = self._infos
+        clone.categories = self.categories
+        clone._overlay_infos = dict(self._overlay_infos)
+        clone._overlay_aliases = dict(self._overlay_aliases)
+        clone._suggest_index = self._suggest_index
+        clone._suggest_cache = {}
+        for item in custom_tags:
+            raw_name = str(item.get("name", "")).strip()
+            if not raw_name:
+                continue
+            key = raw_name.lower() if is_kaomoji_name(raw_name.lower()) else normalize_key(raw_name, self.kaomoji)
+            if not key:
+                continue
+            primary = str(item.get("primary", "") or "etc").strip().lower()
+            secondary = tuple(_str_list(item.get("secondary")))
+            regions = tuple(_str_list(item.get("regions")))
+            rating = str(item.get("rating", "") or "").strip().lower()
+            identity = bool(item.get("identity"))
+            clone._overlay_infos[key] = TagInfo(
+                key=key, type=TYPE_CUSTOM, count=0, primary=primary, rating=rating,
+                secondary=secondary, regions=regions, identity=identity,
+                status="local", display=raw_name, db="local",
+            )
+            for alias in _str_list(item.get("aliases")):
+                ak = alias.lower() if is_kaomoji_name(alias.lower()) else normalize_key(alias, self.kaomoji)
+                if ak and ak != key:
+                    clone._overlay_aliases[ak] = key
+        extra_g = list(extra_guess)
+        extra_nh = [str(x).strip() for x in extra_no_head if str(x).strip()]
+        if extra_g or extra_nh:
+            merged_guess = dict(self.guess)
+            if extra_g:
+                base_rules = list(self.guess.get("rules") or self.guess.get("patterns") or ())
+                combined = extra_g + base_rules
+                merged_guess["patterns"] = [r for r in combined if str(r.get("primary", "")).strip() != GUESS_BLOCK]
+                if any(str(r.get("primary", "")).strip() == GUESS_BLOCK for r in combined):
+                    merged_guess["rules"] = combined
+                else:
+                    merged_guess.pop("rules", None)
+            if extra_nh:
+                merged_guess["no_head"] = list(dict.fromkeys([*extra_nh, *(self.guess.get("no_head") or ())]))
+            clone.guess = merged_guess
+            clone._guess_rules = None
+        else:
+            clone.guess = self.guess
+            clone._guess_rules = self._guess_rules
+        return clone
 
 
 _CACHE: Dict[str, Tuple[Tuple[int, int], TagPack]] = {}
@@ -994,9 +1071,25 @@ def _dedupe(tokens: List[Token]) -> None:
 
 # ─── 추정(guess) ─────────────────────────────────────────────────
 
+_PHRASE_MIN_WORDS = 5   # 이 길이 이상 + 절 구분자가 있는 영문 구문은 앞쪽 핵심 명사구(NP Head)를 먼저 본다
+_ARTICLES = frozenset(("a", "an", "the"))
+_CLAUSE_SPLIT = frozenset((
+    "with", "without", "in", "on", "at", "near", "above", "below", "under", "over",
+    "beside", "behind", "around", "along", "across", "through", "into", "onto",
+    "from", "to", "for", "by", "of", "that", "which", "who", "where", "while",
+    "and", "or", "paired", "laced", "tied", "wrapped", "trimmed", "lined", "edged",
+    "decorated", "adorned", "patterned", "covered", "covers", "covering",
+    "divides", "divide", "divided", "hanging", "dangling", "falling", "flowing",
+    "extending", "reaching", "featuring", "showing", "revealing",
+))
+
+
 @dataclass(frozen=True)
 class GuessRule:
-    """팩에 없는 토큰을 이 분류로 임시 편입하는 패턴. * 는 한 글자 이상(단어 여럿), re: 는 정규식."""
+    """팩에 없는 토큰을 이 분류로 임시 편입하는 패턴. * 는 한 글자 이상(단어 여럿), re: 는 정규식.
+
+    primary 가 '!'(GUESS_BLOCK)이면 매칭 토큰의 자동 추정을 차단해 unknown 으로 남긴다.
+    """
 
     text: str
     regex: Any
@@ -1005,6 +1098,7 @@ class GuessRule:
     rating: str = ""
     identity: bool = False
     suffix: str = ""        # `* hair` 처럼 앞이 * 하나인 패턴의 끝말(hair). 더 긴 끝말 태그(armpit hair)가 이 패턴을 이긴다
+    block: bool = False     # True 면 매칭 시 끝말·구문·종족 추정을 건너뛰고 unknown 유지
 
 
 def _pattern_suffix(pattern: str) -> str:
@@ -1047,14 +1141,19 @@ def compile_guess_rules(items: Iterable[Any], pack: "TagPack", where: str = "gue
             continue
         text = str(item.get("pattern", "")).strip()
         primary = str(item.get("primary", "")).strip().lower()
-        err = _category_error(primary, pack.categories) if primary else "primary 가 없습니다"
-        if err:
-            errors.append(f"{where}[{i}] {err}")
-            continue
+        is_block = primary == GUESS_BLOCK
+        if not is_block:
+            err = _category_error(primary, pack.categories) if primary else "primary 가 없습니다"
+            if err:
+                errors.append(f"{where}[{i}] {err}")
+                continue
         try:
             regex = compile_pattern(text)
         except (re.error, ValueError) as e:
             errors.append(f"{where}[{i}] 패턴이 잘못됐습니다: {text} ({e})")
+            continue
+        if is_block:
+            rules.append(GuessRule(text, regex, GUESS_BLOCK, (), "", False, "", True))
             continue
         regions = tuple(_str_list(item.get("regions")))
         bad = [r for r in regions if vocab and r not in vocab]
@@ -1071,19 +1170,94 @@ def compile_guess_rules(items: Iterable[Any], pack: "TagPack", where: str = "gue
 
 def _pack_guess_rules(pack: "TagPack") -> List[GuessRule]:
     if pack._guess_rules is None:
-        pack._guess_rules = compile_guess_rules(pack.guess.get("patterns", ()), pack, "pack.guess")
+        raw = pack.guess.get("rules") or pack.guess.get("patterns") or ()
+        pack._guess_rules = compile_guess_rules(raw, pack, "pack.guess")
     return pack._guess_rules
 
 
 _Hit = Tuple[str, Tuple[str, ...], str, bool, str]   # (primary, regions, rating, identity, 근거)
 
 
-def _head_hit(words: Sequence[str], pack: TagPack, heads: Set[str]) -> Optional[Tuple[TagInfo, _Hit]]:
-    """끝말: 뒤쪽 단어들(가장 긴 것부터)이 head_categories 의 general·커스텀 태그면 그 분류."""
-    for i in range(1, len(words)):
-        info, _ = pack.resolve(" ".join(words[i:]))
-        if info is not None and info.type in (0, TYPE_CUSTOM) and info.main in heads:
+def _singular_plural_forms(phrase: str) -> List[str]:
+    """양방향 단순 단복수 후보(정식 대표 태그 조회용, 별칭은 타지 않는다)."""
+    cands: List[str] = []
+    if phrase.endswith("ies") and len(phrase) > 4:
+        cands.append(phrase[:-3] + "y")
+    if phrase.endswith(("shes", "ches", "xes", "zes", "ses", "oes")) and len(phrase) > 4:
+        cands.append(phrase[:-2])
+    if phrase.endswith("s") and not phrase.endswith("ss") and len(phrase) > 3:
+        cands.append(phrase[:-1])
+    if not phrase.endswith("s"):
+        cands.append(phrase + "s")
+        if phrase.endswith(("sh", "ch", "x", "z", "o")):
+            cands.append(phrase + "es")
+    return cands
+
+
+def _resolve_head(phrase: str, pack: TagPack, heads: Set[str], no_head: Set[str]) -> Optional[TagInfo]:
+    """끝말 후보를 정식 대표 태그(별칭 제외)에서 찾고, 없으면 양방향 단복수 폴백으로 정식 대표 태그를 찾는다."""
+    if not phrase or phrase in no_head:
+        return None
+    info = pack.get(phrase)
+    if info is not None and info.type in (0, TYPE_CUSTOM) and info.main in heads and info.key not in no_head:
+        return info
+    for cand in _singular_plural_forms(phrase):
+        if cand in no_head:
+            continue
+        alt = pack.get(cand)
+        if alt is not None and alt.type in (0, TYPE_CUSTOM) and alt.main in heads and alt.key not in no_head:
+            return alt
+    return None
+
+
+def _head_hit(words: Sequence[str], pack: TagPack, heads: Set[str],
+              no_head: Set[str] = frozenset(), allow_whole: bool = False) -> Optional[Tuple[TagInfo, _Hit]]:
+    """끝말: 뒤쪽 단어들(가장 긴 것부터)이 head_categories 의 general·커스텀 정식 태그(또는 단복수)면 그 분류."""
+    start = 0 if allow_whole else 1
+    for i in range(start, len(words)):
+        info = _resolve_head(" ".join(words[i:]), pack, heads, no_head)
+        if info is not None:
             return info, (info.primary, info.regions, info.rating, info.identity, "head:" + info.key)
+    return None
+
+
+def _clause_head_hit(words: Sequence[str], pack: TagPack, heads: Set[str],
+                     no_head: Set[str]) -> Optional[Tuple[TagInfo, _Hit]]:
+    """전치사·관계절이 포함된 긴 영문 자연어 구문(5단어 이상)은 앞쪽 핵심 명사구(NP)의 끝말을 우선 추출한다.
+
+    예: `Split cutout sleeves that divide into multiple sections` → `sleeves` (`clothes/top`)
+        `flared black jacket panels with orange piping ...` → `jacket` (`clothes/outer`)
+        `side band of the shorts covers the outer thighs` → `shorts` (`clothes/bottom`)
+    """
+    if len(words) < _PHRASE_MIN_WORDS or not any(w in _CLAUSE_SPLIT for w in words[1:-1]):
+        return None
+    clauses: List[List[str]] = []
+    cur: List[str] = []
+    for w in words:
+        if w in _CLAUSE_SPLIT:
+            if cur:
+                clauses.append(cur)
+                cur = []
+        else:
+            cur.append(w)
+    if cur:
+        clauses.append(cur)
+    for clause in clauses:
+        trimmed = list(clause)
+        while trimmed and trimmed[0] in _ARTICLES:
+            trimmed.pop(0)
+        if not trimmed:
+            continue
+        hit = _head_hit(trimmed, pack, heads, no_head, allow_whole=True)
+        if hit is not None:
+            info, (p, r, rt, idn, _) = hit
+            return info, (p, r, rt, idn, "phrase:" + info.key)
+        if len(trimmed) >= 2:
+            # 마지막 단어가 팩에 없는 부분·장식 명사(`panels`, `fasteners` 등)일 때 한 칸 앞 명사까지 본다
+            hit2 = _head_hit(trimmed[:-1], pack, heads, no_head, allow_whole=True)
+            if hit2 is not None:
+                info, (p, r, rt, idn, _) = hit2
+                return info, (p, r, rt, idn, "phrase:" + info.key)
     return None
 
 
@@ -1111,8 +1285,9 @@ def _species_hit(words: Sequence[str], pack: TagPack) -> Optional[_Hit]:
 
 
 def _guess(tokens: List[Token], pack: TagPack, rules: Sequence[GuessRule], heads: Set[str]) -> None:
-    """팩에 없는 토큰을 패턴(위에서부터) → 끝말(가장 긴 뒷부분이 팩의 general·커스텀 태그) → 종족 순으로 추정한다.
+    """팩에 없는 토큰을 패턴(위에서부터) → 장문 NP 구문 → 끝말(정식 태그·단복수) → 종족 순으로 추정한다.
 
+    `패턴 => !` 규칙에 맞으면 추정을 차단해 unknown 으로 남긴다.
     `* hair` 처럼 끝말이 정해진 패턴보다 그 끝말로 끝나는 더 긴 태그가 맞으면 그 태그를 쓴다(thick armpit hair →
     armpit hair, 패턴의 머리카락 아님). `holding *` 처럼 앞이 정해진 패턴은 끝말에 지지 않는다(holding chainsword).
 
@@ -1120,6 +1295,7 @@ def _guess(tokens: List[Token], pack: TagPack, rules: Sequence[GuessRule], heads
     쓰인다. 구도 규칙의 기준(gate) 태그로는 쓰지 않는다. 와일드카드가 든 문법 토큰(`__haircolor__ hair`)도
     와일드카드를 아무 말(`* hair`)로 보고 추정해 자리를 정한다(kind=special 그대로, 출력도 그대로).
     """
+    no_head = {normalize_key(str(x), pack.kaomoji) for x in pack.guess.get("no_head", ()) if str(x).strip()}
     for t in tokens:
         key = t.key
         if t.kind == "special":
@@ -1131,14 +1307,24 @@ def _guess(tokens: List[Token], pack: TagPack, rules: Sequence[GuessRule], heads
         elif t.kind != "unknown" or t.opaque or not t.key:
             continue
         words = key.split(" ")
-        head = _head_hit(words, pack, heads)
+        head = _head_hit(words, pack, heads, no_head)
         hit: Optional[_Hit] = None
+        blocked = False
         for rule in rules:
             if rule.regex.fullmatch(key):
+                if rule.block:
+                    blocked = True
+                    break
                 hit = (rule.primary, rule.regions, rule.rating, rule.identity, "pattern:" + rule.text)
                 if rule.suffix and head is not None and head[0].key.endswith(" " + rule.suffix):
                     hit = head[1]
                 break
+        if blocked:
+            continue
+        if hit is None:
+            clause_hit = _clause_head_hit(words, pack, heads, no_head)
+            if clause_hit is not None:
+                hit = clause_hit[1]
         if hit is None and head is not None:
             hit = head[1]
         if hit is None:
@@ -1149,6 +1335,137 @@ def _guess(tokens: List[Token], pack: TagPack, rules: Sequence[GuessRule], heads
         t.primary, t.guess = primary, why
         t.info = TagInfo(key=key, type=TYPE_GUESS, count=0, primary=primary, rating=rating, secondary=(),
                          regions=tuple(regions), identity=identity, status="guess", display=t.core or t.text)
+
+
+def _edit_distance(a: str, b: str, max_dist: int) -> int:
+    """Damerau-Levenshtein 거리(인접 문자 뒤바뀜 포함). max_dist 를 넘으면 max_dist + 1 을 반환한다."""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_dist:
+        return max_dist + 1
+    if a == b:
+        return 0
+    prev2 = None
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        curr = [i] + [0] * lb
+        row_min = i
+        ca = a[i - 1]
+        for j in range(1, lb + 1):
+            cost = 0 if ca == b[j - 1] else 1
+            v = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            if prev2 is not None and i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == b[j - 1]:
+                v = min(v, prev2[j - 2] + 1)
+            curr[j] = v
+            if v < row_min:
+                row_min = v
+        if row_min > max_dist:
+            return max_dist + 1
+        prev2, prev = prev, curr
+    return prev[lb]
+
+
+def _suggest_buckets(pack: TagPack) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+    """분류된 일반·커스텀 태그만 첫 글자·끝 글자 버킷으로 1회 지연 색인한다(대용량 팩 반복 스캔 방지)."""
+    if pack._suggest_index is None:
+        by_first: Dict[str, List[str]] = {}
+        by_last: Dict[str, List[str]] = {}
+        for k, row in pack._rows.items():
+            if not k or len(k) < 2 or len(k) > 42:
+                continue
+            rtype = int(row[1])
+            if rtype not in (0, TYPE_CUSTOM):
+                continue
+            primary = row[3] if len(row) > 3 else ""
+            if not primary or primary == "etc":
+                continue
+            by_first.setdefault(k[0], []).append(k)
+            by_last.setdefault(k[-1], []).append(k)
+        pack._suggest_index = (by_first, by_last)
+    return pack._suggest_index
+
+
+def suggest_similar(text: str, pack: TagPack, limit: int = 3) -> List[Dict[str, Any]]:
+    """팩에 없는 토큰에 대해 편집거리 1~2(또는 단복수) 이내의 유사 정식·커스텀 태그 후보를 돌려준다(자동 치환 없음)."""
+    key = normalize_key(text, pack.kaomoji)
+    if not key or pack.is_known(key) or len(key) < 3 or len(key) > 40:
+        return []
+    cache_key = (key, limit)
+    cached = pack._suggest_cache.get(cache_key)
+    if cached is not None:
+        return [dict(x) for x in cached]
+    max_dist = 1 if len(key) <= 5 else 2
+    first, last = key[0], key[-1]
+    klen = len(key)
+    hits: List[Tuple[int, int, str, TagInfo]] = []
+    seen: Set[str] = set()
+
+    def consider(k: str) -> None:
+        if k in seen or abs(len(k) - klen) > max_dist:
+            return
+        if not k or (k[0] != first and k[-1] != last):
+            return
+        d = _edit_distance(key, k, max_dist)
+        if d > max_dist:
+            return
+        info = pack.get(k)
+        if info is None or info.type not in (0, TYPE_CUSTOM) or info.primary == "etc":
+            return
+        seen.add(k)
+        hits.append((d, -info.count, k, info))
+
+    for k in pack._overlay_infos:
+        consider(k)
+    by_first, by_last = _suggest_buckets(pack)
+    for k in by_first.get(first, ()):
+        consider(k)
+    for k in by_last.get(last, ()):
+        consider(k)
+    hits.sort(key=lambda x: (x[0], x[1], x[2]))
+    out = [{"key": info.key, "display": info.display, "primary": info.primary, "distance": d, "count": info.count}
+           for d, _, _, info in hits[:limit]]
+    if len(pack._suggest_cache) >= 512:
+        pack._suggest_cache.clear()
+    pack._suggest_cache[cache_key] = out
+    return [dict(x) for x in out]
+
+
+def evaluate_guess_pattern(pattern: str, primary: str, pack: TagPack, sample_limit: int = 10) -> Dict[str, Any]:
+    """추정 패턴 하나를 현재 팩의 분류된 일반·커스텀 태그에 시험 매칭해 정밀도·충돌 샘플을 계산한다."""
+    compiled = compile_guess_rules([{"pattern": pattern, "primary": primary}], pack, "test")[0]
+    target_main = compiled.primary.partition("/")[0]
+    hits = exact = main_ok = 0
+    conflicts: List[Dict[str, str]] = []
+    seen: Set[str] = set()
+
+    def scan(k: str) -> None:
+        nonlocal hits, exact, main_ok
+        if k in seen or not compiled.regex.fullmatch(k):
+            return
+        info = pack.get(k)
+        if info is None or info.type not in (0, TYPE_CUSTOM) or not info.primary or info.primary == "etc":
+            return
+        seen.add(k)
+        hits += 1
+        if compiled.block:
+            if len(conflicts) < sample_limit:
+                conflicts.append({"key": info.key, "primary": info.primary})
+            return
+        if info.primary == compiled.primary:
+            exact += 1
+            main_ok += 1
+        elif info.main == target_main:
+            main_ok += 1
+            if len(conflicts) < sample_limit:
+                conflicts.append({"key": info.key, "primary": info.primary})
+        elif len(conflicts) < sample_limit:
+            conflicts.append({"key": info.key, "primary": info.primary})
+
+    for k in pack._overlay_infos:
+        scan(k)
+    for k in pack._rows:
+        scan(k)
+    return {"pattern": compiled.text, "primary": compiled.primary, "block": compiled.block,
+            "hits": hits, "exact": exact, "main": main_ok, "conflicts": conflicts}
 
 
 # ─── 크롭·시점·시선·포즈 덮어쓰기 ─────────────────────────────────

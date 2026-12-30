@@ -1,6 +1,6 @@
 {
   "format": "tagorg-pack-info",
-  "pack_version": "2026.10.01+c8e00451",
+  "pack_version": "2026.10.01+70aebac4",
   "source": {
     "file": "danbooru_2026-10-01_pt20-ia-dd.csv",
     "date": "2026-10-01",
@@ -80,14 +80,14 @@
   },
   "synced_from": {
     "repo": "TagOrganizer",
-    "commit": "cee40676768365698613ba8c73ad51864ac822dd",
+    "commit": "023abdeeaa4a9cd538f06963150792b02785f780",
     "dirty": false
   },
   "files": {
-    "bmk_tag_organizer_core.py": "b09470b7c013ac106f2db7fd76f29da7e4d771e134b11bf82168a94c7f3029df",
-    "tag_organizer_data/tagpack.json.gz": "826455e8b76d70594f72267a7deb00303998a3afcb87fd310e5acf56451ac41c",
-    "js/tag_organizer/editor.js": "d1e5c4c285948c5c5f371f2e2504da499aca1127cd1f38bfb6a56c81248935aa",
-    "js/tag_organizer/model.js": "d43cd8e659d2c2c16754769fa9e17f669d7b0bc18fd227a8d53886df906b8494",
+    "bmk_tag_organizer_core.py": "de87a617495c8197f4387fe84d093245fea0079f6b14af6d909055e2d57d4627",
+    "tag_organizer_data/tagpack.json.gz": "f50fe657ab2c18ee6e37dbb609aba3579db167527292f36874023418eab087ff",
+    "js/tag_organizer/editor.js": "efdfd832d5e878f2bc23cde42614ab655b29e12d9df2823569979d14006a2303",
+    "js/tag_organizer/model.js": "7725a91c17abb31caf3a81217a038359a8955d625c5b6879121290de0c05de5e",
     "js/tag_organizer/glyphs.js": "a3ecdf524e8930847e0bce33792525badda555f58366942687f7757ad1502ace",
     "js/tag_organizer/glyphs.json": "625003ca05cd7d85981a41ec05f70e843da5f09b34a29f31274e45f27b6ba6f4",
     "js/tag_organizer/stage.js": "99c801819d285ed75dee54d050af5be8ac32292e1eaedaedde4ba651faee7642",

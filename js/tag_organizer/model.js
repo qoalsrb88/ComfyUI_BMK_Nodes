@@ -478,6 +478,7 @@ export class Model {
 
 export function formatGuessRule(rule) {
   let text = `${rule.pattern ?? ""} => ${rule.primary ?? ""}`;
+  if (rule.primary === "!") return text;
   const regions = splitItems(rule.regions);   // 코어처럼 "a, b" 글도 받는다
   if (regions.length) text += ` | ${regions.join(" ")}`;
   if (rule.identity) text += " | identity";
@@ -493,12 +494,15 @@ export function parseGuessRules(text) {
     const at = line.indexOf("=>");
     if (at < 0) throw new Error(`${index + 1}번째 줄: '패턴 => 분류' 형식이 아닙니다: ${line}`);
     const parts = line.slice(at + 2).split("|").map((p) => p.trim());
-    const rule = { pattern: line.slice(0, at).trim(), primary: parts[0] };
-    for (const extra of parts.slice(1)) {
-      const words = extra.replace(/,/g, " ").split(/\s+/).filter(Boolean);
-      if (words.length === 1 && words[0] === "identity") rule.identity = true;
-      else if (words.length === 1 && words[0].startsWith("rating=")) rule.rating = words[0].slice("rating=".length);
-      else if (words.length) rule.regions = words;
+    const primary = parts[0];
+    const rule = { pattern: line.slice(0, at).trim(), primary };
+    if (primary !== "!") {
+      for (const extra of parts.slice(1)) {
+        const words = extra.replace(/,/g, " ").split(/\s+/).filter(Boolean);
+        if (words.length === 1 && words[0] === "identity") rule.identity = true;
+        else if (words.length === 1 && words[0].startsWith("rating=")) rule.rating = words[0].slice("rating=".length);
+        else if (words.length) rule.regions = words;
+      }
     }
     rules.push(rule);
   });

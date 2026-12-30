@@ -790,6 +790,7 @@ export class ArrangementEditor {
             }
             prev = t;
             const tok = el("span", "bmk-to-tok", t.out || t.text);
+            tok.dataset.ti = String(ti);
             tok.classList.toggle("rm", Boolean(t.removed));
             tok.classList.toggle("fl", Boolean(t.flagged) && !t.removed);
             tok.classList.toggle("gs", Boolean(t.guess));
@@ -803,8 +804,12 @@ export class ArrangementEditor {
             if (t.guess) tip.push(`추정: ${t.guess}`);
             if (t.injected) tip.push(`덮어씀: ${t.injected}`);
             if (t.warning) tip.push(`경고: ${warnText.get(t.warning) || t.warning}`);
-            if (t.kind === "unknown" && !t.guess) tip.push("팩에 없는 토큰");
+            if (t.kind === "unknown" && !t.guess) {
+              const sugg = this.host.suggestSimilar?.(t.text) ?? [];
+              tip.push(sugg.length ? `팩에 없는 토큰 · 혹시: ${sugg.map((s) => s.key).join(", ")}` : "팩에 없는 토큰");
+            }
             if (t.kind === "natural") tip.push("자연어 문장(입력 그대로)");
+            if (t.kind === "unknown") tip.push("우클릭: 추정 규칙·차단·등록");
             tok.title = tip.join("\n");
             grp.appendChild(tok);
           });
@@ -1241,6 +1246,26 @@ export class ArrangementEditor {
     e.preventDefault();
     e.stopPropagation();
     if (!this.model) return;
+    const tokEl = e.target.closest(".bmk-to-tok");
+    if (tokEl && tokEl.dataset.ti != null) {
+      const t = this.report?.tokens?.[Number(tokEl.dataset.ti)];
+      if (t) {
+        const items = [];
+        if (t.kind === "unknown") {
+          if (this.host.onQuickCustom) {
+            items.push({ label: "로컬 사전에 등록·교정…", action: () => this.host.onQuickCustom(t) });
+          }
+          items.push({ label: "추정 규칙 만들기…", action: () => this.suggestGuessFor(t) });
+          if (t.guess) {
+            items.push({ label: "이 토큰 추정 차단 (=> !)", action: () => this.blockGuessToken(t.text) });
+          }
+          items.push("-");
+        }
+        items.push({ label: "새 커스텀 청크에 넣기…", action: () => this.chunkDialog(null, [t.text]) });
+        showMenu(e.clientX, e.clientY, items);
+        return;
+      }
+    }
     const member = e.target.closest(".bmk-to-member");
     const chunk = e.target.closest(".bmk-to-chunk");
     const m = this.model;
@@ -1303,12 +1328,12 @@ export class ArrangementEditor {
   // ---- 대화상자 ----
 
   // cid 가 null 이면 새 커스텀 청크. 일반 청크는 이름·색만, 커스텀 청크는 태그·패턴도
-  chunkDialog(cid) {
+  chunkDialog(cid, initialTags = []) {
     if (!this.model || !this.tax) return;
     if (this.locked()) return this.showFlash("arrangement 입력이 연결돼 있습니다.");
     const m = this.model;
     const isNew = cid == null;
-    const spec = isNew ? { custom: true } : m.chunks.get(cid);
+    const spec = isNew ? { custom: true, tags: initialTags } : m.chunks.get(cid);
     const custom = isNew || m.isCustom(cid);
     const defLabel = isNew ? "" : this.tax.chunkLabel({ members: m.members(cid) });
     const own = COLOR.test(spec.color || "") ? spec.color : "";
@@ -1365,18 +1390,73 @@ export class ArrangementEditor {
     );
   }
 
-  guessDialog() {
+  suggestGuessFor(token) {
+    const norm = String(token.text || "").trim().toLowerCase().replace(/_/g, " ").replace(/\s+/g, " ");
+    const words = norm.split(" ").filter(Boolean);
+    const pat = words.length >= 2 ? `* ${words.at(-1)}` : norm;
+    const target = token.guess && token.primary && token.primary !== "unknown" ? token.primary : "clothes/detail";
+    const meta = this.host.guessMeta?.(token) || {};
+    const rule = { pattern: pat, primary: target };
+    if (meta.regions?.length) rule.regions = meta.regions;
+    if (meta.identity) rule.identity = true;
+    if (meta.rating || token.rating) rule.rating = meta.rating || token.rating;
+    this.guessDialog(formatGuessRule(rule));
+  }
+
+  blockGuessToken(text) {
+    if (!this.model || this.locked()) return;
+    const norm = String(text || "").trim().toLowerCase().replace(/_/g, " ").replace(/\s+/g, " ");
+    if (!norm) return;
+    this.edit((m) => {
+      const rest = m.guess.filter((r) => String(r.pattern || "").trim().toLowerCase().replace(/_/g, " ") !== norm);
+      m.guess = [{ pattern: norm, primary: "!" }, ...rest];
+    });
+    this.showFlash(`추정 차단 규칙 추가: ${norm} => !`);
+  }
+
+  guessDialog(initialLine = "") {
     if (!this.model) return;
     if (this.locked()) return this.showFlash("arrangement 입력이 연결돼 있습니다.");
     const defaults = this.host.guessDefaults?.() ?? [];
+    const linesList = this.model.guess.map(formatGuessRule);
+    if (initialLine) linesList.push(initialLine);
     openDialog(
       "추정 규칙",
       (panel) => {
-        const area = field(panel, "내 패턴 — 팩의 기본 패턴보다 먼저 봅니다",
-          textArea(this.model.guess.map(formatGuessRule).join("\n"),
-            "holding * => action/holding\n* gauntlets => clothes/handwear | hands\n* crown => clothes/headwear | head | rating=g", 7));
+        const area = field(panel, "이 배열의 패턴 — 팩의 기본 패턴보다 먼저 봅니다 (차단은 '패턴 => !')",
+          textArea(linesList.join("\n"),
+            "holding * => action/holding\n* gauntlets => clothes/handwear | hands\n* relief => !", 7));
+        if (this.host.evaluateGuess) {
+          const testRow = el("div", "bmk-to-inline");
+          const btn = el("button", "bmk-to-btn", "패턴 영향도 시험");
+          btn.type = "button";
+          const out = el("div", "bmk-to-note");
+          out.style.whiteSpace = "pre-wrap";
+          btn.addEventListener("click", () => {
+            try {
+              const rules = parseGuessRules(area.value);
+              if (!rules.length) {
+                out.textContent = "시험할 패턴이 없습니다.";
+                return;
+              }
+              const summary = rules.slice(0, 8).map((r) => {
+                const ev = this.host.evaluateGuess(r.pattern, r.primary);
+                if (ev.block) return `• ${ev.pattern} => ! (기존 태그 ${ev.hits}개 매칭)`;
+                if (!ev.hits) return `• ${ev.pattern} => ${ev.primary}: 기존 팩 충돌 없음`;
+                const pct = Math.round((ev.exact / ev.hits) * 100);
+                const cf = ev.conflicts.slice(0, 2).map((c) => `${c.key}(${c.primary})`).join(", ");
+                return `• ${ev.pattern} => ${ev.primary}: 기존 ${ev.hits}개 중 정확 ${pct}%${cf ? ` · 충돌: ${cf}` : ""}`;
+              });
+              out.textContent = summary.join("\n");
+            } catch (e) {
+              out.textContent = `오류: ${e.message}`;
+            }
+          });
+          testRow.append(btn);
+          panel.append(testRow, out);
+        }
         if (defaults.length) {
-          const shown = field(panel, "기본 패턴 — 맞는 것이 없으면 끝말(뒤쪽 단어가 팩의 태그인지)을 봅니다",
+          const shown = field(panel, "기본 패턴 — 맞는 것이 없으면 끝말(정식 태그·단복수)과 장문 핵심 명사를 봅니다",
             textArea(defaults.map(formatGuessRule).join("\n"), "", 5));
           shown.readOnly = true;
         }
