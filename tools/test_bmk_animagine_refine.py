@@ -4,7 +4,8 @@ r"""bmk_animagine_refine 자체 테스트(모델 없이 CPU 로 몇 초).
 실행 (ComfyUI-Easy-Install 루트에서):
     python_embeded\python.exe -X utf8 -W ignore ComfyUI\custom_nodes\ComfyUI_BMK_Nodes\tools\test_bmk_animagine_refine.py
 
-부위 프롬프트 파서, 타일 기하·가중치, 부위→타일 배정, 얼굴 크롭, 색 유지, 배경 복원을 검사한다.
+부위 프롬프트 파서, 타일 기하·가중치, 부위→타일 배정, 얼굴 크롭, 색 유지, 배경 복원, 위젯 순서,
+눈만 다시 뽑기(전신·얼굴 결과 재사용)를 검사한다.
 """
 from __future__ import annotations
 
@@ -127,6 +128,105 @@ check(abs(float(r[0, 128, 89, 0]) - 0.1) < 1e-3, "새로 뻗은 어두운 획은
 check(abs(float(r[0, 128, 128, 0]) - 0.3) < 1e-3, "인물 안쪽은 그대로")
 dark = torch.full((1, 64, 64, 3), 0.3)
 check(torch.equal(mod.restore_background(dark * 0.9, dark, 8), dark * 0.9), "흰 배경이 아니면 그대로")
+
+# ── 위젯 순서: 저장된 워크플로우가 위치로 값을 읽으므로 새 위젯은 맨 뒤에만 붙인다 ──
+types = mod.BMKAnimagineRefine.INPUT_TYPES()
+check(list(types["required"]) == [
+    "pipe", "image", "style_prompt", "character_prompt", "part_prompts", "negative", "preset", "scale", "face_pass", "seed",
+    "body_denoise", "body_tile_cn", "body_line_cn", "cn_end", "face_denoise", "face_tile_cn", "face_line_cn", "color_keep",
+    "steps", "cfg", "sampler", "scheduler", "tile_size", "tile_overlap", "face_size", "face_crop", "face_source",
+    "part_detector", "part_threshold", "auto_tag", "tag_threshold", "tag_exclude", "keep_background", "canny_low", "canny_high",
+], "필수 입력의 이름과 순서")
+check(list(types["optional"]) == ["upscale_model", "face_mask", "eye_redraw", "eye_seed", "eye_negative"], "선택 입력의 이름과 순서")
+check(types["optional"]["eye_redraw"][1]["default"] is False, "눈 다시 뽑기는 기본으로 꺼짐")
+check(types["optional"]["eye_seed"][1]["control_after_generate"] not in (True, "control_after_generate"),
+      "눈 시드의 제어 위젯 이름이 seed 의 것과 다름")
+
+# ── 눈만 다시 뽑기 ── 모델 대신 시드로 정해지는 단색을 그리는 가짜로 바꿔 흐름만 본다
+calls = []
+
+
+def fake_redraw(pipe, image, tiles, prompts, negative, s, denoise, tile_cn, line_cn, seed):
+    calls.append({"seed": seed, "negative": negative, "text": prompts[0], "size": image.shape[1]})
+    return (image * 0.5 + (seed % 97) / 97 * 0.5).clamp(0, 1)
+
+
+def fake_detect(ckpt, image, parts, threshold=0.5):
+    H, W = image.shape[1:3]
+    found = {}
+    for q in parts:
+        m = torch.zeros(H, W, dtype=torch.bool)
+        if q["name"] == "face":
+            m[H // 4:H // 4 + 160, W // 2 - 80:W // 2 + 80] = True
+        elif q["name"] == "eye" and has_eyes:
+            m[int(H * 0.5):int(H * 0.55), int(W * 0.35):int(W * 0.45)] = True
+        found[q["name"]] = m
+    return found
+
+
+mod.redraw, mod.detect_parts, has_eyes = fake_redraw, fake_detect, True
+base = {k: v[1].get("default", v[0][0] if isinstance(v[0], list) else None)
+        for k, v in types["required"].items() if k not in ("pipe", "image")}
+base.update(auto_tag="None", negative="bad", seed=10, face_size=768, keep_background=False)
+pipe, photo = mod._Pipe(label="가짜"), torch.rand(1, 768, 512, 3)
+node = mod.BMKAnimagineRefine()
+first = node.run(pipe, photo, **base)
+check([c["seed"] for c in calls] == [10, 11], "꺼져 있으면 전신과 얼굴만 그림")
+calls.clear()
+eye = node.run(pipe, photo, eye_redraw=True, eye_seed=50, eye_negative="red pupils", **base)
+check([c["seed"] for c in calls] == [51], "켜면 전신·얼굴은 다시 그리지 않고 눈만 그림")
+check(calls[0]["negative"] == "bad, red pupils" and "face focus" in calls[0]["text"], "눈 전용 부정 프롬프트")
+moved = (eye[0] != first[0]).any(-1)[0]
+ys, xs = torch.where(moved)
+fx, fy, fs = mod.face_boxes(fake_detect("", photo, [{"name": "face"}])["face"], base["face_crop"], 512, 768)[0]
+check(bool(moved.any()) and int(ys.min()) > fy + 0.4 * fs and int(ys.max()) < fy + 0.65 * fs
+      and int(xs.min()) > fx + 0.25 * fs and int(xs.max()) < fx + 0.55 * fs, "눈 자리만 바뀜")
+check(float((eye[0] - first[0]).abs().max()) > 0.05, "눈은 실제로 바뀜")
+check(eye[0].shape == first[0].shape and eye[1].shape == first[1].shape and eye[2].shape == first[2].shape, "출력 크기는 같음")
+check(not torch.equal(eye[1], first[1]) and not torch.equal(eye[2], first[2]), "faces 와 tile_map 에도 반영")
+calls.clear()
+again = node.run(pipe, photo, eye_redraw=True, eye_seed=60, **base)
+back = node.run(pipe, photo, eye_redraw=False, eye_seed=60, **base)
+check([c["seed"] for c in calls] == [61], "시드만 바꾸면 눈만 다시, 끄면 아무것도 그리지 않음")
+check(torch.equal(back[0], first[0]) and torch.equal(back[1], first[1]) and torch.equal(back[2], first[2]), "끄면 처음 그림으로 돌아옴")
+same = node.run(pipe, photo, eye_redraw=True, eye_seed=10, **base)
+check(float((same[0] - first[0]).abs().max()) < 0.02, "eye_seed 가 seed 와 같으면 지금 얼굴과 같은 눈")
+
+for name, args in {
+    "그림": (pipe, photo * 0.9, {}), "seed": (pipe, photo, {"seed": 11}), "부위 프롬프트": (pipe, photo, {"part_prompts": "[face] smile"}),
+    "모델": (mod._Pipe(label="가짜"), photo, {}), "얼굴 마스크": (pipe, photo, {"face_mask": torch.ones(1, 768, 512)}),
+}.items():
+    node.run(pipe, photo, **base)
+    calls.clear()
+    node.run(args[0], args[1], eye_redraw=True, eye_seed=50, **{**base, **args[2]})
+    check(len(calls) == 3, f"{name} 이(가) 바뀌면 전신부터 다시 그림")
+
+calls.clear()
+two = torch.cat([photo, photo * 0.8])
+node.run(pipe, two, **base)
+check(len(calls) == 4 and len(node._drawn) == 2, "배치 두 장")
+calls.clear()
+node.run(pipe, two, eye_redraw=True, eye_seed=50, **base)
+check(len(calls) == 2, "배치도 장마다 눈만 다시")
+node.run(pipe, photo, **base)
+check(len(node._drawn) == 1, "줄어든 배치의 결과는 버림")
+
+has_eyes = False
+calls.clear()
+none = node.run(pipe, photo, eye_redraw=True, eye_seed=50, **base)
+check(not calls and torch.equal(none[0], first[0]) and "눈을 찾지 못해" in none[3], "눈이 없으면 그대로 두고 알림")
+off = node.run(pipe, photo, eye_redraw=True, eye_seed=50, **{**base, "face_pass": False})
+check("얼굴 패스 결과가 없어" in off[3], "face_pass 가 꺼져 있으면 알림")
+
+has_eyes = True
+solo = {**base, "preset": "얼굴만"}
+first = node.run(pipe, photo[:, :767, :511], **solo)  # 캔버스(64 배수)와 크기가 다른 입력
+eye = node.run(pipe, photo[:, :767, :511], eye_redraw=True, eye_seed=50, **solo)
+moved = (eye[0] != first[0]).any(-1)[0]
+check(bool(moved.any()) and float(moved.float().mean()) < 0.05, "'얼굴만' 에서도 눈 자리만 바뀜")
+
+w = mod.soften_eyes(torch.nn.functional.pad(torch.ones(100, 200, dtype=torch.bool), (400, 400, 450, 450)))
+check(w.shape == (1, 1000, 1000, 1) and float(w[0, 500, 500, 0]) > 0.99 and float(w[0, 400, 500, 0]) == 0, "눈 마스크는 조금만 넓힘")
 
 print(f"통과 {PASSES} / 실패 {len(FAILS)}")
 sys.exit(bool(FAILS))

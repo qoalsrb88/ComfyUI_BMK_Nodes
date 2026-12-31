@@ -20,6 +20,9 @@ Anima 용 타일 i2i 는 "타일 분할 → 타일 태깅 → [LAB] 프롬프트
    쓰므로 화풍은 남고, 은색 장식이 금색으로 바뀌거나 초록 구슬이 청동색이 되는 디자인 변화만 되돌아온다.
    얼굴 피부·눈은 절반만 맞춰 Animagine 특유의 혈색과 눈빛을 살린다.
 4. 배경 정리: 흰 배경에서 인물과 떨어진 곳과, 윤곽 바깥에 옅게 번진 자국을 원본 배경으로 되돌린다.
+5. 눈만 다시 뽑기(eye_redraw): 완성한 그림에서 눈만 다른 시드(eye_seed)로 바꾼다. 얼굴 패스를 eye_seed 로 한 번 더
+   돌리고 SAM3 가 찾은 눈 자리만 가져온다. 전신·얼굴 결과는 노드가 들고 있다가 다시 쓰므로, 눈 관련 값만
+   바꿔 실행하면 얼굴 패스 한 번만큼만 걸린다. eye_seed 가 seed 와 같으면 지금 얼굴과 같은 눈이 나온다.
 
 부위별 프롬프트(part_prompts)
 -----------------------------
@@ -49,10 +52,12 @@ preset
 from __future__ import annotations
 
 import csv
+import hashlib
 import logging
 import math
 import os
 import re
+import weakref
 
 import cv2
 import numpy as np
@@ -89,6 +94,9 @@ _PRESETS = {
                   face_denoise=0.50, face_tile_cn=0.45, face_line_cn=0.60),
 }
 _STRENGTH_KEYS = tuple(_PRESETS["균형"])
+
+# 눈 감지. 얼굴 크롭 안에서만 찾으므로 화면 전체에서 찾을 때보다 문턱을 낮춰도 다른 곳이 잡히지 않는다.
+_EYE_QUERY, _EYE_THRESHOLD = "eye:4", 0.4
 
 _DEFAULT_STYLE = (
     "dcjamm3rdhighres, newest, highres, masterpiece, best quality, very aesthetic, absurdres, very awa, amazing quality, year 2024,\n"
@@ -462,6 +470,14 @@ def face_blend_mask(size, feather=0.16):
     return t * t * (3 - 2 * t)
 
 
+def soften_eyes(mask):
+    """눈 마스크(bool [size,size], 얼굴 크롭 기준) → 조금 넓혀 가장자리를 흐린 가중치 [1,size,size,1]."""
+    size = mask.shape[0]
+    r = max(1, round(size * 0.006))
+    wide = cv2.dilate(mask.numpy().astype(np.uint8), np.ones((2 * r + 1, 2 * r + 1), np.uint8))
+    return _gaussian(torch.from_numpy(wide)[None, None].float(), max(1.0, size * 0.0036)).clamp(0, 1)[0, ..., None]
+
+
 def keep_outside(out, image, boxes, W, H):
     """얼굴 크롭(boxes, W×H 좌표) 바깥을 image 픽셀 그대로 되돌린다. out 과 image 는 같은 크기."""
     m = torch.zeros(H, W)
@@ -556,8 +572,17 @@ class BMKAnimagineLoader:
 # ──────────────────────────────────────────────────────────────
 # 노드: Refine
 # ──────────────────────────────────────────────────────────────
+def _digest(tensor):
+    if tensor is None:
+        return None
+    return tuple(tensor.shape), hashlib.blake2b(tensor.contiguous().cpu().numpy(), digest_size=16).digest()
+
+
 class BMKAnimagineRefine:
     """전신 타일 i2i → 얼굴 i2i → 합성을 한 노드에서 처리한다."""
+
+    def __init__(self):
+        self._drawn = {}  # 배치 번호 → 마지막으로 그린 전신·얼굴 결과. 노드가 캔버스에서 사라지면 함께 사라진다.
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -610,6 +635,11 @@ class BMKAnimagineRefine:
             "optional": {
                 "upscale_model": ("UPSCALE_MODEL", {"tooltip": "scale > 1 일 때 먼저 적용할 업스케일 모델(선택). 없으면 lanczos."}),
                 "face_mask": ("MASK", {"tooltip": "얼굴 위치를 직접 줄 때 연결합니다(자동 감지 대신)."}),
+                # 예전 워크플로우와 API 프롬프트가 그대로 돌도록 선택 입력으로, 맨 뒤에 둔다.
+                "eye_redraw": ("BOOLEAN", {"default": False, "tooltip": "완성한 그림에서 눈만 다시 그립니다. 다른 값이 그대로면 전신·얼굴은 지난 결과를 다시 씁니다. seed 는 fixed 로 두세요."}),
+                # 문자열은 제어 위젯의 이름이 된다. True 로 두면 seed 의 것과 이름이 같아 저장값이 섞인다.
+                "eye_seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff, "control_after_generate": "eye_seed_control", "tooltip": "눈을 다시 그릴 시드. seed 와 같은 숫자면 지금 얼굴과 같은 눈이 나옵니다. eye_redraw 가 켜져 있을 때만 쓰입니다."}),
+                "eye_negative": ("STRING", {"multiline": True, "default": "", "placeholder": "눈에만 더할 부정 프롬프트 (예: red pupils, red eyes)", "tooltip": "눈을 다시 그릴 때만 negative 뒤에 붙습니다."}),
             },
         }
 
@@ -622,17 +652,42 @@ class BMKAnimagineRefine:
                    "부위별 프롬프트, 타일·라인 컨트롤넷, 업스케일을 한 번에 처리합니다.")
     SEARCH_ALIASES = ["animagine", "tiled i2i", "upscale", "face detailer", "multidiffusion", "화풍 변환", "타일 업스케일", "얼굴 보정", "부위별 프롬프트"]
 
-    def run(self, pipe, image, upscale_model=None, face_mask=None, **kw):
-        outs = [self._run_one(pipe, image[i:i + 1, ..., :3], upscale_model,
-                              None if face_mask is None else face_mask[min(i, face_mask.shape[0] - 1)], kw)
-                for i in range(image.shape[0])]
+    def run(self, pipe, image, upscale_model=None, face_mask=None, eye_redraw=False, eye_seed=0, eye_negative="", **kw):
+        outs = []
+        for i in range(image.shape[0]):
+            one = image[i:i + 1, ..., :3]
+            mask = None if face_mask is None else face_mask[min(i, face_mask.shape[0] - 1)]
+            drawn, reused = self._draw_or_reuse(i, pipe, one, upscale_model, mask, kw)
+            out, tile_map, info = drawn["out"], drawn["tile_map"], list(drawn["info"])
+            if reused:
+                info.append("전신·얼굴은 지난 결과를 다시 씀")
+            if eye_redraw:
+                out, tile_map, lines = self._redraw_eyes(pipe, drawn, eye_seed, eye_negative)
+                info += lines
+            outs.append((self._fit(out, one, drawn), self._compare(out, drawn), tile_map, "\n".join(info)))
+        self._drawn = {i: d for i, d in self._drawn.items() if i < len(outs)}
         faces = [o[1] for o in outs if o[1] is not None]
         width = max((f.shape[2] for f in faces), default=64)
         faces = [_resize(f, width, round(f.shape[1] * width / f.shape[2])) for f in faces]
         return (torch.cat([o[0] for o in outs]), torch.cat(faces) if faces else torch.zeros(1, 64, 64, 3),
                 torch.cat([o[2] for o in outs]), "\n\n".join(o[3] for o in outs))
 
-    def _run_one(self, pipe, image, upscale_model, face_mask, s):
+    def _draw_or_reuse(self, i, pipe, image, upscale_model, face_mask, s):
+        """(전신·얼굴 결과, 다시 썼는지). 눈 관련 값만 바뀌었으면 지난번에 그린 것을 돌려준다."""
+        key = (_digest(image), _digest(face_mask), s)
+        old = self._drawn.get(i)
+        if old and old["key"] == key and old["pipe"]() is pipe and old["upscale_model"]() is upscale_model:
+            return old, True
+        self._drawn.pop(i, None)
+        new = self._draw(pipe, image, upscale_model, face_mask, s)
+        # 모델은 약한 참조로만 기억한다. 로더 설정을 바꿨을 때 예전 모델이 메모리에 남지 않게.
+        new.update(key=key, pipe=weakref.ref(pipe),
+                   upscale_model=(lambda: None) if upscale_model is None else weakref.ref(upscale_model))
+        self._drawn[i] = new
+        return new, False
+
+    def _draw(self, pipe, image, upscale_model, face_mask, s):
+        """전신 → 얼굴 → 색·배경 정리. 눈만 다시 그릴 때 쓸 얼굴별 재료도 함께 담는다."""
         strengths = {k: s[k] for k in _STRENGTH_KEYS} if s["preset"] == _CUSTOM else _PRESETS[s["preset"]]
         s = {**s, **strengths}
 
@@ -685,6 +740,7 @@ class BMKAnimagineRefine:
         face = masks.get(face_part["name"] if face_part else "face")
         found = face_boxes(face, s["face_crop"], W, H) if s["face_pass"] else []
         base = src if s["face_source"] == "원본" else body
+        faces = []
         for i, (x, y, size) in enumerate(found):
             n = s["face_size"]
             crop = _resize(base[:, y:y + size, x:x + size], n, n)
@@ -695,21 +751,65 @@ class BMKAnimagineRefine:
             out = out.clone()
             out[:, y:y + size, x:x + size] = out[:, y:y + size, x:x + size] * (1 - m) + _resize(drawn, size, size) * m
             info.append(f"[얼굴 {i + 1}] 위치 ({x}, {y}) 크기 {size}px → {n}px")
+            faces.append({"at": (slice(None), slice(y, y + size), slice(x, x + size)), "crop": crop, "text": text})
         if s["face_pass"] and not found:
             info.append("얼굴을 찾지 못해 얼굴 패스를 건너뜀")
             logger.warning("%s 얼굴을 찾지 못해 얼굴 패스를 건너뜁니다.", _TAG)
 
-        out = keep_color(out, src, s["color_keep"], sigma=max(2.0, W / 800), face=face)
+        sigma = max(2.0, W / 800)
+        for f in faces:
+            f.update(src=src[f["at"]].clone(), raw=out[f["at"]].clone(), face=face[f["at"][1:]].clone())
+        out = keep_color(out, src, s["color_keep"], sigma=sigma, face=face)
         if s["keep_background"]:
             out = restore_background(out, src, margin=max(24, W // 64))
-        compare = [_resize(torch.cat([a[:, y:y + z, x:x + z] for a in (src, out)], dim=2), 2 * s["face_size"], s["face_size"])
-                   for x, y, z in found]
+        return {"out": out, "faces": faces, "found": found, "sigma": sigma, "s": s, "info": info, "size": (out_w, out_h),
+                "body_kept": body is src, "tile_map": self._tile_map(src, boxes, prompts, masks, found)}
 
-        final = _resize(out, out_w, out_h)
-        if body is src and final.shape == image.shape:  # 전신을 그리지 않았으면 크기 맞춤으로 생긴 흐림도 남기지 않는다
-            final = keep_outside(final, image.cpu(), found, W, H)
-        return (final, torch.cat(compare, dim=1) if compare else None,
-                self._tile_map(src, boxes, prompts, masks, found), "\n".join(info))
+    @staticmethod
+    def _redraw_eyes(pipe, drawn, seed, negative):
+        """얼굴 패스를 seed 로 한 번 더 돌려 눈 자리만 바꾼다 → (그림, 눈을 표시한 tile_map, info 줄)."""
+        s, out, tile_map, info = drawn["s"], drawn["out"].clone(), drawn["tile_map"].clone(), []
+        k = tile_map.shape[2] / out.shape[2]
+        if not drawn["faces"]:
+            info.append("얼굴 패스 결과가 없어 눈을 다시 그리지 않음 (face_pass, part_detector 확인)")
+            logger.warning("%s 얼굴 패스 결과가 없어 눈을 다시 그리지 않습니다.", _TAG)
+        for i, f in enumerate(drawn["faces"]):
+            eyes = detect_parts(s["part_detector"], f["src"], [{"name": "eye", "queries": [_EYE_QUERY]}], _EYE_THRESHOLD).get("eye")
+            if eyes is None or not eyes.any():
+                info.append(f"[눈 {i + 1}] 눈을 찾지 못해 그대로 둠")
+                logger.warning("%s 얼굴 %d 에서 눈을 찾지 못해 그대로 둡니다.", _TAG, i + 1)
+                continue
+            n, size = f["crop"].shape[1], f["src"].shape[1]
+            new = redraw(pipe, f["crop"], make_tiles(n, n, n, 0), [f["text"]], _join(s["negative"], negative), s,
+                         s["face_denoise"], s["face_tile_cn"], s["face_line_cn"], seed + 1 + i)
+            m = face_blend_mask(size)[None, ..., None]
+            new = f["raw"] * (1 - m) + _resize(new, size, size) * m
+            new = keep_color(new, f["src"], s["color_keep"], sigma=drawn["sigma"], face=f["face"])
+            w = soften_eyes(eyes)
+            out[f["at"]] = out[f["at"]] * (1 - w) + new * w
+            info.append(f"[눈 {i + 1}] seed {seed} 로 다시 그림 (얼굴 크롭의 {100 * eyes.float().mean():.1f}%)")
+
+            y, x = f["at"][1].start, f["at"][2].start
+            small = _resize(w.expand(-1, -1, -1, 3), max(1, round(size * k)), max(1, round(size * k)), "bilinear")
+            spot = tile_map[:, round(y * k):, round(x * k):][:, :small.shape[1], :small.shape[2]]
+            small = small[:, :spot.shape[1], :spot.shape[2]]
+            spot.copy_(spot * (1 - small) + torch.tensor([1.0, 0.0, 1.0]) * small)
+        return out, tile_map, info
+
+    @staticmethod
+    def _compare(out, drawn):
+        """얼굴마다 원본 | 결과. 얼굴이 없으면 None."""
+        n = drawn["s"]["face_size"]
+        rows = [_resize(torch.cat([f["src"], out[f["at"]]], dim=2), 2 * n, n) for f in drawn["faces"]]
+        return torch.cat(rows, dim=1) if rows else None
+
+    @staticmethod
+    def _fit(out, image, drawn):
+        """캔버스 → 출력 크기."""
+        final = _resize(out, *drawn["size"])
+        if drawn["body_kept"] and final.shape == image.shape:  # 전신을 그리지 않았으면 크기 맞춤으로 생긴 흐림도 남기지 않는다
+            final = keep_outside(final, image.cpu(), drawn["found"], out.shape[2], out.shape[1])
+        return final
 
     @staticmethod
     def _tile_map(src, boxes, prompts, masks, faces, width=1024):
