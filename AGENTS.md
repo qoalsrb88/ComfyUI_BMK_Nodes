@@ -8,7 +8,7 @@
 - **비대화 압축:** `AGENTS.md`(> 200줄) · `STATE.md`(> 100줄) · `docs/decisions.md`(> 100줄)를 넘으면 구버전·완료 항목을 `docs/archive/`로 `git mv`한다.
 - **개요 & 스택:** ComfyUI용 개인 커스텀 노드 팩(Python 3 + vanilla JS/CSS 프론트엔드, `ComfyUI-Impact-Pack` 선택 의존·`try/except` 격리).
 - **저장소 지도:**
-  - `__init__.py`: 통합 로더(`_NODE_MODULES` 34개 모듈) 및 패키지 규약 v2 정본.
+  - `__init__.py`: 통합 로더(`_NODE_MODULES` 35개 모듈) 및 패키지 규약 v2 정본.
   - `bmk_*.py`: 기능별 노드 모듈 및 Design Patch 보조 모듈(`bmk_design_patch_*.py`).
   - `js/`: ComfyUI 프론트엔드 확장(`js/tag_organizer/`는 외부 `TagOrganizer` 동기화본).
   - `web_design_patch/`: Design Patch Review Board · UX v2 정적 웹 UI.

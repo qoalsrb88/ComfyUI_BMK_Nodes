@@ -82,6 +82,7 @@ _NODE_MODULES = (
     "bmk_nai_autosave",
     "bmk_nai_resolution",
     "bmk_nai_to_anima",
+    "bmk_noise_gpu_match",
     "bmk_openai_input_files",
     "bmk_persistent_bridge",
     "bmk_pid_tiled_upscale",

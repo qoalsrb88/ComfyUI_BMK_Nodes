@@ -1,9 +1,10 @@
 # 현재 작업 상태 (Working Memory — 덮어쓰기 전용, ≤ 100줄)
 
-- **갱신:** 2026-12-31 · **브랜치/커밋:** `main` (`6d55216` 다음의 눈만 다시 뽑기 추가 커밋)
+- **갱신:** 2027-01-01 · **브랜치/커밋:** `main` (`b2dd135` 다음의 `BMK Noise GPU Match` 추가 커밋)
 - **현재 단계:** 운영·유지보수 중인 ComfyUI 커스텀 노드 팩 (과거 worktree·브랜치 정리 완료)
 
 ## 방금 끝난 일
+- `BMK Noise GPU Match` 추가(`bmk_noise_gpu_match.py`): er_sde·euler_ancestral 등이 단계마다 넣는 노이즈를 고른 GPU(SM 개수)의 것과 같게 맞춘다. RTX 4090 실제 난수와 비트까지 같음, 8189 GPU 에서 같은 GPU 를 고르면 원래 그림과 픽셀까지 같음. 테스트 `tools/test_bmk_noise_gpu_match.py`. 실사용 서버에는 다시 켜야 나타난다.
 - `BMK Animagine Loader` · `BMK Animagine Refine` 추가(`bmk_animagine_refine.py`, `js/bmk_animagine_refine.js`): Animagine-XL 3.1 전신 타일 i2i + 얼굴 별도 패스 + 부위별 프롬프트 + 색 유지. 8189 GPU 에서 실제 이미지로 확인, 단위 테스트 통과. 사용법과 실측은 `guide/bmk_animagine_refine_guide.md`.
 - 위 두 노드를 8188(전체 커스텀 노드 환경)에서 실사용 검증: 충실·균형·자유·얼굴만 정상, 충실 1.5배 결과는 8189 전체 노드 환경과 픽셀까지 같음. 화면 표시 문제 2건 수정(접은 위젯의 입력 점이 노드 밖에 찍힘, 화면 모드를 바꾸면 숨김 상태가 남음). 가이드에 1.5배 실측·Nodes 2.0 안내 추가.
 - `BMK Animagine Refine` 에 눈만 다시 뽑기 추가(`eye_redraw`, `eye_seed`, `eye_negative` — 맨 뒤 선택 입력). 전신·얼굴 결과를 노드 인스턴스가 들고 있다가 눈 관련 값만 바뀌면 다시 쓴다. 8189 GPU 확인: 꺼 두면 이전 결과와 픽셀까지 같고, 켜면 눈 둘레만 바뀌며 1.5배에서 약 20초. 실사용 서버에는 다시 켜야 반영된다.
