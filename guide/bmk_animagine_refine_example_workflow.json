@@ -1,0 +1,885 @@
+{
+  "id": "c097315f-1df4-4583-94fe-809ce031e44c",
+  "revision": 0,
+  "last_node_id": 7,
+  "last_link_id": 6,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadImage",
+      "pos": [
+        0,
+        0
+      ],
+      "size": [
+        340,
+        420
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "inputs": [
+        {
+          "localized_name": "이미지",
+          "name": "image",
+          "type": "COMBO",
+          "widget": {
+            "name": "image"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "이미지",
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            2
+          ]
+        },
+        {
+          "localized_name": "마스크",
+          "name": "MASK",
+          "type": "MASK",
+          "links": null
+        }
+      ],
+      "title": "① 원본(1차 그림)",
+      "widgets_values": [
+        "example.png",
+        "image"
+      ],
+      "widgets_values_named": {
+        "image": "example.png",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 2,
+      "type": "BMKAnimagineLoader",
+      "pos": [
+        0,
+        480
+      ],
+      "size": [
+        380,
+        300
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "BMKAnimagineLoader"
+      },
+      "inputs": [
+        {
+          "localized_name": "ckpt_name",
+          "name": "ckpt_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "ckpt_name"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "lora_1",
+          "name": "lora_1",
+          "type": "COMBO",
+          "widget": {
+            "name": "lora_1"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "strength_1",
+          "name": "strength_1",
+          "type": "FLOAT",
+          "widget": {
+            "name": "strength_1"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "lora_2",
+          "name": "lora_2",
+          "type": "COMBO",
+          "widget": {
+            "name": "lora_2"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "strength_2",
+          "name": "strength_2",
+          "type": "FLOAT",
+          "widget": {
+            "name": "strength_2"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "lora_3",
+          "name": "lora_3",
+          "type": "COMBO",
+          "widget": {
+            "name": "lora_3"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "strength_3",
+          "name": "strength_3",
+          "type": "FLOAT",
+          "widget": {
+            "name": "strength_3"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "cn_tile",
+          "name": "cn_tile",
+          "type": "COMBO",
+          "widget": {
+            "name": "cn_tile"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "cn_line",
+          "name": "cn_line",
+          "type": "COMBO",
+          "widget": {
+            "name": "cn_line"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "model",
+          "name": "model",
+          "shape": 7,
+          "type": "MODEL",
+          "link": null
+        },
+        {
+          "localized_name": "clip",
+          "name": "clip",
+          "shape": 7,
+          "type": "CLIP",
+          "link": null
+        },
+        {
+          "localized_name": "vae",
+          "name": "vae",
+          "shape": 7,
+          "type": "VAE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "pipe",
+          "name": "pipe",
+          "type": "BMK_ANIMAGINE_PIPE",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "title": "② 모델·LoRA·컨트롤넷",
+      "widgets_values": [
+        "animagine-xl-3.1.safetensors",
+        "Animagine\\dcjamm3rdhighres.safetensors",
+        0.8,
+        "Animagine\\xl_color_temp.safetensors",
+        0.5,
+        "None",
+        0.8,
+        "illustriousXL_tile_controlnet.safetensors",
+        "controlnetxlCNXL_diffCannyFull.safetensors"
+      ],
+      "widgets_values_named": {
+        "ckpt_name": "animagine-xl-3.1.safetensors",
+        "lora_1": "Animagine\\dcjamm3rdhighres.safetensors",
+        "strength_1": 0.8,
+        "lora_2": "Animagine\\xl_color_temp.safetensors",
+        "strength_2": 0.5,
+        "lora_3": "None",
+        "strength_3": 0.8,
+        "cn_tile": "illustriousXL_tile_controlnet.safetensors",
+        "cn_line": "controlnetxlCNXL_diffCannyFull.safetensors"
+      }
+    },
+    {
+      "id": 3,
+      "type": "BMKAnimagineRefine",
+      "pos": [
+        430,
+        0
+      ],
+      "size": [
+        480,
+        760
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "properties": {
+        "bmk_show_advanced": false,
+        "Node name for S&R": "BMKAnimagineRefine"
+      },
+      "inputs": [
+        {
+          "localized_name": "pipe",
+          "name": "pipe",
+          "type": "BMK_ANIMAGINE_PIPE",
+          "link": 1
+        },
+        {
+          "localized_name": "image",
+          "name": "image",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "localized_name": "style_prompt",
+          "name": "style_prompt",
+          "type": "STRING",
+          "widget": {
+            "name": "style_prompt"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "character_prompt",
+          "name": "character_prompt",
+          "type": "STRING",
+          "widget": {
+            "name": "character_prompt"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "part_prompts",
+          "name": "part_prompts",
+          "type": "STRING",
+          "widget": {
+            "name": "part_prompts"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "negative",
+          "name": "negative",
+          "type": "STRING",
+          "widget": {
+            "name": "negative"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "preset",
+          "name": "preset",
+          "type": "COMBO",
+          "widget": {
+            "name": "preset"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "scale",
+          "name": "scale",
+          "type": "FLOAT",
+          "widget": {
+            "name": "scale"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "face_pass",
+          "name": "face_pass",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "face_pass"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "seed",
+          "name": "seed",
+          "type": "INT",
+          "widget": {
+            "name": "seed"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "body_denoise",
+          "name": "body_denoise",
+          "type": "FLOAT",
+          "widget": {
+            "name": "body_denoise"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "body_tile_cn",
+          "name": "body_tile_cn",
+          "type": "FLOAT",
+          "widget": {
+            "name": "body_tile_cn"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "body_line_cn",
+          "name": "body_line_cn",
+          "type": "FLOAT",
+          "widget": {
+            "name": "body_line_cn"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "cn_end",
+          "name": "cn_end",
+          "type": "FLOAT",
+          "widget": {
+            "name": "cn_end"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "face_denoise",
+          "name": "face_denoise",
+          "type": "FLOAT",
+          "widget": {
+            "name": "face_denoise"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "face_tile_cn",
+          "name": "face_tile_cn",
+          "type": "FLOAT",
+          "widget": {
+            "name": "face_tile_cn"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "face_line_cn",
+          "name": "face_line_cn",
+          "type": "FLOAT",
+          "widget": {
+            "name": "face_line_cn"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "color_keep",
+          "name": "color_keep",
+          "type": "FLOAT",
+          "widget": {
+            "name": "color_keep"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "steps",
+          "name": "steps",
+          "type": "INT",
+          "widget": {
+            "name": "steps"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "cfg",
+          "name": "cfg",
+          "type": "FLOAT",
+          "widget": {
+            "name": "cfg"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "sampler",
+          "name": "sampler",
+          "type": "COMBO",
+          "widget": {
+            "name": "sampler"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "scheduler",
+          "name": "scheduler",
+          "type": "COMBO",
+          "widget": {
+            "name": "scheduler"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "tile_size",
+          "name": "tile_size",
+          "type": "INT",
+          "widget": {
+            "name": "tile_size"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "tile_overlap",
+          "name": "tile_overlap",
+          "type": "INT",
+          "widget": {
+            "name": "tile_overlap"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "face_size",
+          "name": "face_size",
+          "type": "INT",
+          "widget": {
+            "name": "face_size"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "face_crop",
+          "name": "face_crop",
+          "type": "FLOAT",
+          "widget": {
+            "name": "face_crop"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "face_source",
+          "name": "face_source",
+          "type": "COMBO",
+          "widget": {
+            "name": "face_source"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "part_detector",
+          "name": "part_detector",
+          "type": "COMBO",
+          "widget": {
+            "name": "part_detector"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "part_threshold",
+          "name": "part_threshold",
+          "type": "FLOAT",
+          "widget": {
+            "name": "part_threshold"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "auto_tag",
+          "name": "auto_tag",
+          "type": "COMBO",
+          "widget": {
+            "name": "auto_tag"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "tag_threshold",
+          "name": "tag_threshold",
+          "type": "FLOAT",
+          "widget": {
+            "name": "tag_threshold"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "tag_exclude",
+          "name": "tag_exclude",
+          "type": "STRING",
+          "widget": {
+            "name": "tag_exclude"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "keep_background",
+          "name": "keep_background",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "keep_background"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "canny_low",
+          "name": "canny_low",
+          "type": "INT",
+          "widget": {
+            "name": "canny_low"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "canny_high",
+          "name": "canny_high",
+          "type": "INT",
+          "widget": {
+            "name": "canny_high"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "upscale_model",
+          "name": "upscale_model",
+          "shape": 7,
+          "type": "UPSCALE_MODEL",
+          "link": null
+        },
+        {
+          "localized_name": "face_mask",
+          "name": "face_mask",
+          "shape": 7,
+          "type": "MASK",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "image",
+          "name": "image",
+          "type": "IMAGE",
+          "links": [
+            3
+          ]
+        },
+        {
+          "localized_name": "faces",
+          "name": "faces",
+          "type": "IMAGE",
+          "links": [
+            4
+          ]
+        },
+        {
+          "localized_name": "tile_map",
+          "name": "tile_map",
+          "type": "IMAGE",
+          "links": [
+            5
+          ]
+        },
+        {
+          "localized_name": "info",
+          "name": "info",
+          "type": "STRING",
+          "links": [
+            6
+          ]
+        }
+      ],
+      "title": "③ BMK Animagine Refine",
+      "widgets_values": [
+        "dcjamm3rdhighres, newest, highres, masterpiece, best quality, very aesthetic, absurdres, very awa, amazing quality, year 2024,\n(artist:kim hyung tae:1.4), eastern clothes, wuxia, blade & soul, eastern fantasy, intricate details",
+        "1girl, white hair, long hair, blue eyes, from above, white background, simple background",
+        "[face] light smile, closed mouth, blue eyes, long eyelashes, looking at viewer\n[torso | white jacket] white jacket, gold trim, high collar\n[weapon | sword, sword sheath] katana, dark wrapped hilt, bronze fittings\n[feet | foot, shoe] black boots, gold buckles\n[hand] detailed fingers",
+        "lowres, (worst quality, bad quality:1.2), displeasing, very displeasing, bad anatomy, conjoined,\nsketch, jpeg artifacts, signature, watermark, text, logo, copyright name, bar censor, censored, grumpy, old, oldest, red lips, ribs, nostrils",
+        "충실",
+        1,
+        true,
+        8576647,
+        "fixed",
+        0.4,
+        0.6,
+        0.5,
+        0.9,
+        0.5,
+        0.45,
+        0.6,
+        0.8,
+        28,
+        7,
+        "euler_ancestral",
+        "karras",
+        1216,
+        256,
+        1536,
+        2.6,
+        "원본",
+        "sam3.1_multiplex_fp16.safetensors",
+        0.5,
+        "wd-vit-large-tagger-v3",
+        0.45,
+        "1girl, 1boy, solo, no humans, multiple girls, multiple boys, close-up, out of frame, head out of frame, white background, simple background, grey background, transparent background, still life, virtual youtuber, 3d, blender (medium), monochrome, greyscale",
+        true,
+        100,
+        200
+      ],
+      "widgets_values_named": {
+        "style_prompt": "dcjamm3rdhighres, newest, highres, masterpiece, best quality, very aesthetic, absurdres, very awa, amazing quality, year 2024,\n(artist:kim hyung tae:1.4), eastern clothes, wuxia, blade & soul, eastern fantasy, intricate details",
+        "character_prompt": "1girl, white hair, long hair, blue eyes, from above, white background, simple background",
+        "part_prompts": "[face] light smile, closed mouth, blue eyes, long eyelashes, looking at viewer\n[torso | white jacket] white jacket, gold trim, high collar\n[weapon | sword, sword sheath] katana, dark wrapped hilt, bronze fittings\n[feet | foot, shoe] black boots, gold buckles\n[hand] detailed fingers",
+        "negative": "lowres, (worst quality, bad quality:1.2), displeasing, very displeasing, bad anatomy, conjoined,\nsketch, jpeg artifacts, signature, watermark, text, logo, copyright name, bar censor, censored, grumpy, old, oldest, red lips, ribs, nostrils",
+        "preset": "충실",
+        "scale": 1,
+        "face_pass": true,
+        "seed": 8576647,
+        "control_after_generate": "fixed",
+        "body_denoise": 0.4,
+        "body_tile_cn": 0.6,
+        "body_line_cn": 0.5,
+        "cn_end": 0.9,
+        "face_denoise": 0.5,
+        "face_tile_cn": 0.45,
+        "face_line_cn": 0.6,
+        "color_keep": 0.8,
+        "steps": 28,
+        "cfg": 7,
+        "sampler": "euler_ancestral",
+        "scheduler": "karras",
+        "tile_size": 1216,
+        "tile_overlap": 256,
+        "face_size": 1536,
+        "face_crop": 2.6,
+        "face_source": "원본",
+        "part_detector": "sam3.1_multiplex_fp16.safetensors",
+        "part_threshold": 0.5,
+        "auto_tag": "wd-vit-large-tagger-v3",
+        "tag_threshold": 0.45,
+        "tag_exclude": "1girl, 1boy, solo, no humans, multiple girls, multiple boys, close-up, out of frame, head out of frame, white background, simple background, grey background, transparent background, still life, virtual youtuber, 3d, blender (medium), monochrome, greyscale",
+        "keep_background": true,
+        "canny_low": 100,
+        "canny_high": 200
+      }
+    },
+    {
+      "id": 4,
+      "type": "SaveImage",
+      "pos": [
+        960,
+        0
+      ],
+      "size": [
+        420,
+        560
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "properties": {},
+      "inputs": [
+        {
+          "localized_name": "이미지",
+          "name": "images",
+          "type": "IMAGE",
+          "link": 3
+        },
+        {
+          "localized_name": "파일명 접두사",
+          "name": "filename_prefix",
+          "type": "STRING",
+          "widget": {
+            "name": "filename_prefix"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "images",
+          "name": "images",
+          "type": "IMAGE",
+          "links": null
+        }
+      ],
+      "title": "④ 결과",
+      "widgets_values": [
+        "animagine_refine"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "animagine_refine"
+      }
+    },
+    {
+      "id": 5,
+      "type": "PreviewImage",
+      "pos": [
+        960,
+        610
+      ],
+      "size": [
+        420,
+        290
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "PreviewImage"
+      },
+      "inputs": [
+        {
+          "localized_name": "이미지",
+          "name": "images",
+          "type": "IMAGE",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "images",
+          "name": "images",
+          "type": "IMAGE",
+          "links": null
+        }
+      ],
+      "title": "얼굴: 원본 | 결과"
+    },
+    {
+      "id": 6,
+      "type": "PreviewImage",
+      "pos": [
+        1430,
+        0
+      ],
+      "size": [
+        380,
+        520
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "PreviewImage"
+      },
+      "inputs": [
+        {
+          "localized_name": "이미지",
+          "name": "images",
+          "type": "IMAGE",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "images",
+          "name": "images",
+          "type": "IMAGE",
+          "links": null
+        }
+      ],
+      "title": "타일과 감지한 부위"
+    },
+    {
+      "id": 7,
+      "type": "PreviewAny",
+      "pos": [
+        1430,
+        570
+      ],
+      "size": [
+        380,
+        330
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "PreviewAny"
+      },
+      "inputs": [
+        {
+          "localized_name": "소스",
+          "name": "source",
+          "type": "*",
+          "link": 6
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "문자열",
+          "name": "STRING",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "title": "실제로 쓴 값",
+      "widgets_values": [],
+      "widgets_values_named": {}
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      3,
+      0,
+      "BMK_ANIMAGINE_PIPE"
+    ],
+    [
+      2,
+      1,
+      0,
+      3,
+      1,
+      "IMAGE"
+    ],
+    [
+      3,
+      3,
+      0,
+      4,
+      0,
+      "IMAGE"
+    ],
+    [
+      4,
+      3,
+      1,
+      5,
+      0,
+      "IMAGE"
+    ],
+    [
+      5,
+      3,
+      2,
+      6,
+      0,
+      "IMAGE"
+    ],
+    [
+      6,
+      3,
+      3,
+      7,
+      0,
+      "STRING"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.8,
+      "offset": [
+        -300,
+        70
+      ]
+    }
+  },
+  "version": 0.4
+}
